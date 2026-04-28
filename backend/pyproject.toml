@@ -27,6 +27,7 @@ dependencies = [
   "numpy>=2.0",
   "google-generativeai>=0.8",
   "playwright>=1.48",
+  "reportlab>=4.2",
 ]
 
 [project.optional-dependencies]
