@@ -1,0 +1,31 @@
+{
+  "profile": {
+    "firstName": "Alice",
+    "lastName": "Example",
+    "headline": "Staff Engineer",
+    "geoLocationName": "San Francisco, CA",
+    "summary": "Engineer who likes systems."
+  },
+  "positions": [
+    {
+      "title": "Staff Engineer",
+      "companyName": "Acme Corp",
+      "startDate": "2021-01",
+      "endDate": null,
+      "description": "Migration"
+    }
+  ],
+  "education": [
+    {
+      "schoolName": "MIT",
+      "degreeName": "BS",
+      "fieldOfStudy": "Computer Science",
+      "startDate": "2014",
+      "endDate": "2018"
+    }
+  ],
+  "skills": ["Python", "Rust"],
+  "certifications": [
+    {"name": "AWS SA", "authority": "AWS", "endDate": "2023"}
+  ]
+}
