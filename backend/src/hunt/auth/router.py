@@ -56,7 +56,8 @@ async def signup(payload: SignupRequest, request: Request, response: Response) -
 @router.post("/login", response_model=AuthResponse)
 async def login(payload: LoginRequest, request: Request, response: Response) -> AuthResponse:
     settings = get_settings()
-    rl_key = f"login:{request.client.host if request.client else 'unknown'}"
+    ip = request.client.host if request.client else "unknown"
+    rl_key = f"login:{ip}:{payload.email.lower()}"
     if not login_limiter.check(rl_key):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
