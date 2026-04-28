@@ -65,8 +65,8 @@ See `docs/superpowers/specs/` for the platform design and `docs/superpowers/plan
 | Sub-project | Status | Notes |
 |---|---|---|
 | **SP-1A** Foundation + Auth | ✅ Tagged `sp1a-foundation-and-auth` | Sign-up, log-in, sessions; 26/26 tests green |
-| **SP-1B** Persona Graph + Ingestion | ⏳ Next | Kuzu graph, LinkedIn / GitHub / resume ingest |
-| **SP-2** Job Hunter | ⏸ Queued | |
+| **SP-1B** Persona Graph + Ingestion | ✅ Tagged `sp1b-persona-graph` | Kuzu graph, LinkedIn / GitHub / resume ingest, onboarding wizard; 36/36 tests green |
+| **SP-2** Job Hunter | ⏳ Next | |
 | **SP-3** Application Engine | ⏸ Queued | |
 | **SP-4** Email + Status Tracker | ⏸ Queued | |
 | **SP-5** Interview Coach | ⏸ Queued | |
