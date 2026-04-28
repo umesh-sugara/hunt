@@ -79,3 +79,43 @@ async def test_logout_with_stale_cookie_returns_204(client):
 
     r = await client.post("/auth/logout")
     assert r.status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_signup_persists_user_with_bcrypt_hash(client):
+    from hunt.auth.models import User
+
+    r = await client.post("/auth/signup", json={"email": "persist@b.co", "password": "hunter2!"})
+    assert r.status_code == 201
+
+    user = await User.find_one(User.email == "persist@b.co")
+    assert user is not None
+    assert user.password_hash != "hunter2!"
+    assert user.password_hash.startswith("$2b$")
+
+
+@pytest.mark.asyncio
+async def test_logout_deletes_session_in_db(client):
+    from hunt.auth.models import Session
+
+    await client.post("/auth/signup", json={"email": "rev@b.co", "password": "hunter2!"})
+    cookie_value = client.cookies.get("hunt_session")
+    assert cookie_value is not None
+
+    sessions_before = await Session.find_all().to_list()
+    assert len(sessions_before) >= 1
+
+    await client.post("/auth/logout")
+    sessions_after = await Session.find_all().to_list()
+    assert len(sessions_after) == len(sessions_before) - 1
+
+
+@pytest.mark.asyncio
+async def test_signup_normalizes_email_to_lowercase(client):
+    from hunt.auth.models import User
+
+    r = await client.post("/auth/signup", json={"email": "Mixed@CASE.co", "password": "hunter2!"})
+    assert r.status_code == 201
+
+    user = await User.find_one(User.email == "mixed@case.co")
+    assert user is not None
