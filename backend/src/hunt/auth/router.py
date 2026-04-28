@@ -78,7 +78,9 @@ async def login(payload: LoginRequest, request: Request, response: Response) -> 
 async def logout(request: Request, response: Response) -> Response:
     cookie_value = request.cookies.get(COOKIE_NAME)
     if cookie_value:
-        await Session.find_one(Session.token_hash == hash_session_token(cookie_value)).delete()
+        session = await Session.find_one(Session.token_hash == hash_session_token(cookie_value))
+        if session is not None:
+            await session.delete()
     response.delete_cookie(COOKIE_NAME, path="/")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

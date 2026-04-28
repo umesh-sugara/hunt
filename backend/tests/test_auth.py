@@ -62,3 +62,20 @@ async def test_logout_clears_session(client):
     assert r.status_code == 204
     r2 = await client.get("/auth/me")
     assert r2.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_logout_with_stale_cookie_returns_204(client):
+    from hunt.auth.models import Session
+
+    await client.post("/auth/signup", json={"email": "stale@b.co", "password": "hunter2!"})
+    cookie_value = client.cookies.get("hunt_session")
+    assert cookie_value is not None
+
+    # Wipe all sessions directly so the cookie becomes stale
+    sessions = await Session.find_all().to_list()
+    for s in sessions:
+        await s.delete()
+
+    r = await client.post("/auth/logout")
+    assert r.status_code == 204
