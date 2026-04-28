@@ -50,3 +50,39 @@ async def signup(payload: SignupRequest, request: Request, response: Response) -
     token = await _create_session(user, request)
     _set_session_cookie(response, token, settings.auth_session_days)
     return AuthResponse(user=UserResponse(id=str(user.id), email=user.email))
+
+
+@router.post("/login", response_model=AuthResponse)
+async def login(payload: LoginRequest, request: Request, response: Response) -> AuthResponse:
+    settings = get_settings()
+    rl_key = f"login:{request.client.host if request.client else 'unknown'}"
+    if not login_limiter.check(rl_key):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="too many login attempts, try again in 5 minutes",
+        )
+
+    user = await User.find_one(User.email == payload.email)
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid credentials")
+
+    user.last_login = datetime.now(timezone.utc)
+    await user.save()
+
+    token = await _create_session(user, request)
+    _set_session_cookie(response, token, settings.auth_session_days)
+    return AuthResponse(user=UserResponse(id=str(user.id), email=user.email))
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(request: Request, response: Response) -> Response:
+    cookie_value = request.cookies.get(COOKIE_NAME)
+    if cookie_value:
+        await Session.find_one(Session.token_hash == hash_session_token(cookie_value)).delete()
+    response.delete_cookie(COOKIE_NAME, path="/")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/me", response_model=UserResponse)
+async def me(user: User = Depends(get_current_user)) -> UserResponse:
+    return UserResponse(id=str(user.id), email=user.email)
