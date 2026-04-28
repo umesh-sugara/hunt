@@ -67,8 +67,8 @@ See `docs/superpowers/specs/` for the platform design and `docs/superpowers/plan
 | **SP-1A** Foundation + Auth | ✅ Tagged `sp1a-foundation-and-auth` | Sign-up, log-in, sessions; 26/26 tests green |
 | **SP-1B** Persona Graph + Ingestion | ✅ Tagged `sp1b-persona-graph` | Kuzu graph, LinkedIn / GitHub / resume ingest, onboarding wizard; 36/36 tests green |
 | **SP-2** Job Hunter | ✅ Tagged `sp2-job-hunter` | Remotive + URL-paste sources, fastembed match, Gemini legitimacy, ranked shortlist; 48/48 tests green |
-| **SP-3** Application Engine | ⏳ Next | |
-| **SP-4** Email + Status Tracker | ⏸ Queued | |
+| **SP-3** Application Engine | ✅ Tagged `sp3-application-engine` | Tailor (Anthropic) + critic loop + reportlab PDF; per-job Tailor button with verdict + PDF download; 55/55 tests green |
+| **SP-4** Email + Status Tracker | ⏳ Next | |
 | **SP-5** Interview Coach | ⏸ Queued | |
 | **SP-6** Reflection + Adaptive Loop | ⏸ Queued | |
 | **SP-7** Skills Repo Extraction | ⏸ Queued | |
