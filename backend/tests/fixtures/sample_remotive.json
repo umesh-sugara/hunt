@@ -1,0 +1,33 @@
+{
+  "0-legacy-message": "...",
+  "0-warning": "...",
+  "job-count": 2,
+  "jobs": [
+    {
+      "id": 1001,
+      "url": "https://remotive.com/job/1001",
+      "title": "Senior Python Engineer",
+      "company_name": "Acme",
+      "category": "Software Development",
+      "tags": ["python", "fastapi"],
+      "job_type": "full_time",
+      "publication_date": "2026-04-20T12:00:00",
+      "candidate_required_location": "Worldwide",
+      "salary": "$120k-$160k",
+      "description": "We are hiring a senior python engineer with FastAPI experience."
+    },
+    {
+      "id": 1002,
+      "url": "https://remotive.com/job/1002",
+      "title": "Designer",
+      "company_name": "Foo",
+      "category": "Design",
+      "tags": ["figma"],
+      "job_type": "full_time",
+      "publication_date": "2026-04-19T12:00:00",
+      "candidate_required_location": "USA",
+      "salary": "",
+      "description": "Looking for a senior designer."
+    }
+  ]
+}
