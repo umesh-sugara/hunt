@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     embedding_model: str = Field("BAAI/bge-small-en-v1.5", alias="EMBEDDING_MODEL")
     embedding_cache_dir: str = Field("data/models", alias="EMBEDDING_CACHE_DIR")
 
+    gemini_api_key: str = Field("", alias="GEMINI_API_KEY")
+    gemini_model_fast: str = Field("gemini-2.0-flash", alias="GEMINI_MODEL_FAST")
+    gemini_model_deep: str = Field("gemini-2.0-pro", alias="GEMINI_MODEL_DEEP")
+
 
 @lru_cache
 def get_settings() -> Settings:
