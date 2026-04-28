@@ -13,8 +13,9 @@ async def lifespan(_app: FastAPI):
     configure_logging()
     # document models will be added as we build them
     from hunt.auth.models import Session, User
+    from hunt.jobs.models import Job
 
-    await init_db([User, Session])
+    await init_db([User, Session, Job])
     log.info("app_started")
     yield
     await close_db()
