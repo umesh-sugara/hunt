@@ -43,3 +43,6 @@ Thumbs.db
 # ── Logs ──────────────────────────────────────
 *.log
 logs/
+
+# ── Docker Compose overrides (local-only) ─────
+docker-compose.override.yml
