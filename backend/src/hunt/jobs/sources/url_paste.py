@@ -8,7 +8,7 @@ from playwright.async_api import async_playwright
 
 from hunt.jobs.models import RawJob
 from hunt.jobs.sources.base import JobSource
-from hunt.llm.anthropic import extract_json
+from hunt.llm import extract_json
 
 
 _SYSTEM = """You extract job posting data from raw HTML/text of a careers page.

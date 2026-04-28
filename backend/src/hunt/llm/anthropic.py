@@ -1,3 +1,11 @@
+"""Anthropic SDK wrapper — currently unused.
+
+LLM calls default to Gemini via hunt.llm.extract_json. This module is kept for
+optional Anthropic fallback, e.g. higher-quality runs when ANTHROPIC_API_KEY
+is set. To re-enable, route hunt.llm.__init__:extract_json through this module
+based on settings.anthropic_api_key presence.
+"""
+
 import json
 from typing import Any
 

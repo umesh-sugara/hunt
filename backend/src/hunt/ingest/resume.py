@@ -3,7 +3,7 @@ from pathlib import Path
 
 from pypdf import PdfReader
 
-from hunt.llm.anthropic import extract_json
+from hunt.llm import extract_json
 from hunt.persona.models import PersonaIn
 
 

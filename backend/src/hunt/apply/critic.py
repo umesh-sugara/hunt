@@ -3,7 +3,7 @@ from __future__ import annotations
 from hunt.apply.models import CriticVerdict
 from hunt.apply.tailor import TailorOutput
 from hunt.config import get_settings
-from hunt.llm.anthropic import extract_json
+from hunt.llm import extract_json
 
 
 _SYSTEM = """You are an adversarial reviewer of a tailored resume and cover letter for a specific job.

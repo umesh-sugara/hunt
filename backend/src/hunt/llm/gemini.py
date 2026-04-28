@@ -33,3 +33,30 @@ def extract_json_fast(prompt: str) -> dict[str, Any]:
     )
     text = resp.text.strip()
     return json.loads(text)
+
+
+def extract_json_deep(system_prompt: str, user_content: str, max_tokens: int = 4096) -> dict[str, Any]:
+    """Heavy LLM call via Gemini DEEP model. Used for tailor / critic / extraction."""
+    _ensure_configured()
+    settings = get_settings()
+    # Gemini does not have a separate "system" role — concat into the prompt:
+    full_prompt = f"{system_prompt}\n\n---\n\n{user_content}"
+    model = genai.GenerativeModel(settings.gemini_model_deep)
+    resp = model.generate_content(
+        full_prompt,
+        generation_config={
+            "response_mime_type": "application/json",
+            "temperature": 0.4,
+            "max_output_tokens": max_tokens,
+        },
+    )
+    text = resp.text.strip()
+    # Gemini occasionally wraps JSON in ``` fences despite response_mime_type — strip them.
+    if text.startswith("```"):
+        first_nl = text.find("\n")
+        if first_nl != -1:
+            text = text[first_nl + 1:]
+        if text.endswith("```"):
+            text = text[:-3]
+        text = text.strip()
+    return json.loads(text)

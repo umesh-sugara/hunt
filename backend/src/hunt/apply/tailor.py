@@ -3,7 +3,7 @@ from __future__ import annotations
 from pydantic import BaseModel
 
 from hunt.apply.models import TailoredResume
-from hunt.llm.anthropic import extract_json
+from hunt.llm import extract_json
 from hunt.persona.models import PersonaIn
 
 
