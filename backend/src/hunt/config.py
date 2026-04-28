@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     )
     email_poll_minutes: int = Field(120, alias="EMAIL_POLL_MINUTES")
 
+    stripe_secret_key: str = Field("", alias="STRIPE_SECRET_KEY")
+    stripe_price_id: str = Field("", alias="STRIPE_PRICE_ID")
+    stripe_webhook_secret: str = Field("", alias="STRIPE_WEBHOOK_SECRET")
+    stripe_success_url: str = Field("http://localhost:3001/dashboard?upgraded=1", alias="STRIPE_SUCCESS_URL")
+    stripe_cancel_url: str = Field("http://localhost:3001/dashboard?upgrade_cancelled=1", alias="STRIPE_CANCEL_URL")
+
 
 @lru_cache
 def get_settings() -> Settings:
