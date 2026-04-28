@@ -3,7 +3,8 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useMe } from "../../../lib/auth";
-import { useIngestUrl, useJobs, useTriggerHunt } from "../../../lib/jobs";
+import { useIngestUrl, useJobs, useTriggerHunt, type Job } from "../../../lib/jobs";
+import { useTailorJob, type TailoredArtifact } from "../../../lib/apply";
 
 export default function JobsPage() {
   const { data: user, isLoading } = useMe();
@@ -75,24 +76,90 @@ export default function JobsPage() {
         )}
         <div className="space-y-6">
           {jobs?.map((j) => (
-            <article key={j.id} className="border-b border-rule pb-6">
-              <div className="flex items-baseline justify-between">
-                <h3 className="font-serif text-xl">
-                  <a href={j.url} target="_blank" className="hover:underline">{j.title}</a>
-                </h3>
-                <span className="text-xs uppercase tracking-wider text-muted">
-                  fit {(j.match_score * 100).toFixed(0)}% · legit {(j.legitimacy_score * 100).toFixed(0)}%
-                </span>
-              </div>
-              <p className="text-muted mt-1">
-                {j.company}{j.location ? ` · ${j.location}` : ""}{j.remote ? " · Remote" : ""}
-                {j.salary_min ? ` · $${(j.salary_min / 1000).toFixed(0)}k${j.salary_max ? `–$${(j.salary_max / 1000).toFixed(0)}k` : "+"}` : ""}
-              </p>
-              <p className="mt-3 text-sm line-clamp-3">{j.description.slice(0, 280)}{j.description.length > 280 ? "…" : ""}</p>
-            </article>
+            <JobCard key={j.id} job={j} />
           ))}
         </div>
       </section>
     </main>
+  );
+}
+
+function JobCard({ job }: { job: Job }) {
+  const [artifact, setArtifact] = useState<TailoredArtifact | null>(null);
+  const tailor = useTailorJob();
+  const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8005";
+
+  return (
+    <article className="border-b border-rule pb-6">
+      <div className="flex items-baseline justify-between">
+        <h3 className="font-serif text-xl">
+          <a href={job.url} target="_blank" className="hover:underline">{job.title}</a>
+        </h3>
+        <span className="text-xs uppercase tracking-wider text-muted">
+          fit {(job.match_score * 100).toFixed(0)}% · legit {(job.legitimacy_score * 100).toFixed(0)}%
+        </span>
+      </div>
+      <p className="text-muted mt-1">
+        {job.company}{job.location ? ` · ${job.location}` : ""}{job.remote ? " · Remote" : ""}
+        {job.salary_min ? ` · $${(job.salary_min / 1000).toFixed(0)}k${job.salary_max ? `–$${(job.salary_max / 1000).toFixed(0)}k` : "+"}` : ""}
+      </p>
+      <p className="mt-3 text-sm line-clamp-3">{job.description.slice(0, 280)}{job.description.length > 280 ? "…" : ""}</p>
+
+      <div className="mt-4 flex items-center gap-3">
+        <button
+          onClick={async () => {
+            try {
+              const a = await tailor.mutateAsync(job.id);
+              setArtifact(a);
+            } catch (err) {
+              alert((err as Error).message);
+            }
+          }}
+          disabled={tailor.isPending}
+          className="border border-ink px-4 py-2 text-sm hover:bg-ink hover:text-paper transition disabled:opacity-40"
+        >
+          {tailor.isPending ? "Tailoring…" : "Tailor resume"}
+        </button>
+        {artifact && (
+          <span className={`text-xs uppercase tracking-wider ${
+            artifact.critic_verdict.verdict === "pass" ? "text-ink"
+              : artifact.critic_verdict.verdict === "revise" ? "text-muted"
+              : "text-accent"
+          }`}>
+            critic: {artifact.critic_verdict.verdict} ({(artifact.critic_verdict.score * 100).toFixed(0)}%)
+          </span>
+        )}
+      </div>
+
+      {artifact && (
+        <div className="mt-4 border border-rule p-4 space-y-4 text-sm">
+          <div>
+            <div className="text-xs uppercase tracking-wider text-muted mb-1">Tailored summary</div>
+            <p>{artifact.resume.summary}</p>
+          </div>
+          <div>
+            <div className="text-xs uppercase tracking-wider text-muted mb-1">Cover letter</div>
+            <p className="whitespace-pre-line">{artifact.cover_letter}</p>
+          </div>
+          {artifact.critic_verdict.issues.length > 0 && (
+            <div>
+              <div className="text-xs uppercase tracking-wider text-muted mb-1">Critic notes</div>
+              <ul className="list-disc list-inside text-muted">
+                {artifact.critic_verdict.issues.map((i, k) => <li key={k}>{i}</li>)}
+              </ul>
+            </div>
+          )}
+          {artifact.pdf_url && (
+            <a
+              href={`${API_BASE}${artifact.pdf_url}`}
+              target="_blank"
+              className="inline-block border border-ink px-3 py-1 text-xs hover:bg-ink hover:text-paper transition"
+            >
+              Download resume PDF
+            </a>
+          )}
+        </div>
+      )}
+    </article>
   );
 }
