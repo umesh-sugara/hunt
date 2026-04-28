@@ -1,0 +1,7 @@
+Subject: Offer Letter — Acme Corp
+From: hr@acme.com
+
+Hi Alice,
+
+We're delighted to extend an offer for the Senior Backend Engineer role.
+Compensation: $180,000 base. Start date negotiable.

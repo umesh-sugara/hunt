@@ -1,0 +1,12 @@
+Subject: Interview at Acme Corp - Round 1
+From: recruiter@acme.com
+
+Hi Alice,
+
+Thanks for applying to the Senior Backend Engineer role at Acme Corp.
+We'd like to schedule a 45-minute video interview on May 5, 2026 at 3pm PT.
+
+Zoom link: https://zoom.us/j/12345
+
+Best,
+Jane Recruiter
