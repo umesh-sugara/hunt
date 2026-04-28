@@ -20,6 +20,9 @@ dependencies = [
   "python-multipart>=0.0.20",
   "structlog>=24.4",
   "httpx>=0.28",
+  "kuzu>=0.7,<0.8",
+  "pypdf>=5.1",
+  "anthropic>=0.40",
 ]
 
 [project.optional-dependencies]
