@@ -46,6 +46,10 @@ def create_app() -> FastAPI:
 
     app.include_router(persona_router, prefix="/persona", tags=["persona"])
 
+    from hunt.jobs.router import router as jobs_router
+
+    app.include_router(jobs_router, prefix="/jobs", tags=["jobs"])
+
     return app
 
 
