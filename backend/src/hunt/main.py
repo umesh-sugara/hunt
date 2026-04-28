@@ -14,9 +14,10 @@ async def lifespan(_app: FastAPI):
     # document models will be added as we build them
     from hunt.apply.models import TailoredArtifact
     from hunt.auth.models import Session, User
+    from hunt.email.models import EmailAccount, EmailMessage, Interview
     from hunt.jobs.models import Job
 
-    await init_db([User, Session, Job, TailoredArtifact])
+    await init_db([User, Session, Job, TailoredArtifact, EmailAccount, EmailMessage, Interview])
     log.info("app_started")
     yield
     await close_db()
