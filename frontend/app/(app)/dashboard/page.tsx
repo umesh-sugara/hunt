@@ -63,6 +63,14 @@ export default function DashboardPage() {
           <button onClick={() => router.push("/reflections")} className="mt-4 border border-ink px-4 py-2 hover:bg-ink hover:text-paper transition">Open reflections</button>
         </section>
       )}
+
+      {hasPersona && (
+        <section className="border border-rule p-6">
+          <h2 className="font-serif text-2xl">Cockpit</h2>
+          <p className="text-muted mt-2">Live activity feed of every agent action.</p>
+          <button onClick={() => router.push("/cockpit")} className="mt-4 border border-ink px-4 py-2 hover:bg-ink hover:text-paper transition">Open cockpit</button>
+        </section>
+      )}
     </main>
   );
 }
