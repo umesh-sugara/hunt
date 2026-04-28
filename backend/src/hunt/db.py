@@ -1,5 +1,5 @@
+from beanie import Document, init_beanie
 from motor.motor_asyncio import AsyncIOMotorClient
-from beanie import init_beanie
 
 from hunt.config import get_settings
 from hunt.logging import log
@@ -16,7 +16,7 @@ def get_client() -> AsyncIOMotorClient:
     return _client
 
 
-async def init_db(document_models: list) -> None:
+async def init_db(document_models: list[type[Document]]) -> None:
     settings = get_settings()
     client = get_client()
     db = client[settings.mongodb_db_name]

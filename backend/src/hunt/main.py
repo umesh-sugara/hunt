@@ -12,7 +12,7 @@ from hunt.logging import configure_logging, log
 async def lifespan(_app: FastAPI):
     configure_logging()
     # document models will be added as we build them
-    from hunt.auth.models import Session, User  # noqa: WPS433
+    from hunt.auth.models import Session, User
 
     await init_db([User, Session])
     log.info("app_started")
@@ -34,10 +34,10 @@ def create_app() -> FastAPI:
     )
 
     @app.get("/health")
-    async def health():
+    async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    from hunt.auth.router import router as auth_router  # noqa: WPS433
+    from hunt.auth.router import router as auth_router
 
     app.include_router(auth_router, prefix="/auth", tags=["auth"])
 
