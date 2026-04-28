@@ -55,6 +55,14 @@ export default function DashboardPage() {
       {hasPersona && (
         <EmailTile />
       )}
+
+      {hasPersona && (
+        <section className="border border-rule p-6">
+          <h2 className="font-serif text-2xl">Reflections</h2>
+          <p className="text-muted mt-2">What HUNT learned about your hunt.</p>
+          <button onClick={() => router.push("/reflections")} className="mt-4 border border-ink px-4 py-2 hover:bg-ink hover:text-paper transition">Open reflections</button>
+        </section>
+      )}
     </main>
   );
 }
