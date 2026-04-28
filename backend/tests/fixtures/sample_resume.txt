@@ -1,0 +1,19 @@
+ALICE EXAMPLE
+San Francisco · alice@example.com
+
+EXPERIENCE
+Staff Engineer, Acme Corp (2021-Present)
+  Led the migration of the billing system from monolith to microservices.
+  Tech: Python, Kubernetes, PostgreSQL.
+
+Senior Engineer, Foo Inc (2018-2021)
+  Built the streaming analytics platform. Tech: Rust, Kafka.
+
+EDUCATION
+BS Computer Science, MIT, 2014-2018
+
+PROJECTS
+hunt - github.com/x/hunt - Autonomous job hunting platform. Python.
+
+SKILLS
+Python · Rust · Kubernetes · PostgreSQL · Kafka
