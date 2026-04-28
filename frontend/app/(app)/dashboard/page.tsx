@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 import { useLogout, useMe } from "../../../lib/auth";
 import { usePersona } from "../../../lib/persona";
+import { useConnectEmail, useEmailStatus, useSyncEmail } from "../../../lib/email";
 
 export default function DashboardPage() {
   const { data: user, isLoading } = useMe();
@@ -50,6 +51,56 @@ export default function DashboardPage() {
           <button onClick={() => router.push("/jobs")} className="mt-4 border border-ink px-6 py-3 hover:bg-ink hover:text-paper transition">Open jobs</button>
         </section>
       )}
+
+      {hasPersona && (
+        <EmailTile />
+      )}
     </main>
+  );
+}
+
+function EmailTile() {
+  const router = useRouter();
+  const { data: status } = useEmailStatus();
+  const connect = useConnectEmail();
+  const sync = useSyncEmail();
+
+  return (
+    <section className="border border-rule p-6">
+      <h2 className="font-serif text-2xl">Email & Interviews</h2>
+      {status?.connected ? (
+        <>
+          <p className="text-muted mt-2">Connected as <span className="text-ink">{status.email}</span></p>
+          <p className="text-muted text-sm">Last synced: {status.last_synced_at ? new Date(status.last_synced_at).toLocaleString() : "never"}</p>
+          <div className="mt-4 flex gap-3">
+            <button onClick={() => sync.mutate()} disabled={sync.isPending} className="border border-ink px-4 py-2 hover:bg-ink hover:text-paper transition disabled:opacity-40">
+              {sync.isPending ? "Syncing…" : "Sync now"}
+            </button>
+            <button onClick={() => router.push("/interviews")} className="border border-ink px-4 py-2 hover:bg-ink hover:text-paper transition">
+              View interviews
+            </button>
+          </div>
+          {sync.data && <p className="text-sm text-muted mt-3">+{sync.data.new} new · {sync.data.invites} interview invites</p>}
+        </>
+      ) : (
+        <>
+          <p className="text-muted mt-2">Connect Gmail so HUNT can spot interview invites and rejections.</p>
+          <button
+            onClick={async () => {
+              try {
+                const { authorize_url } = await connect.mutateAsync();
+                window.location.href = authorize_url;
+              } catch (e) {
+                alert((e as Error).message);
+              }
+            }}
+            disabled={connect.isPending}
+            className="mt-4 border border-ink px-4 py-2 hover:bg-ink hover:text-paper transition disabled:opacity-40"
+          >
+            {connect.isPending ? "…" : "Connect Gmail"}
+          </button>
+        </>
+      )}
+    </section>
   );
 }
