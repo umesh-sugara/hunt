@@ -69,8 +69,8 @@ See `docs/superpowers/specs/` for the platform design and `docs/superpowers/plan
 | **SP-2** Job Hunter | ✅ Tagged `sp2-job-hunter` | Remotive + URL-paste sources, fastembed match, Gemini legitimacy, ranked shortlist; 48/48 tests green |
 | **SP-3** Application Engine | ✅ Tagged `sp3-application-engine` | Tailor (Anthropic) + critic loop + reportlab PDF; per-job Tailor button with verdict + PDF download; 55/55 tests green |
 | **SP-4** Email + Status Tracker | ✅ Tagged `sp4-email-status-tracker` | Gmail OAuth + Gemini classifier (invite/rejection/offer/spam/unrelated) + reconciler updates Job.status; `/interviews` page; 64/64 tests green |
-| **SP-5** Interview Coach | ⏳ Next | |
-| **SP-6** Reflection + Adaptive Loop | ⏸ Queued | |
+| **SP-5** Interview Coach | ✅ Tagged `sp5-interview-coach` | Stratified question bank + structured scorer + post-interview reflection; per-job Coach button; 70/70 tests green |
+| **SP-6** Reflection + Adaptive Loop | ⏳ Next | |
 | **SP-7** Skills Repo Extraction | ⏸ Queued | |
 | **SP-8** Frontend MVP (full) | ⏸ Queued | |
 | **SP-9** Billing + Premium Auth | ⏸ Queued | |
