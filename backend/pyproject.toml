@@ -23,6 +23,10 @@ dependencies = [
   "kuzu>=0.7,<0.8",
   "pypdf>=5.1",
   "anthropic>=0.40",
+  "fastembed>=0.4",
+  "numpy>=2.0",
+  "google-generativeai>=0.8",
+  "playwright>=1.48",
 ]
 
 [project.optional-dependencies]

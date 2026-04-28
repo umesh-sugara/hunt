@@ -14,6 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY pyproject.toml ./
 RUN pip install --upgrade pip && pip install -e ".[dev]"
 
+RUN python -m playwright install --with-deps chromium
+
 COPY src ./src
 COPY tests ./tests
 
