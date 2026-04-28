@@ -28,6 +28,9 @@ dependencies = [
   "google-generativeai>=0.8",
   "playwright>=1.48",
   "reportlab>=4.2",
+  "google-auth>=2.35",
+  "google-auth-oauthlib>=1.2",
+  "google-api-python-client>=2.150",
 ]
 
 [project.optional-dependencies]

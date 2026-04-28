@@ -32,6 +32,14 @@ class Settings(BaseSettings):
     gemini_model_fast: str = Field("gemini-2.0-flash", alias="GEMINI_MODEL_FAST")
     gemini_model_deep: str = Field("gemini-2.0-pro", alias="GEMINI_MODEL_DEEP")
 
+    google_client_id: str = Field("", alias="GOOGLE_CLIENT_ID")
+    google_client_secret: str = Field("", alias="GOOGLE_CLIENT_SECRET")
+    google_redirect_uri: str = Field(
+        "http://localhost:8005/email/oauth/callback",
+        alias="GOOGLE_REDIRECT_URI",
+    )
+    email_poll_minutes: int = Field(120, alias="EMAIL_POLL_MINUTES")
+
 
 @lru_cache
 def get_settings() -> Settings:
