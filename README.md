@@ -71,7 +71,7 @@ See `docs/superpowers/specs/` for the platform design and `docs/superpowers/plan
 | **SP-4** Email + Status Tracker | ✅ Tagged `sp4-email-status-tracker` | Gmail OAuth + Gemini classifier (invite/rejection/offer/spam/unrelated) + reconciler updates Job.status; `/interviews` page; 64/64 tests green |
 | **SP-5** Interview Coach | ✅ Tagged `sp5-interview-coach` | Stratified question bank + structured scorer + post-interview reflection; per-job Coach button; 70/70 tests green |
 | **SP-6** Reflection + Adaptive Loop | ✅ Tagged `sp6-reflection-loop` | Outcome aggregator + deterministic threshold suggester + Gemini DEEP weekly digest; `/reflections` API + page; 77/77 tests green |
-| **SP-7** Skills Repo Extraction | ⏳ Next | |
-| **SP-8** Frontend MVP (full) | ⏸ Queued | |
-| **SP-9** Billing + Premium Auth | ⏸ Queued | |
-| **SP-10** Cockpit Polish + Time Travel | ⏸ Queued | |
+| **SP-7** Skills Repo Extraction | ⏸ Deferred | |
+| **SP-8** Frontend MVP (full) | ⏸ Deferred | |
+| **SP-9** Billing + Premium Auth | ⏸ Deferred | |
+| **SP-10** Cockpit | ✅ Tagged `sp10-cockpit` | AgentEvent model + asyncio pub/sub bus; instrumented hunter/tailor/critic/email/coach; `/cockpit/events` history + `/cockpit/stream` SSE; live `/cockpit` page + dashboard tile; 83/83 tests green |
