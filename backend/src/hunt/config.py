@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     auth_session_days: int = Field(30, alias="AUTH_SESSION_DAYS")
     auth_cookie_secure: bool = Field(False, alias="AUTH_COOKIE_SECURE")
 
-    backend_port: int = Field(8000, alias="BACKEND_PORT")
+    backend_port: int = Field(8005, alias="BACKEND_PORT")
     log_level: str = Field("INFO", alias="LOG_LEVEL")
 
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])

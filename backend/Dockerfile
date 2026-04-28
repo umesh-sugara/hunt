@@ -17,5 +17,5 @@ RUN pip install --upgrade pip && pip install -e ".[dev]"
 COPY src ./src
 COPY tests ./tests
 
-EXPOSE 8000
-CMD ["uvicorn", "hunt.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+EXPOSE 8005
+CMD ["uvicorn", "hunt.main:app", "--host", "0.0.0.0", "--port", "8005", "--reload"]

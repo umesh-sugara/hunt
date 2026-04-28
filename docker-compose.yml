@@ -9,7 +9,7 @@ services:
       MONGODB_DB_NAME: ${MONGODB_DB_NAME}
       AUTH_SECRET: ${AUTH_SECRET}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
-    ports: ["8000:8000"]
+    ports: ["8005:8005"]
     volumes:
       - ./backend/src:/app/src
       - ./backend/tests:/app/tests
@@ -20,7 +20,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     environment:
-      NEXT_PUBLIC_API_BASE: http://localhost:8000
+      NEXT_PUBLIC_API_BASE: http://localhost:8005
     ports: ["3000:3000"]
     volumes:
       - ./frontend/app:/app/app

@@ -12,7 +12,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-- Backend: <http://localhost:8000> (FastAPI; OpenAPI docs at `/docs`)
+- Backend: <http://localhost:8005> (FastAPI; OpenAPI docs at `/docs`)
 - Frontend: <http://localhost:3000> (Next.js)
 
 ## Development
@@ -29,19 +29,19 @@ docker compose run --rm -e MONGODB_DB_NAME=hunt_test backend pytest -v
 
 ```bash
 # Health
-curl -i http://localhost:8000/health
+curl -i http://localhost:8005/health
 
 # Sign up
-curl -i -X POST http://localhost:8000/auth/signup \
+curl -i -X POST http://localhost:8005/auth/signup \
   -H 'Content-Type: application/json' \
   -d '{"email":"you@example.com","password":"hunter2!"}' \
   -c /tmp/hunt-cookies.txt
 
 # Get current user
-curl -i http://localhost:8000/auth/me -b /tmp/hunt-cookies.txt
+curl -i http://localhost:8005/auth/me -b /tmp/hunt-cookies.txt
 
 # Log out
-curl -i -X POST http://localhost:8000/auth/logout -b /tmp/hunt-cookies.txt
+curl -i -X POST http://localhost:8005/auth/logout -b /tmp/hunt-cookies.txt
 ```
 
 ### Why some dependencies are pinned
