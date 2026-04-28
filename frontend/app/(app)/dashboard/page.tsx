@@ -42,6 +42,14 @@ export default function DashboardPage() {
           <button onClick={() => router.push("/persona")} className="mt-4 border border-ink px-6 py-3 hover:bg-ink hover:text-paper transition">View persona</button>
         </section>
       )}
+
+      {hasPersona && (
+        <section className="border border-rule p-6">
+          <h2 className="font-serif text-2xl">Jobs</h2>
+          <p className="text-muted mt-2">Discover remote jobs ranked by fit + legitimacy.</p>
+          <button onClick={() => router.push("/jobs")} className="mt-4 border border-ink px-6 py-3 hover:bg-ink hover:text-paper transition">Open jobs</button>
+        </section>
+      )}
     </main>
   );
 }
