@@ -22,6 +22,9 @@ class Settings(BaseSettings):
 
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
 
+    persona_dir: str = Field("data/persona", alias="PERSONA_DIR")
+    github_token: str = Field("", alias="GITHUB_TOKEN")
+
 
 @lru_cache
 def get_settings() -> Settings:
