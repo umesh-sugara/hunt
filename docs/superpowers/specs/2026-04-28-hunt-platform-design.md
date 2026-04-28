@@ -482,13 +482,15 @@ A single page at `/auth` — minimal, editorial, type-driven. Same screen handle
 └────────────────────────────────────────────┘
 ```
 
-**Implementation:**
-- **Library:** Better-Auth (Next.js + MongoDB adapter)
+**Implementation (as built in SP-1A):**
+- **Auth lives in FastAPI**, not Next.js. Originally specced as Better-Auth on the Next.js side; revised to FastAPI-native because the backend already owns MongoDB and a single auth subsystem is simpler than coordinating two. The cookie / JWT / Mongo-session model below is unchanged from the spec.
 - **Password hashing:** bcrypt with cost 12
-- **Session:** httpOnly secure cookies; JWT signed with `AUTH_SECRET` from `.env`
-- **Session storage:** MongoDB `sessions` collection (revocable, expirable)
-- **Validation:** email format, password ≥ 8 chars (server-side enforced via Pydantic on FastAPI)
-- **Rate limiting:** 5 attempts per IP per 5 minutes (in-memory or Redis later)
+- **Session token:** PyJWT HS256, 30-day expiry, `jti` random per login
+- **Session storage:** MongoDB `sessions` collection — only the **HMAC-SHA256 (peppered with `AUTH_SECRET`)** of the JWT is stored, never the raw token. TTL index on `expires_at` for auto-cleanup.
+- **Cookie:** httpOnly, SameSite=lax, Secure env-driven via `AUTH_COOKIE_SECURE` (default `false` for local dev, set `true` in any HTTPS environment)
+- **Validation:** email format + lowercase normalization, password 8–128 chars (Pydantic v2 schemas)
+- **Rate limiting:** 5 attempts per `(IP, lowercased_email)` per 5 min — keyed jointly so reverse-proxy NAT can't lock out all users
+- **Frontend route protection:** v1 client-side via `useEffect` redirect; switch to `middleware.ts` when first server-rendered protected route appears (planned in SP-1B)
 
 **Backend endpoints (FastAPI):**
 - `POST /auth/signup` — `{email, password}` → creates user, returns session cookie

@@ -5,9 +5,73 @@ End-to-end agentic platform that ingests your profile, hunts jobs across reputed
 ## Quickstart
 
 ```bash
-cp .env.example .env  # then fill in MONGODB_URI and ANTHROPIC_API_KEY
+cp .env.example .env
+# Fill in MONGODB_URI (required), AUTH_SECRET (required: `python -c "import secrets; print(secrets.token_hex(32))"`),
+# and ANTHROPIC_API_KEY (required from SP-2 onwards).
+
 docker compose up --build
-# Backend: http://localhost:8000  Frontend: http://localhost:3000
 ```
 
-See `docs/superpowers/specs/` for design and `docs/superpowers/plans/` for implementation plans.
+- Backend: <http://localhost:8000> (FastAPI; OpenAPI docs at `/docs`)
+- Frontend: <http://localhost:3000> (Next.js)
+
+## Development
+
+### Run tests
+
+Run the full backend test suite in Docker against your live MongoDB (uses an isolated `hunt_test` database):
+
+```bash
+docker compose run --rm -e MONGODB_DB_NAME=hunt_test backend pytest -v
+```
+
+### Smoke test the auth flow
+
+```bash
+# Health
+curl -i http://localhost:8000/health
+
+# Sign up
+curl -i -X POST http://localhost:8000/auth/signup \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"hunter2!"}' \
+  -c /tmp/hunt-cookies.txt
+
+# Get current user
+curl -i http://localhost:8000/auth/me -b /tmp/hunt-cookies.txt
+
+# Log out
+curl -i -X POST http://localhost:8000/auth/logout -b /tmp/hunt-cookies.txt
+```
+
+### Why some dependencies are pinned
+
+- `motor<4.0` and `beanie<2.0` — Beanie 2.x requires PyMongo's native `AsyncMongoClient` and is incompatible with Motor. Stay on the 1.x line until both libraries align.
+- `pydantic[email]` + `email-validator` — required by Pydantic's `EmailStr` for signup/login validation.
+
+### Project layout
+
+```
+backend/         Python 3.11 FastAPI service (Motor + Beanie + bcrypt + PyJWT)
+frontend/        Next.js 15 + Tailwind (oklch palette, Spectral serif display)
+docs/            Specs and implementation plans (see superpowers/)
+data/            Local persistent state (gitignored)
+```
+
+See `docs/superpowers/specs/` for the platform design and `docs/superpowers/plans/` for implementation plans.
+
+## Status
+
+| Sub-project | Status | Notes |
+|---|---|---|
+| **SP-1A** Foundation + Auth | ✅ Tagged `sp1a-foundation-and-auth` | Sign-up, log-in, sessions; 26/26 tests green |
+| **SP-1B** Persona Graph + Ingestion | ⏳ Next | Kuzu graph, LinkedIn / GitHub / resume ingest |
+| **SP-2** Job Hunter | ⏸ Queued | |
+| **SP-3** Application Engine | ⏸ Queued | |
+| **SP-4** Email + Status Tracker | ⏸ Queued | |
+| **SP-5** Interview Coach | ⏸ Queued | |
+| **SP-6** Reflection + Adaptive Loop | ⏸ Queued | |
+| **SP-7** Skills Repo Extraction | ⏸ Queued | |
+| **SP-8** Frontend MVP (full) | ⏸ Queued | |
+| **SP-9** Billing + Premium Auth | ⏸ Queued | |
+| **SP-10** Cockpit Polish + Time Travel | ⏸ Queued | |
