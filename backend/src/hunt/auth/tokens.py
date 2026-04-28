@@ -35,6 +35,14 @@ def decode_session_token(token: str) -> dict[str, Any]:
 
 
 def hash_session_token(token: str) -> str:
+    """Compute a peppered HMAC-SHA256 of a session JWT for DB storage.
+
+    We never store the raw JWT — only its HMAC. If the sessions collection
+    leaks, an attacker has H(token) but cannot reverse it without the
+    AUTH_SECRET (the HMAC key), so the leaked rows are not usable as
+    session credentials. Replacing this with plain hashlib.sha256 would
+    drop the peppering — keep HMAC.
+    """
     settings = get_settings()
     return hmac.new(
         settings.auth_secret.encode("utf-8"),
