@@ -41,6 +41,10 @@ def create_app() -> FastAPI:
 
     app.include_router(auth_router, prefix="/auth", tags=["auth"])
 
+    from hunt.persona.router import router as persona_router
+
+    app.include_router(persona_router, prefix="/persona", tags=["persona"])
+
     return app
 
 
