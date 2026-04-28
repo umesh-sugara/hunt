@@ -24,6 +24,7 @@ class LoginRequest(BaseModel):
 class UserResponse(BaseModel):
     id: str
     email: EmailStr
+    subscription_status: str = "free"
 
 
 class AuthResponse(BaseModel):
