@@ -13,10 +13,13 @@ class UserSettings(BaseModel):
 
 class User(Document):
     email: Annotated[EmailStr, Indexed(unique=True)]
-    password_hash: str
+    password_hash: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     last_login: datetime | None = None
     settings: UserSettings = Field(default_factory=UserSettings)
+    subscription_status: str = "free"  # free | active | past_due | canceled
+    stripe_customer_id: str | None = None
+    stripe_subscription_id: str | None = None
 
     class Settings:
         name = "users"

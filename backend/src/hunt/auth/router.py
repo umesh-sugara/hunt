@@ -65,7 +65,7 @@ async def login(payload: LoginRequest, request: Request, response: Response) -> 
         )
 
     user = await User.find_one(User.email == payload.email)
-    if user is None or not verify_password(payload.password, user.password_hash):
+    if user is None or not user.password_hash or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid credentials")
 
     user.last_login = datetime.now(timezone.utc)
