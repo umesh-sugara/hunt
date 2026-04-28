@@ -56,6 +56,11 @@ def create_app() -> FastAPI:
 
     app.include_router(apply_router, prefix="/apply", tags=["apply"])
 
+    from hunt.email.router import email_router, interviews_router
+
+    app.include_router(email_router, prefix="/email", tags=["email"])
+    app.include_router(interviews_router, prefix="/interviews", tags=["interviews"])
+
     return app
 
 
