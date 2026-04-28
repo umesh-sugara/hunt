@@ -1,0 +1,20 @@
+[
+  {
+    "name": "hunt",
+    "html_url": "https://github.com/x/hunt",
+    "description": "Autonomous job hunting platform",
+    "stargazers_count": 42,
+    "language": "Python",
+    "fork": false,
+    "archived": false
+  },
+  {
+    "name": "fork-of-something",
+    "html_url": "https://github.com/x/fork-of-something",
+    "description": "fork",
+    "stargazers_count": 0,
+    "language": "JavaScript",
+    "fork": true,
+    "archived": false
+  }
+]
