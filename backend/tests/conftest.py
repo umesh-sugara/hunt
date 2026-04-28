@@ -18,6 +18,10 @@ from hunt.main import create_app  # noqa: E402
 @pytest_asyncio.fixture
 async def app():
     settings = get_settings()
+    assert settings.mongodb_db_name.endswith("_test"), (
+        f"Refusing to drop database {settings.mongodb_db_name!r}: "
+        "test fixture only operates on databases ending in '_test'."
+    )
     test_client = AsyncIOMotorClient(settings.mongodb_uri, uuidRepresentation="standard")
     await test_client.drop_database(settings.mongodb_db_name)
 
