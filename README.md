@@ -71,7 +71,8 @@ See `docs/superpowers/specs/` for the platform design and `docs/superpowers/plan
 | **SP-4** Email + Status Tracker | ✅ Tagged `sp4-email-status-tracker` | Gmail OAuth + Gemini classifier (invite/rejection/offer/spam/unrelated) + reconciler updates Job.status; `/interviews` page; 64/64 tests green |
 | **SP-5** Interview Coach | ✅ Tagged `sp5-interview-coach` | Stratified question bank + structured scorer + post-interview reflection; per-job Coach button; 70/70 tests green |
 | **SP-6** Reflection + Adaptive Loop | ✅ Tagged `sp6-reflection-loop` | Outcome aggregator + deterministic threshold suggester + Gemini DEEP weekly digest; `/reflections` API + page; 77/77 tests green |
-| **SP-7** Skills Repo Extraction | ⏸ Deferred | |
-| **SP-8** Frontend MVP (full) | ⏸ Deferred | |
-| **SP-9** Billing + Premium Auth | ⏸ Deferred | |
+| **SP-7** Skills Repo Extraction | 📋 Plan written, deferred | Defer until 2nd consumer project exists |
+| **SP-8** Frontend MVP polish | 📋 Plan to write, deferred | Cosmetic polish — `huashu-design` treatment |
+| **SP-9** Billing + Premium Auth | 🚧 Partial | Google OAuth login + nullable password ✅ · Stripe checkout/paywall ⏸ (hit Anthropic usage limit mid-build) |
 | **SP-10** Cockpit | ✅ Tagged `sp10-cockpit` | AgentEvent model + asyncio pub/sub bus; instrumented hunter/tailor/critic/email/coach; `/cockpit/events` history + `/cockpit/stream` SSE; live `/cockpit` page + dashboard tile; 83/83 tests green |
+| **SP-11** Corsair MCP layer | 📋 Plan written, deferred | One MCP client, three new integrations: Slack, Calendar, Linear |
