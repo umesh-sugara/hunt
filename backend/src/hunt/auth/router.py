@@ -15,12 +15,13 @@ router = APIRouter()
 
 
 def _set_session_cookie(response: Response, token: str, days: int) -> None:
+    settings = get_settings()
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
         max_age=days * 86400,
         httponly=True,
-        secure=False,  # set True behind HTTPS in prod via env override
+        secure=settings.auth_cookie_secure,
         samesite="lax",
         path="/",
     )

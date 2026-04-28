@@ -15,6 +15,7 @@ class Settings(BaseSettings):
 
     auth_secret: str = Field(..., alias="AUTH_SECRET")
     auth_session_days: int = Field(30, alias="AUTH_SESSION_DAYS")
+    auth_cookie_secure: bool = Field(False, alias="AUTH_COOKIE_SECURE")
 
     backend_port: int = Field(8000, alias="BACKEND_PORT")
     log_level: str = Field("INFO", alias="LOG_LEVEL")
