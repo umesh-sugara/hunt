@@ -20,6 +20,11 @@ async def tailor_with_critic(*, user_id: str, job_id: str) -> TailoredArtifact:
 
     persona = PersonaRepo(user_id).fetch()
 
+    from hunt.cockpit.bus import event_bus
+    await event_bus.emit(user_id=user_id, kind="tailor_started", agent="tailor",
+                          summary=f"Tailoring resume for {job.title} @ {job.company}",
+                          payload={"job_id": job_id})
+
     revision_notes: list[str] = []
     artifact: TailorOutput | None = None
     verdict = None
@@ -38,6 +43,12 @@ async def tailor_with_critic(*, user_id: str, job_id: str) -> TailoredArtifact:
             jd_description=job.description,
         )
         log.info("tailor_critic_attempt", user_id=user_id, job_id=job_id, attempt=attempt, verdict=verdict.verdict, score=verdict.score)
+        await event_bus.emit(
+            user_id=user_id, kind="critic_verdict", agent="critic",
+            summary=f"Critic: {verdict.verdict} ({verdict.score:.2f}) for {job.company}",
+            severity="block" if verdict.verdict == "block" else ("warn" if verdict.verdict == "revise" else "info"),
+            payload={"job_id": job_id, "verdict": verdict.verdict, "score": verdict.score, "issues": verdict.issues, "attempt": attempt},
+        )
 
         if verdict.verdict in {"pass", "block"}:
             break
@@ -60,4 +71,9 @@ async def tailor_with_critic(*, user_id: str, job_id: str) -> TailoredArtifact:
         revision_count=attempt,
     )
     await doc.insert()
+    await event_bus.emit(
+        user_id=user_id, kind="tailor_completed", agent="tailor",
+        summary=f"Tailor done · {verdict.verdict}",
+        payload={"job_id": job_id, "revisions": doc.revision_count},
+    )
     return doc

@@ -55,6 +55,12 @@ async def start_session(job_id: str, user: User = Depends(get_current_user)) -> 
     )
     sess = CoachSession(user_id=str(user.id), job_id=job_id, questions=questions)
     await sess.insert()
+    from hunt.cockpit.bus import event_bus
+    await event_bus.emit(
+        user_id=str(user.id), kind="coach_started", agent="coach",
+        summary=f"Coach session for {job.title} @ {job.company}",
+        payload={"session_id": str(sess.id), "job_id": job_id, "questions": len(sess.questions)},
+    )
     return _to_out(sess)
 
 
@@ -90,6 +96,12 @@ async def submit_answer(
     turn = CoachTurn(question_id=payload.question_id, answer_text=payload.answer_text, score=score)
     s.turns.append(turn)
     await s.save()
+    from hunt.cockpit.bus import event_bus
+    await event_bus.emit(
+        user_id=str(user.id), kind="coach_answer_scored", agent="coach",
+        summary=f"Answer scored · overall {score.overall:.1f}/5",
+        payload={"session_id": session_id, "score": score.overall},
+    )
     return _to_out(s)
 
 

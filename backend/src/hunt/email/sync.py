@@ -78,6 +78,19 @@ async def sync_user_email(*, user_id: str, max_results: int = 50) -> dict:
         await msg_doc.insert()
         new_count += 1
 
+        from hunt.cockpit.bus import event_bus
+        await event_bus.emit(
+            user_id=user_id, kind="email_classified", agent="email",
+            summary=f"{cls.classification}: {mail.subject[:60]}",
+            payload={"classification": cls.classification, "from": mail.from_addr, "matched_job_id": matched_job_id},
+        )
+        if cls.classification == "interview_invite" and cls.interview:
+            await event_bus.emit(
+                user_id=user_id, kind="interview_detected", agent="email",
+                summary=f"Interview: {cls.interview.company} · {cls.interview.scheduled_at or 'TBD'}",
+                payload={"company": cls.interview.company, "scheduled_at": str(cls.interview.scheduled_at)},
+            )
+
         # Update Job status if matched
         if matched_job_id and cls.classification in _STATUS_BY_CLASS:
             job = next((j for j in candidate_jobs if str(j.id) == matched_job_id), None)

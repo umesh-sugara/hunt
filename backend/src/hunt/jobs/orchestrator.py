@@ -79,5 +79,18 @@ async def hunt(
         await job.insert()
         persisted.append(job)
 
+        from hunt.cockpit.bus import event_bus
+        await event_bus.emit(
+            user_id=user_id, kind="job_discovered", agent="hunter",
+            summary=f"{raw.title} @ {raw.company}",
+            payload={"job_id": str(job.id), "rank_score": job.rank_score, "match_score": match, "legitimacy_score": legit},
+        )
+
     log.info("hunt_complete", user_id=user_id, found=len(raw_jobs), persisted=len(persisted))
+    from hunt.cockpit.bus import event_bus
+    await event_bus.emit(
+        user_id=user_id, kind="hunt_completed", agent="hunter",
+        summary=f"Hunt complete · {len(persisted)} new jobs from {len(raw_jobs)} fetched",
+        payload={"new": len(persisted), "fetched": len(raw_jobs)},
+    )
     return persisted
