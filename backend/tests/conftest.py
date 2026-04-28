@@ -1,0 +1,36 @@
+import asyncio
+import os
+from typing import AsyncIterator
+
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from motor.motor_asyncio import AsyncIOMotorClient
+
+os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017")
+os.environ.setdefault("MONGODB_DB_NAME", "hunt_test")
+os.environ.setdefault("AUTH_SECRET", "test-secret-please-change-32bytes")
+os.environ.setdefault("AUTH_SESSION_DAYS", "30")
+
+from hunt.config import get_settings  # noqa: E402
+from hunt.main import create_app  # noqa: E402
+
+
+@pytest_asyncio.fixture
+async def app():
+    settings = get_settings()
+    test_client = AsyncIOMotorClient(settings.mongodb_uri, uuidRepresentation="standard")
+    await test_client.drop_database(settings.mongodb_db_name)
+
+    application = create_app()
+    async with application.router.lifespan_context(application):
+        yield application
+
+    await test_client.drop_database(settings.mongodb_db_name)
+    test_client.close()
+
+
+@pytest_asyncio.fixture
+async def client(app) -> AsyncIterator[AsyncClient]:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        yield ac
