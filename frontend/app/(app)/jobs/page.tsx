@@ -87,6 +87,7 @@ export default function JobsPage() {
 function JobCard({ job }: { job: Job }) {
   const [artifact, setArtifact] = useState<TailoredArtifact | null>(null);
   const tailor = useTailorJob();
+  const router = useRouter();
   const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8005";
 
   return (
@@ -119,6 +120,12 @@ function JobCard({ job }: { job: Job }) {
           className="border border-ink px-4 py-2 text-sm hover:bg-ink hover:text-paper transition disabled:opacity-40"
         >
           {tailor.isPending ? "Tailoring…" : "Tailor resume"}
+        </button>
+        <button
+          onClick={() => router.push(`/coach/${job.id}`)}
+          className="border border-ink px-4 py-2 text-sm hover:bg-ink hover:text-paper transition"
+        >
+          Coach
         </button>
         {artifact && (
           <span className={`text-xs uppercase tracking-wider ${
