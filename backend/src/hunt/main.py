@@ -71,6 +71,10 @@ def create_app() -> FastAPI:
 
     app.include_router(reflect_router, prefix="/reflections", tags=["reflections"])
 
+    from hunt.cockpit.router import router as cockpit_router
+
+    app.include_router(cockpit_router, prefix="/cockpit", tags=["cockpit"])
+
     return app
 
 
