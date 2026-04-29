@@ -20,7 +20,15 @@ class Settings(BaseSettings):
     backend_port: int = Field(8005, alias="BACKEND_PORT")
     log_level: str = Field("INFO", alias="LOG_LEVEL")
 
-    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+    cors_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:3000",
+            "http://localhost:3001",
+            "http://127.0.0.1:3000",
+            "http://127.0.0.1:3001",
+        ],
+        alias="CORS_ORIGINS",
+    )
 
     persona_dir: str = Field("data/persona", alias="PERSONA_DIR")
     github_token: str = Field("", alias="GITHUB_TOKEN")

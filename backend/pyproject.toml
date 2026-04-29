@@ -32,6 +32,7 @@ dependencies = [
   "google-auth-oauthlib>=1.2",
   "google-api-python-client>=2.150",
   "stripe>=11",
+  "beautifulsoup4>=4.12",
 ]
 
 [project.optional-dependencies]

@@ -7,6 +7,7 @@ from hunt.auth.dependencies import get_current_user
 from hunt.auth.models import User
 from hunt.jobs.models import Job, JobOut
 from hunt.jobs.orchestrator import hunt
+from hunt.jobs.sources.linkedin_public import LinkedinPublicSource
 from hunt.jobs.sources.remotive import RemotiveSource
 from hunt.jobs.sources.url_paste import UrlPasteSource
 
@@ -18,6 +19,7 @@ class HuntRequest(BaseModel):
     query: str | None = None
     per_source_limit: int = Field(25, ge=1, le=100)
     use_remotive: bool = True
+    use_linkedin: bool = True
 
 
 class IngestUrlRequest(BaseModel):
@@ -70,6 +72,8 @@ async def trigger_hunt(req: HuntRequest, user: User = Depends(get_current_user))
     sources = []
     if req.use_remotive:
         sources.append(RemotiveSource())
+    if req.use_linkedin:
+        sources.append(LinkedinPublicSource())
     if not sources:
         raise HTTPException(400, "at least one source required")
     persisted = await hunt(
