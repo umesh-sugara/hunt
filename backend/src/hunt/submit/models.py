@@ -76,7 +76,7 @@ class RateLimitState(Document):
     user_id: Annotated[str, Indexed()]
     platform: str
     date_iso: str  # e.g. "2026-05-11" (UTC)
-    count: int = 0
+    used: int = 0  # renamed from `count` to avoid Beanie .count() shadow
 
     class Settings:
         name = "rate_limit_state"

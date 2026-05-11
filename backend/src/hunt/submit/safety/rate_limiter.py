@@ -64,17 +64,17 @@ async def check_and_reserve(user_id: str, platform: str) -> Reservation:
     coll = RateLimitState.get_motor_collection()
     doc = await coll.find_one_and_update(
         {"user_id": user_id, "platform": platform, "date_iso": date_iso},
-        {"$inc": {"count": 1}, "$setOnInsert": {"_class_id": None}},
+        {"$inc": {"used": 1}, "$setOnInsert": {"_class_id": None}},
         upsert=True,
         return_document=ReturnDocument.AFTER,
     )
-    count_after = int(doc["count"])
+    count_after = int(doc["used"])
 
     if count_after > cap:
         # Over cap — revert
         await coll.update_one(
             {"user_id": user_id, "platform": platform, "date_iso": date_iso},
-            {"$inc": {"count": -1}},
+            {"$inc": {"used": -1}},
         )
         return Reservation(
             allowed=False,
@@ -111,7 +111,7 @@ async def release(reservation: Reservation) -> None:
             "platform": reservation.platform,
             "date_iso": reservation.date_iso,
         },
-        {"$inc": {"count": -1}},
+        {"$inc": {"used": -1}},
     )
 
 
@@ -120,7 +120,7 @@ async def current_state(user_id: str) -> list[dict]:
     date_iso = today_iso()
     coll = RateLimitState.get_motor_collection()
     cursor = coll.find({"user_id": user_id, "date_iso": date_iso})
-    rows = {row["platform"]: int(row["count"]) async for row in cursor}
+    rows = {row["platform"]: int(row["used"]) async for row in cursor}
 
     return [
         {
