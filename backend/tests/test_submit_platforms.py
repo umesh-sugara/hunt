@@ -42,7 +42,9 @@ ALL_SUBMITTERS = [
 
 
 def _job() -> Job:
-    return Job(
+    # model_construct bypasses Beanie's __init__ collection-getter — these are
+    # pure unit tests, no DB involvement, no lifespan needed.
+    return Job.model_construct(
         user_id="u1",
         source="naukri",
         external_id="x1",
@@ -50,10 +52,16 @@ def _job() -> Job:
         company="Test Co",
         url="https://example.test/jobs/1",
         description="Need Python + RAG.",
+        location=None,
+        remote=False,
+        posted_at=None,
+        salary_min=None,
+        salary_max=None,
         legitimacy_score=0.95,
         legitimacy_reasons=[],
         match_score=0.85,
         rank_score=0.9,
+        status="shortlisted",
     )
 
 
@@ -64,13 +72,15 @@ def _artifact() -> TailoredArtifact:
         summary="...",
         blocks=[ResumeBlock(heading="Skills", bullets=["Python"])],
     )
-    return TailoredArtifact(
+    return TailoredArtifact.model_construct(
         user_id="u1",
         job_id="job1",
+        tailored_artifact_id=None,
         resume=resume,
         cover_letter="...",
         critic_verdict=CriticVerdict(verdict="pass", score=0.92, issues=[]),
         revision_count=0,
+        pdf_path=None,
     )
 
 

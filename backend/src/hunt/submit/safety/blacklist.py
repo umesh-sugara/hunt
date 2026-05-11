@@ -22,17 +22,26 @@ def normalize(company_name: str) -> str:
 
 
 async def is_blacklisted(user_id: str, company_name: str) -> bool:
-    """True if company is in global seed OR per-user blacklist."""
+    """True if company is blacklisted globally or for this user.
+
+    Matching is prefix-based on the normalized form: a blacklist entry
+    'anthropic' matches incoming names like 'Anthropic', 'Anthropic, PBC',
+    'Anthropic Inc.', 'Anthropic 2026'. False positives on unrelated names
+    like 'Acme Anthropic' are avoided because the entry must match at the
+    START of the normalized string.
+    """
     norm = normalize(company_name)
     if not norm:
         return False
-    hit = await CompanyBlacklist.find_one(
-        {
-            "company_name_normalized": norm,
-            "$or": [{"user_id": None}, {"user_id": user_id}],
-        }
-    )
-    return hit is not None
+    # Pull candidate entries (global + user). Set is small (~50-100); in-Python
+    # prefix-check is faster than a regex query and easier to reason about.
+    entries = await CompanyBlacklist.find(
+        {"$or": [{"user_id": None}, {"user_id": user_id}]}
+    ).to_list()
+    for entry in entries:
+        if entry.company_name_normalized and norm.startswith(entry.company_name_normalized):
+            return True
+    return False
 
 
 async def seed_global_blacklist() -> int:

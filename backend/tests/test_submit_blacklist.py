@@ -26,10 +26,12 @@ def test_normalize_lowercases_and_strips_punct():
 
 @pytest.mark.asyncio
 async def test_seed_inserts_global_entries_idempotently(app):
+    # Lifespan auto-seeds on startup; clear and re-seed to validate idempotency.
+    await CompanyBlacklist.find(CompanyBlacklist.user_id == None).delete()  # noqa: E711
     n1 = await seed_global_blacklist()
-    assert n1 > 0  # something was inserted
+    assert n1 > 0  # fresh seed inserts
     n2 = await seed_global_blacklist()
-    assert n2 == 0  # idempotent
+    assert n2 == 0  # second call is a no-op
 
 
 @pytest.mark.asyncio

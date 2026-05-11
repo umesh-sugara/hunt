@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from beanie import PydanticObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from hunt.auth.dependencies import get_current_user
@@ -148,10 +149,14 @@ async def add_blacklist(
     return _bl_to_out(doc)
 
 
-@router.delete("/blacklist/{entry_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/blacklist/{entry_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+)
 async def delete_blacklist(
     entry_id: str, user: User = Depends(get_current_user)
-) -> None:
+):
     doc = await CompanyBlacklist.get(PydanticObjectId(entry_id))
     if doc is None:
         raise HTTPException(404, "entry not found")
@@ -160,3 +165,4 @@ async def delete_blacklist(
     if doc.user_id != str(user.id):
         raise HTTPException(403, "not your entry")
     await doc.delete()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
