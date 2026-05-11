@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     )
     email_poll_minutes: int = Field(120, alias="EMAIL_POLL_MINUTES")
 
+    submit_stop_file: str = Field("data/STOP", alias="SUBMIT_STOP_FILE")
+    submit_screenshot_dir: str = Field("data/screenshots", alias="SUBMIT_SCREENSHOT_DIR")
+    submit_cookies_dir: str = Field("data/cookies", alias="SUBMIT_COOKIES_DIR")
+    submit_cookies_max_age_days: int = Field(30, alias="SUBMIT_COOKIES_MAX_AGE_DAYS")
+
     stripe_secret_key: str = Field("", alias="STRIPE_SECRET_KEY")
     stripe_price_id: str = Field("", alias="STRIPE_PRICE_ID")
     stripe_webhook_secret: str = Field("", alias="STRIPE_WEBHOOK_SECRET")
