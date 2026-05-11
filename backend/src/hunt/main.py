@@ -18,8 +18,28 @@ async def lifespan(_app: FastAPI):
     from hunt.cockpit.models import AgentEvent
     from hunt.email.models import EmailAccount, EmailMessage, Interview
     from hunt.jobs.models import Job
+    from hunt.submit.models import (
+        Application,
+        CompanyBlacklist,
+        KillSwitchFlag,
+        RateLimitState,
+    )
 
-    await init_db([User, Session, Job, TailoredArtifact, EmailAccount, EmailMessage, Interview, CoachSession, AgentEvent])
+    await init_db([
+        User,
+        Session,
+        Job,
+        TailoredArtifact,
+        EmailAccount,
+        EmailMessage,
+        Interview,
+        CoachSession,
+        AgentEvent,
+        Application,
+        CompanyBlacklist,
+        RateLimitState,
+        KillSwitchFlag,
+    ])
     log.info("app_started")
     yield
     await close_db()
