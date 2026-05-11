@@ -18,11 +18,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from hunt.apply.models import TailoredArtifact
+from hunt.config import get_settings
 from hunt.jobs.models import Job
 from hunt.logging import log
 from hunt.persona.models import PersonaIn
 from hunt.persona.repo import PersonaRepo
-from hunt.submit.models import SubmitStatus
+from hunt.submit.models import SubmitMode, SubmitStatus
 from hunt.submit.platforms.base import (
     PlatformSubmitter,
     SubmitResult,
@@ -34,6 +35,40 @@ from hunt.submit.screening_qa import answer_questions
 
 if TYPE_CHECKING:
     from playwright.async_api import Page
+
+
+_HIGHLIGHT_SUBMIT_JS = """
+(sel) => {
+  const el = document.querySelector(sel);
+  if (!el) return false;
+  el.style.outline = '4px solid #ff4444';
+  el.style.outlineOffset = '4px';
+  el.style.boxShadow = '0 0 24px 4px rgba(255, 68, 68, 0.6)';
+  el.scrollIntoView({behavior: 'smooth', block: 'center'});
+  const banner = document.createElement('div');
+  banner.id = '__hunt_form_fill_banner';
+  banner.textContent = 'HUNT pre-filled this form. Review and click Submit yourself.';
+  Object.assign(banner.style, {
+    position: 'fixed', top: '0', left: '0', right: '0',
+    background: '#ff4444', color: 'white', padding: '14px',
+    fontSize: '16px', fontWeight: '600', textAlign: 'center',
+    zIndex: '999999', fontFamily: 'system-ui, sans-serif',
+  });
+  if (!document.getElementById('__hunt_form_fill_banner')) {
+    document.body.appendChild(banner);
+  }
+  return true;
+}
+"""
+
+
+def current_submit_mode() -> SubmitMode:
+    raw = (get_settings().submit_mode or "form_fill_only").lower().strip()
+    try:
+        return SubmitMode(raw)
+    except ValueError:
+        log.warning("invalid_submit_mode", value=raw, fallback="form_fill_only")
+        return SubmitMode.FORM_FILL_ONLY
 
 
 @dataclass(frozen=True)
@@ -155,10 +190,29 @@ class T1EasyApplyFlow(PlatformSubmitter):
                 )
                 await self._fill_answers(page, screening_answers)
 
-        # 6. Click submit
-        await page.click(sel.submit_button)
+        mode = current_submit_mode()
 
-        # 7. Wait for confirmation (success xor failure)
+        if mode == SubmitMode.FORM_FILL_ONLY:
+            # 6a. Form is filled. Highlight submit button + banner, then STOP.
+            try:
+                await page.evaluate(_HIGHLIGHT_SUBMIT_JS, sel.submit_button)
+            except Exception as exc:  # noqa: BLE001
+                # Highlight is cosmetic; never fail the run on it
+                log.debug("highlight_failed", platform=self.platform_name, error=str(exc))
+
+            screenshot = await take_confirmation_screenshot(
+                page, user_id=user_id, job_id=str(job.id), platform=self.platform_name
+            )
+            return SubmitResult(
+                status=SubmitStatus.READY_FOR_SUBMIT,
+                platform=self.platform_name,
+                confirmation_url=page.url,
+                confirmation_screenshot_path=str(screenshot),
+                screening_answers=screening_answers,
+            )
+
+        # 6b. AUTO_SUBMIT mode — actually click submit (ToS-violating; opt-in only)
+        await page.click(sel.submit_button)
         outcome = await self._wait_for_outcome(page)
 
         screenshot = await take_confirmation_screenshot(

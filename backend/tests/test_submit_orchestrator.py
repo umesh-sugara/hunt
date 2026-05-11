@@ -20,6 +20,26 @@ from hunt.submit.platforms.base import SubmitResult
 from hunt.submit.safety.kill_switch import set_user_kill
 
 
+@pytest.fixture
+def auto_submit_mode(monkeypatch):
+    """Force AUTO_SUBMIT mode for tests that assert the click-submit path."""
+    monkeypatch.setenv("SUBMIT_MODE", "auto_submit")
+    from hunt.config import get_settings
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    yield
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+
+
+@pytest.fixture
+def form_fill_mode(monkeypatch):
+    """Force FORM_FILL_ONLY mode (default)."""
+    monkeypatch.setenv("SUBMIT_MODE", "form_fill_only")
+    from hunt.config import get_settings
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    yield
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+
+
 async def _make_job(user_id: str, source: str, company: str, ext: str) -> Job:
     job = Job(
         user_id=user_id,
@@ -114,14 +134,46 @@ async def test_kill_switch_exits_early(app, stub_active_hours, stub_playwright_s
     await set_user_kill("u1", enabled=True, reason="paused for review")
 
     summary = await run_daily_submits(user_id="u1", target_total_today=10)
-    assert summary.submitted == 0
+    assert summary.total_completed == 0
     assert summary.candidates_considered == 0  # bailed before fetching
     apps = await Application.find_all().to_list()
     assert len(apps) == 0
 
 
 @pytest.mark.asyncio
-async def test_happy_path_submits_jobs(app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch):
+async def test_form_fill_mode_prepares_jobs(form_fill_mode, app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch):
+    """Default mode: orchestrator counts in `prepared`, not `submitted`. Job stays shortlisted."""
+    j1 = await _make_job("u1", "naukri", "Acme", "x1")
+    j2 = await _make_job("u1", "wellfound", "Beta Co", "x2")
+
+    monkeypatch.setitem(
+        __import__("hunt.submit.orchestrator", fromlist=["SUBMITTER_REGISTRY"]).SUBMITTER_REGISTRY,
+        "naukri",
+        _patch_submitter("naukri", status=SubmitStatus.READY_FOR_SUBMIT),
+    )
+    monkeypatch.setitem(
+        __import__("hunt.submit.orchestrator", fromlist=["SUBMITTER_REGISTRY"]).SUBMITTER_REGISTRY,
+        "wellfound",
+        _patch_submitter("wellfound", status=SubmitStatus.READY_FOR_SUBMIT),
+    )
+
+    summary = await run_daily_submits(user_id="u1", target_total_today=10)
+    assert summary.mode == "form_fill_only"
+    assert summary.prepared == 2
+    assert summary.submitted == 0
+    assert summary.failed == 0
+    assert summary.total_completed == 2
+
+    # Jobs STAY shortlisted — user marks 'applied' after they actually click
+    j1_fresh = await Job.get(j1.id)
+    j2_fresh = await Job.get(j2.id)
+    assert j1_fresh.status == "shortlisted"
+    assert j2_fresh.status == "shortlisted"
+
+
+@pytest.mark.asyncio
+async def test_auto_submit_mode_submits_jobs(auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch):
+    """Opt-in AUTO_SUBMIT: orchestrator counts in `submitted` + Job marked 'applied'."""
     j1 = await _make_job("u1", "naukri", "Acme", "x1")
     j2 = await _make_job("u1", "wellfound", "Beta Co", "x2")
 
@@ -137,16 +189,16 @@ async def test_happy_path_submits_jobs(app, stub_active_hours, stub_playwright_s
     )
 
     summary = await run_daily_submits(user_id="u1", target_total_today=10)
+    assert summary.mode == "auto_submit"
     assert summary.submitted == 2
+    assert summary.prepared == 0
     assert summary.failed == 0
 
-    # Job statuses updated to 'applied'
     j1_fresh = await Job.get(j1.id)
     j2_fresh = await Job.get(j2.id)
     assert j1_fresh.status == "applied"
     assert j2_fresh.status == "applied"
 
-    # Applications persisted
     apps = await Application.find(Application.user_id == "u1").to_list()
     assert len(apps) == 2
     assert all(a.status == SubmitStatus.SUBMITTED.value for a in apps)
@@ -163,11 +215,11 @@ async def test_blacklisted_company_skipped(app, stub_active_hours, stub_playwrig
     monkeypatch.setitem(
         __import__("hunt.submit.orchestrator", fromlist=["SUBMITTER_REGISTRY"]).SUBMITTER_REGISTRY,
         "naukri",
-        _patch_submitter("naukri", status=SubmitStatus.SUBMITTED),
+        _patch_submitter("naukri", status=SubmitStatus.READY_FOR_SUBMIT),
     )
 
     summary = await run_daily_submits(user_id="u1", target_total_today=5)
-    assert summary.submitted == 0
+    assert summary.total_completed == 0
     assert summary.skipped_blacklist == 1
 
     apps = await Application.find(Application.user_id == "u1").to_list()
@@ -207,7 +259,7 @@ async def test_critic_low_score_blocks_submit(app, stub_active_hours, stub_playw
     monkeypatch.setattr("hunt.submit.orchestrator.tailor_with_critic", low_score_tailor)
 
     summary = await run_daily_submits(user_id="u1", target_total_today=5)
-    assert summary.submitted == 0
+    assert summary.total_completed == 0
     assert summary.skipped_critic == 1
 
     apps = await Application.find(Application.user_id == "u1").to_list()
@@ -224,11 +276,11 @@ async def test_rate_limit_skips(app, stub_active_hours, stub_playwright_session,
     monkeypatch.setitem(
         __import__("hunt.submit.orchestrator", fromlist=["SUBMITTER_REGISTRY"]).SUBMITTER_REGISTRY,
         "naukri",
-        _patch_submitter("naukri", status=SubmitStatus.SUBMITTED),
+        _patch_submitter("naukri", status=SubmitStatus.READY_FOR_SUBMIT),
     )
 
     summary = await run_daily_submits(user_id="u1", target_total_today=100)
-    assert summary.submitted == 25  # capped
+    assert summary.total_completed == 25  # capped
     assert summary.skipped_rate_limit == 2
 
 
@@ -237,5 +289,5 @@ async def test_no_submitter_for_source(app, stub_active_hours, stub_playwright_s
     """Jobs from sources without a T1 submitter (e.g. remotive) are skipped."""
     await _make_job("u1", "remotive", "RemoteCo", "x1")
     summary = await run_daily_submits(user_id="u1", target_total_today=5)
-    assert summary.submitted == 0
+    assert summary.total_completed == 0
     assert summary.skipped_no_submitter == 1

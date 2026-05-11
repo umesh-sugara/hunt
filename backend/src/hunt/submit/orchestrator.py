@@ -57,8 +57,10 @@ SUBMITTER_REGISTRY: dict[str, type["PlatformSubmitter"]] = {
 class RunSummary:
     user_id: str
     target_total_today: int
+    mode: str = "form_fill_only"
     candidates_considered: int = 0
-    submitted: int = 0
+    submitted: int = 0  # AUTO_SUBMIT mode: actually submitted
+    prepared: int = 0  # FORM_FILL_ONLY mode: form filled, awaiting human click
     skipped_blacklist: int = 0
     skipped_kill_switch: int = 0
     skipped_active_hours: int = 0
@@ -72,8 +74,10 @@ class RunSummary:
         return {
             "user_id": self.user_id,
             "target_total_today": self.target_total_today,
+            "mode": self.mode,
             "candidates_considered": self.candidates_considered,
             "submitted": self.submitted,
+            "prepared": self.prepared,
             "skipped_blacklist": self.skipped_blacklist,
             "skipped_kill_switch": self.skipped_kill_switch,
             "skipped_active_hours": self.skipped_active_hours,
@@ -84,13 +88,25 @@ class RunSummary:
             "captcha_paused": sorted(self.captcha_paused or set()),
         }
 
+    @property
+    def total_completed(self) -> int:
+        """Mode-agnostic count: prepared (form-fill) OR submitted (auto)."""
+        return self.submitted + self.prepared
+
 
 async def run_daily_submits(
     *,
     user_id: str,
     target_total_today: int = 100,
 ) -> RunSummary:
-    summary = RunSummary(user_id=user_id, target_total_today=target_total_today)
+    from hunt.submit.platforms._shared import current_submit_mode
+
+    mode = current_submit_mode()
+    summary = RunSummary(
+        user_id=user_id,
+        target_total_today=target_total_today,
+        mode=mode.value,
+    )
     summary.captcha_paused = set()
 
     # Gate 0: global kill switch (rechecked per-job too, but early exit if set)
@@ -129,7 +145,7 @@ async def run_daily_submits(
         return summary
 
     for job in candidates:
-        if summary.submitted >= target_total_today:
+        if summary.total_completed >= target_total_today:
             break
 
         # Recheck kill switch on every iteration (user can flip mid-run)
@@ -314,6 +330,21 @@ async def run_daily_submits(
                     "job_id": str(job.id),
                     "platform": platform,
                     "confirmation_url": result.confirmation_url,
+                },
+            )
+        elif result.status == SubmitStatus.READY_FOR_SUBMIT:
+            summary.prepared += 1
+            # Job stays in 'shortlisted'; user marks 'applied' via UI after they
+            # actually click submit in the visible browser
+            await event_bus.emit(
+                user_id=user_id,
+                kind="submit_ready",
+                agent="submitter",
+                summary=f"Form filled for {job.company} via {platform}; awaiting your click",
+                payload={
+                    "job_id": str(job.id),
+                    "platform": platform,
+                    "form_url": result.confirmation_url,
                 },
             )
         elif result.status == SubmitStatus.CAPTCHA:

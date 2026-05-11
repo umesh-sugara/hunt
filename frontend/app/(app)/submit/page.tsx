@@ -41,8 +41,10 @@ export default function SubmitPage() {
   const handleRun = async () => {
     try {
       const summary = await trigger.mutateAsync(target);
+      const completed = summary.mode === "form_fill_only" ? summary.prepared : summary.submitted;
+      const verb = summary.mode === "form_fill_only" ? "Prepared" : "Submitted";
       setLastSummary(
-        `Submitted ${summary.submitted}/${summary.candidates_considered} · ` +
+        `${verb} ${completed}/${summary.candidates_considered} (mode: ${summary.mode}) · ` +
         `skipped: bl=${summary.skipped_blacklist} hours=${summary.skipped_active_hours} ` +
         `cap=${summary.skipped_rate_limit} critic=${summary.skipped_critic} ` +
         `no_submitter=${summary.skipped_no_submitter} · failed=${summary.failed}` +
@@ -64,6 +66,13 @@ export default function SubmitPage() {
 
       <section className="space-y-3 border border-rule p-6">
         <h2 className="font-serif text-xl">Run now</h2>
+        <p className="text-sm text-muted">
+          Mode is set via the <code className="text-ink">SUBMIT_MODE</code> env var on
+          the backend. Default: <span className="text-ink">form_fill_only</span> — fills
+          forms in a visible browser, highlights the Submit button, and you click it
+          yourself (ToS-safe). Opt-in <span className="text-ink">auto_submit</span> mode
+          clicks Submit for you (violates platform ToS — use at your own risk).
+        </p>
         <div className="flex items-center gap-3">
           <label className="text-sm text-muted">target</label>
           <input
@@ -79,7 +88,7 @@ export default function SubmitPage() {
             disabled={trigger.isPending || kill?.enabled}
             className="border border-ink px-6 py-3 hover:bg-ink hover:text-paper transition disabled:opacity-40"
           >
-            {trigger.isPending ? "Running…" : "Run daily submits"}
+            {trigger.isPending ? "Running…" : "Run pipeline"}
           </button>
         </div>
         {kill?.enabled && (

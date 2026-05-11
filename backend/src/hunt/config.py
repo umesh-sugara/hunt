@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     submit_screenshot_dir: str = Field("data/screenshots", alias="SUBMIT_SCREENSHOT_DIR")
     submit_cookies_dir: str = Field("data/cookies", alias="SUBMIT_COOKIES_DIR")
     submit_cookies_max_age_days: int = Field(30, alias="SUBMIT_COOKIES_MAX_AGE_DAYS")
+    # form_fill_only (default, safe) | auto_submit (opt-in, ToS-violating)
+    submit_mode: str = Field("form_fill_only", alias="SUBMIT_MODE")
 
     stripe_secret_key: str = Field("", alias="STRIPE_SECRET_KEY")
     stripe_price_id: str = Field("", alias="STRIPE_PRICE_ID")

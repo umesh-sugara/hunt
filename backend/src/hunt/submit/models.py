@@ -18,6 +18,7 @@ class SubmitTier(str, Enum):
 
 class SubmitStatus(str, Enum):
     PENDING = "pending"
+    READY_FOR_SUBMIT = "ready_for_submit"  # form filled, awaiting human click
     SUBMITTED = "submitted"
     FAILED = "failed"
     RATE_LIMITED = "rate_limited"
@@ -26,6 +27,24 @@ class SubmitStatus(str, Enum):
     KILL_SWITCHED = "kill_switched"
     OUTSIDE_HOURS = "outside_hours"
     CAPTCHA = "captcha"
+
+
+class SubmitMode(str, Enum):
+    """How far the submitter goes.
+
+    FORM_FILL_ONLY (default, safe) — fills the form fields and resume upload,
+    highlights the platform's Submit button visually, then STOPS. The browser
+    stays open so the user can review and click Submit themselves. No ToS
+    violation: the human submits.
+
+    AUTO_SUBMIT (opt-in, risky) — also clicks the Submit button. Violates the
+    explicit ToS of LinkedIn / Naukri / Indeed / Wellfound / Foundit and risks
+    account suspension on detection. Only enable if you've accepted that risk
+    and have a fallback account.
+    """
+
+    FORM_FILL_ONLY = "form_fill_only"
+    AUTO_SUBMIT = "auto_submit"
 
 
 class Application(Document):

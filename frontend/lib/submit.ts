@@ -42,8 +42,10 @@ export type BlacklistEntry = {
 export type RunSummary = {
   user_id: string;
   target_total_today: number;
+  mode: "form_fill_only" | "auto_submit";
   candidates_considered: number;
   submitted: number;
+  prepared: number;
   skipped_blacklist: number;
   skipped_kill_switch: number;
   skipped_active_hours: number;

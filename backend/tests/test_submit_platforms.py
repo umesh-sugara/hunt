@@ -88,6 +88,7 @@ def _mock_page(
     page.set_input_files = AsyncMock()
     page.wait_for_selector = AsyncMock()
     page.screenshot = AsyncMock()
+    page.evaluate = AsyncMock(return_value=True)
     page.keyboard = MagicMock()
     page.keyboard.type = AsyncMock()
 
@@ -133,6 +134,26 @@ def _zero_humanlike_delay(monkeypatch):
     )
 
 
+@pytest.fixture
+def auto_submit_mode(monkeypatch):
+    """Force AUTO_SUBMIT mode for tests that exercise the click-submit path."""
+    monkeypatch.setenv("SUBMIT_MODE", "auto_submit")
+    from hunt.config import get_settings
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    yield
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+
+
+@pytest.fixture
+def form_fill_mode(monkeypatch):
+    """Force FORM_FILL_ONLY mode (default but explicit for test clarity)."""
+    monkeypatch.setenv("SUBMIT_MODE", "form_fill_only")
+    from hunt.config import get_settings
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    yield
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+
+
 @pytest.mark.parametrize("submitter_cls,name", ALL_SUBMITTERS)
 def test_each_submitter_has_required_selectors(submitter_cls, name):
     sel = submitter_cls.selectors
@@ -145,16 +166,31 @@ def test_each_submitter_has_required_selectors(submitter_cls, name):
 
 @pytest.mark.parametrize("submitter_cls,_", ALL_SUBMITTERS)
 @pytest.mark.asyncio
-async def test_happy_path_returns_submitted(submitter_cls, _, monkeypatch):
+async def test_form_fill_mode_returns_ready_for_submit(submitter_cls, _, form_fill_mode, monkeypatch):
+    """Default mode — form filled, banner injected, NO submit click, status=READY_FOR_SUBMIT."""
     page = _mock_page(success=True)
     sub = submitter_cls()
-
-    # screening_qa requires persona repo; bypass it by stubbing PersonaRepo
     monkeypatch.setattr(
         "hunt.submit.platforms._shared.PersonaRepo",
         MagicMock(return_value=MagicMock(fetch=lambda: MagicMock())),
     )
-    # No questions on this page, so screening_qa won't be called
+    result = await sub.submit(user_id="u1", job=_job(), artifact=_artifact(), page=page)
+    assert result.status == SubmitStatus.READY_FOR_SUBMIT
+    assert result.platform == submitter_cls.platform_name
+    # evaluate() called to inject highlight banner
+    assert page.evaluate.called
+
+
+@pytest.mark.parametrize("submitter_cls,_", ALL_SUBMITTERS)
+@pytest.mark.asyncio
+async def test_auto_submit_mode_returns_submitted(submitter_cls, _, auto_submit_mode, monkeypatch):
+    """Opt-in AUTO_SUBMIT mode — actually clicks submit, status=SUBMITTED on success."""
+    page = _mock_page(success=True)
+    sub = submitter_cls()
+    monkeypatch.setattr(
+        "hunt.submit.platforms._shared.PersonaRepo",
+        MagicMock(return_value=MagicMock(fetch=lambda: MagicMock())),
+    )
     result = await sub.submit(user_id="u1", job=_job(), artifact=_artifact(), page=page)
     assert result.status == SubmitStatus.SUBMITTED
     assert result.platform == submitter_cls.platform_name
@@ -171,7 +207,8 @@ async def test_naukri_captcha_returns_early():
 
 
 @pytest.mark.asyncio
-async def test_failure_outcome_returns_failed():
+async def test_failure_outcome_returns_failed(auto_submit_mode):
+    """Confirmation-failure is only meaningful in AUTO_SUBMIT mode."""
     page = _mock_page(success=False)
     sub = WellfoundSubmitter()
     result = await sub.submit(user_id="u1", job=_job(), artifact=_artifact(), page=page)
@@ -191,7 +228,8 @@ async def test_unexpected_exception_is_captured():
 
 
 @pytest.mark.asyncio
-async def test_screening_questions_are_answered(monkeypatch, tmp_path):
+async def test_screening_questions_are_answered(form_fill_mode, monkeypatch, tmp_path):
+    """Screening QA runs in both modes; verify in FORM_FILL_ONLY (the default)."""
     page = _mock_page(success=True, questions=["Years of Python?", "Notice period?"])
 
     fake_answers = {"Years of Python?": "4 years.", "Notice period?": "30 days."}
@@ -207,5 +245,5 @@ async def test_screening_questions_are_answered(monkeypatch, tmp_path):
 
     sub = NaukriSubmitter()
     result = await sub.submit(user_id="u1", job=_job(), artifact=_artifact(), page=page)
-    assert result.status == SubmitStatus.SUBMITTED
+    assert result.status == SubmitStatus.READY_FOR_SUBMIT
     assert result.screening_answers == fake_answers
