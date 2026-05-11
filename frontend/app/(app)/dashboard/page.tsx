@@ -5,6 +5,7 @@ import { useEffect } from "react";
 import { useLogout, useMe } from "../../../lib/auth";
 import { usePersona } from "../../../lib/persona";
 import { useConnectEmail, useEmailStatus, useSyncEmail } from "../../../lib/email";
+import { useKillSwitch, useRateLimits } from "../../../lib/submit";
 
 export default function DashboardPage() {
   const { data: user, isLoading } = useMe();
@@ -65,6 +66,10 @@ export default function DashboardPage() {
       )}
 
       {hasPersona && (
+        <SubmitTile />
+      )}
+
+      {hasPersona && (
         <section className="border border-rule p-6">
           <h2 className="font-serif text-2xl">Cockpit</h2>
           <p className="text-muted mt-2">Live activity feed of every agent action.</p>
@@ -72,6 +77,32 @@ export default function DashboardPage() {
         </section>
       )}
     </main>
+  );
+}
+
+function SubmitTile() {
+  const router = useRouter();
+  const { data: rateLimits } = useRateLimits();
+  const { data: kill } = useKillSwitch();
+
+  const totalUsed = (rateLimits ?? []).reduce((acc, r) => acc + r.used, 0);
+  const totalCap = (rateLimits ?? []).reduce((acc, r) => acc + r.cap, 0);
+
+  return (
+    <section className="border border-rule p-6">
+      <h2 className="font-serif text-2xl">Daily submit</h2>
+      <p className="text-muted mt-2">
+        Autonomous applications across 5 platforms.
+        Today: <span className="text-ink">{totalUsed}/{totalCap}</span>
+        {kill?.enabled && <span className="text-accent"> · halted</span>}
+      </p>
+      <button
+        onClick={() => router.push("/submit")}
+        className="mt-4 border border-ink px-4 py-2 hover:bg-ink hover:text-paper transition"
+      >
+        Open submit
+      </button>
+    </section>
   );
 }
 
