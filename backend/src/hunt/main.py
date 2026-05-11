@@ -40,6 +40,13 @@ async def lifespan(_app: FastAPI):
         RateLimitState,
         KillSwitchFlag,
     ])
+
+    from hunt.submit.safety.blacklist import seed_global_blacklist
+
+    seeded = await seed_global_blacklist()
+    if seeded:
+        log.info("blacklist_seeded", inserted=seeded)
+
     log.info("app_started")
     yield
     await close_db()
