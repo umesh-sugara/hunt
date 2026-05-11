@@ -102,6 +102,10 @@ def create_app() -> FastAPI:
 
     app.include_router(cockpit_router, prefix="/cockpit", tags=["cockpit"])
 
+    from hunt.submit.router import router as submit_router
+
+    app.include_router(submit_router, prefix="/submit", tags=["submit"])
+
     return app
 
 
