@@ -11,9 +11,15 @@ from hunt.persona.repo import PersonaRepo
 
 
 MAX_REVISIONS = 2
+SUBMIT_GATE_SCORE = 0.80  # matches hunt.submit.tier_router.SUBMIT_GATE_SCORE
 
 
-async def tailor_with_critic(*, user_id: str, job_id: str) -> TailoredArtifact:
+async def tailor_with_critic(
+    *,
+    user_id: str,
+    job_id: str,
+    submit_after_pass: bool = False,
+) -> TailoredArtifact:
     job = await Job.get(PydanticObjectId(job_id))
     if job is None or job.user_id != user_id:
         raise ValueError("job not found")
@@ -76,4 +82,17 @@ async def tailor_with_critic(*, user_id: str, job_id: str) -> TailoredArtifact:
         summary=f"Tailor done · {verdict.verdict}",
         payload={"job_id": job_id, "revisions": doc.revision_count},
     )
+
+    if (
+        submit_after_pass
+        and verdict.verdict == "pass"
+        and verdict.score >= SUBMIT_GATE_SCORE
+    ):
+        # Lazy import to avoid circular: submit.orchestrator imports apply.orchestrator
+        from hunt.submit.orchestrator import attempt_single
+
+        await attempt_single(
+            user_id=user_id, job_id=job_id, artifact_id=str(doc.id)
+        )
+
     return doc
