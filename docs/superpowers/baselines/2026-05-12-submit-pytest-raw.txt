@@ -1,0 +1,137 @@
+C:\Users\Lenovo\AppData\Local\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\local-packages\Python313\site-packages\requests\__init__.py:113: RequestsDependencyWarning: urllib3 (2.6.3) or chardet (7.0.1)/charset_normalizer (3.4.6) doesn't match a supported version!
+  warnings.warn(
+============================= test session starts =============================
+platform win32 -- Python 3.13.13, pytest-8.4.2, pluggy-1.6.0 -- C:\Users\Lenovo\AppData\Local\Microsoft\WindowsApps\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\python.exe
+cachedir: .pytest_cache
+metadata: {'Python': '3.13.13', 'Platform': 'Windows-11-10.0.26200-SP0', 'Packages': {'pytest': '8.4.2', 'pluggy': '1.6.0'}, 'Plugins': {'anyio': '4.12.1', 'langsmith': '0.7.16', 'asyncio': '0.23.8', 'html': '4.0.2', 'metadata': '3.1.1', 'mock': '3.15.1', 'ordering': '0.6', 'rerunfailures': '16.1', 'xdist': '3.8.0', 'seleniumbase': '4.47.4'}, 'AWS_REGION': 'us-east-1'}
+rootdir: D:\hunt\backend
+configfile: pyproject.toml
+plugins: anyio-4.12.1, langsmith-0.7.16, asyncio-0.23.8, html-4.0.2, metadata-3.1.1, mock-3.15.1, ordering-0.6, rerunfailures-16.1, xdist-3.8.0, seleniumbase-4.47.4
+asyncio: mode=Mode.AUTO
+collecting ... collected 96 items
+
+tests/test_submit_api.py::test_run_requires_auth PASSED                  [  1%]
+tests/test_submit_api.py::test_kill_switch_get_and_set PASSED            [  2%]
+tests/test_submit_api.py::test_run_with_kill_switch_returns_empty_summary PASSED [  3%]
+tests/test_submit_api.py::test_rate_limits_endpoint_lists_all_platforms PASSED [  4%]
+tests/test_submit_api.py::test_blacklist_global_visible_after_signup PASSED [  5%]
+tests/test_submit_api.py::test_blacklist_add_per_user PASSED             [  6%]
+tests/test_submit_api.py::test_blacklist_delete_user_entry PASSED        [  7%]
+tests/test_submit_api.py::test_blacklist_cannot_delete_global PASSED     [  8%]
+tests/test_submit_api.py::test_applications_listing PASSED               [  9%]
+tests/test_submit_blacklist.py::test_normalize_lowercases_and_strips_punct PASSED [ 10%]
+tests/test_submit_blacklist.py::test_seed_inserts_global_entries_idempotently PASSED [ 11%]
+tests/test_submit_blacklist.py::test_global_seed_blocks_known_company PASSED [ 12%]
+tests/test_submit_blacklist.py::test_unknown_company_not_blacklisted PASSED [ 13%]
+tests/test_submit_blacklist.py::test_per_user_blacklist_adds PASSED      [ 14%]
+tests/test_submit_blacklist.py::test_per_user_blacklist_doesnt_shadow_global PASSED [ 15%]
+tests/test_submit_kill_switch.py::test_default_state_not_killed PASSED   [ 16%]
+tests/test_submit_kill_switch.py::test_file_kill_switch_activates PASSED [ 17%]
+tests/test_submit_kill_switch.py::test_user_kill_switch_isolated PASSED  [ 18%]
+tests/test_submit_kill_switch.py::test_user_kill_switch_disable_clears PASSED [ 19%]
+tests/test_submit_kill_switch.py::test_both_switches_combine_reasons PASSED [ 20%]
+tests/test_submit_orchestrator.py::test_kill_switch_exits_early PASSED   [ 21%]
+tests/test_submit_orchestrator.py::test_form_fill_mode_prepares_jobs PASSED [ 22%]
+tests/test_submit_orchestrator.py::test_auto_submit_mode_submits_jobs PASSED [ 23%]
+tests/test_submit_orchestrator.py::test_blacklisted_company_skipped PASSED [ 25%]
+tests/test_submit_orchestrator.py::test_captcha_pauses_platform PASSED   [ 26%]
+tests/test_submit_orchestrator.py::test_critic_low_score_blocks_submit PASSED [ 27%]
+tests/test_submit_orchestrator.py::test_rate_limit_skips PASSED          [ 28%]
+tests/test_submit_orchestrator.py::test_no_submitter_for_source PASSED   [ 29%]
+tests/test_submit_platforms.py::test_each_submitter_has_required_selectors[NaukriSubmitter-naukri] PASSED [ 30%]
+tests/test_submit_platforms.py::test_each_submitter_has_required_selectors[IndeedSubmitter-indeed] PASSED [ 31%]
+tests/test_submit_platforms.py::test_each_submitter_has_required_selectors[WellfoundSubmitter-wellfound] PASSED [ 32%]
+tests/test_submit_platforms.py::test_each_submitter_has_required_selectors[FounditSubmitter-foundit] PASSED [ 33%]
+tests/test_submit_platforms.py::test_each_submitter_has_required_selectors[LinkedInEasyApplySubmitter-linkedin_easy_apply] PASSED [ 34%]
+tests/test_submit_platforms.py::test_form_fill_mode_returns_ready_for_submit[NaukriSubmitter-naukri] PASSED [ 35%]
+tests/test_submit_platforms.py::test_form_fill_mode_returns_ready_for_submit[IndeedSubmitter-indeed] PASSED [ 36%]
+tests/test_submit_platforms.py::test_form_fill_mode_returns_ready_for_submit[WellfoundSubmitter-wellfound] PASSED [ 37%]
+tests/test_submit_platforms.py::test_form_fill_mode_returns_ready_for_submit[FounditSubmitter-foundit] PASSED [ 38%]
+tests/test_submit_platforms.py::test_form_fill_mode_returns_ready_for_submit[LinkedInEasyApplySubmitter-linkedin_easy_apply] PASSED [ 39%]
+tests/test_submit_platforms.py::test_auto_submit_mode_returns_submitted[NaukriSubmitter-naukri] PASSED [ 40%]
+tests/test_submit_platforms.py::test_auto_submit_mode_returns_submitted[IndeedSubmitter-indeed] PASSED [ 41%]
+tests/test_submit_platforms.py::test_auto_submit_mode_returns_submitted[WellfoundSubmitter-wellfound] PASSED [ 42%]
+tests/test_submit_platforms.py::test_auto_submit_mode_returns_submitted[FounditSubmitter-foundit] PASSED [ 43%]
+tests/test_submit_platforms.py::test_auto_submit_mode_returns_submitted[LinkedInEasyApplySubmitter-linkedin_easy_apply] PASSED [ 44%]
+tests/test_submit_platforms.py::test_naukri_captcha_returns_early PASSED [ 45%]
+tests/test_submit_platforms.py::test_failure_outcome_returns_failed PASSED [ 46%]
+tests/test_submit_platforms.py::test_unexpected_exception_is_captured PASSED [ 47%]
+tests/test_submit_platforms.py::test_screening_questions_are_answered PASSED [ 48%]
+tests/test_submit_playwright_session.py::test_missing_cookies_raises PASSED [ 50%]
+tests/test_submit_playwright_session.py::test_fresh_cookies_pass PASSED  [ 51%]
+tests/test_submit_playwright_session.py::test_stale_cookies_raise PASSED [ 52%]
+tests/test_submit_playwright_session.py::test_cookie_path_layout PASSED  [ 53%]
+tests/test_submit_playwright_session.py::test_write_cookies_creates_parent_dirs PASSED [ 54%]
+tests/test_submit_rate_limiter.py::test_first_reservation_allowed PASSED [ 55%]
+tests/test_submit_rate_limiter.py::test_reservations_increment_until_cap PASSED [ 56%]
+tests/test_submit_rate_limiter.py::test_unknown_platform_denied PASSED   [ 57%]
+tests/test_submit_rate_limiter.py::test_users_isolated PASSED            [ 58%]
+tests/test_submit_rate_limiter.py::test_counter_resets_at_midnight_utc PASSED [ 59%]
+tests/test_submit_rate_limiter.py::test_release_decrements PASSED        [ 60%]
+tests/test_submit_rate_limiter.py::test_release_on_denied_is_noop PASSED [ 61%]
+tests/test_submit_rate_limiter.py::test_today_iso_format PASSED          [ 62%]
+tests/test_submit_rate_limiter.py::test_current_state_returns_all_platforms PASSED [ 63%]
+tests/test_submit_scheduler.py::test_linkedin_inside_morning_window PASSED [ 64%]
+tests/test_submit_scheduler.py::test_linkedin_outside_lunch_gap PASSED   [ 65%]
+tests/test_submit_scheduler.py::test_linkedin_inside_afternoon_window PASSED [ 66%]
+tests/test_submit_scheduler.py::test_linkedin_before_window PASSED       [ 67%]
+tests/test_submit_scheduler.py::test_linkedin_after_window PASSED        [ 68%]
+tests/test_submit_scheduler.py::test_naukri_during_indian_workday PASSED [ 69%]
+tests/test_submit_scheduler.py::test_naukri_late_night PASSED            [ 70%]
+tests/test_submit_scheduler.py::test_wellfound_is_24_7 PASSED            [ 71%]
+tests/test_submit_scheduler.py::test_unknown_platform PASSED             [ 72%]
+tests/test_submit_scheduler.py::test_uses_current_time_when_no_arg PASSED [ 73%]
+tests/test_submit_scheduler.py::test_naive_datetime_treated_as_utc PASSED [ 75%]
+tests/test_submit_screening_qa.py::test_returns_clean_answers PASSED     [ 76%]
+tests/test_submit_screening_qa.py::test_empty_question_list_returns_empty PASSED [ 77%]
+tests/test_submit_screening_qa.py::test_style_violation_triggers_retry_with_clean_second_pass PASSED [ 78%]
+tests/test_submit_screening_qa.py::test_repeated_violation_falls_back_to_canned PASSED [ 79%]
+tests/test_submit_screening_qa.py::test_mixed_clean_and_dirty_only_dirty_falls_back PASSED [ 80%]
+tests/test_submit_style_guard.py::test_empty_text_is_clean PASSED        [ 81%]
+tests/test_submit_style_guard.py::test_clean_text_passes PASSED          [ 82%]
+tests/test_submit_style_guard.py::test_as_an_ai_caught PASSED            [ 83%]
+tests/test_submit_style_guard.py::test_im_passionate_caught PASSED       [ 84%]
+tests/test_submit_style_guard.py::test_synergize_caught PASSED           [ 85%]
+tests/test_submit_style_guard.py::test_leverage_caught PASSED            [ 86%]
+tests/test_submit_style_guard.py::test_cutting_edge_caught PASSED        [ 87%]
+tests/test_submit_style_guard.py::test_case_insensitive PASSED           [ 88%]
+tests/test_submit_style_guard.py::test_multiple_hits_all_listed PASSED   [ 89%]
+tests/test_submit_style_guard.py::test_banned_phrases_exposed PASSED     [ 90%]
+tests/test_submit_tier_router.py::test_critic_block_routes_to_skip PASSED [ 91%]
+tests/test_submit_tier_router.py::test_critic_revise_routes_to_skip PASSED [ 92%]
+tests/test_submit_tier_router.py::test_critic_low_score_blocks_even_on_pass PASSED [ 93%]
+tests/test_submit_tier_router.py::test_t1_platform_with_clean_critic_routes_t1 PASSED [ 94%]
+tests/test_submit_tier_router.py::test_linkedin_aliases_route_t1 PASSED  [ 95%]
+tests/test_submit_tier_router.py::test_blacklisted_company_routes_to_skip_pending_t3 PASSED [ 96%]
+tests/test_submit_tier_router.py::test_t2_platform_skipped_pending_sp13 PASSED [ 97%]
+tests/test_submit_tier_router.py::test_unknown_platform_skipped_no_submitter PASSED [ 98%]
+tests/test_submit_tier_router.py::test_critic_gate_runs_before_blacklist PASSED [100%]
+
+============================== warnings summary ===============================
+src\hunt\llm\gemini.py:6
+  D:\hunt\backend\src\hunt\llm\gemini.py:6: FutureWarning: 
+  
+  All support for the `google.generativeai` package has ended. It will no longer be receiving 
+  updates or bug fixes. Please switch to the `google.genai` package as soon as possible.
+  See README for more details:
+  
+  https://github.com/google-gemini/deprecated-generative-ai-python/blob/main/README.md
+  
+    import google.generativeai as genai
+
+tests/test_submit_api.py: 1920 warnings
+tests/test_submit_blacklist.py: 1228 warnings
+tests/test_submit_kill_switch.py: 1034 warnings
+tests/test_submit_orchestrator.py: 2308 warnings
+tests/test_submit_rate_limiter.py: 1836 warnings
+tests/test_submit_tier_router.py: 1836 warnings
+  C:\Users\Lenovo\AppData\Local\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\local-packages\Python313\site-packages\lazy_model\parser\new.py:107: PydanticDeprecatedSince211: Accessing the 'model_fields' attribute on the instance is deprecated. Instead, you should access this attribute from the model class. Deprecated in Pydantic V2.11 to be removed in V3.0.
+    res = object.__getattribute__(self, item)
+
+tests/test_submit_api.py: 8 warnings
+tests/test_submit_orchestrator.py: 93 warnings
+  C:\Users\Lenovo\AppData\Local\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\local-packages\Python313\site-packages\beanie\odm\utils\pydantic.py:33: PydanticDeprecatedSince211: Accessing the 'model_fields' attribute on the instance is deprecated. Instead, you should access this attribute from the model class. Deprecated in Pydantic V2.11 to be removed in V3.0.
+    return model.model_fields
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=============== 96 passed, 10264 warnings in 128.43s (0:02:08) ================
