@@ -15,8 +15,16 @@ OSS repositories cloned for **inspection and audit**, not for runtime import.
 3. **Pinned by clone.** All clones use `--depth 1`. If we need a specific commit later,
    record it in the corresponding `AUDIT_*.md`.
 
-4. **License compatibility.** All Tier-1 repos are MIT. India-specific clones must have
-   their license checked and recorded in `INDIA_SEARCH.md` before any porting.
+4. **License compatibility — not uniform.** Tier-1 clones use a mix:
+   - MIT: career-ops, ResumeFlow
+   - Apache-2.0: linkedin-mcp-server
+   - **AGPL-3.0: ApplyPilot, Jobs_Applier_AI_Agent_AIHawk** (copyleft — derived works inherit AGPL)
+
+   Per-repo license is recorded in each `AUDIT_<RepoName>.md`. Before porting code from
+   any AGPL-3.0 clone, decide: (a) inspiration-only (read patterns, write fresh in HUNT),
+   (b) extract non-code data (e.g., a JSON config of selectors with no creative threshold),
+   or (c) accept HUNT becoming AGPL. India-specific clones must have their license
+   recorded in `INDIA_SEARCH.md` before any porting.
 
 ## Layout
 
