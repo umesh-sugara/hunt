@@ -21,9 +21,13 @@ cv:
         start_date: 2025-08
         end_date: present
         highlights:
-          - "Building voice-AI counsellor for 1,400+ students (multi-turn dialogue + persona graph + real-time TTS/STT) and a multi-agent voting + dedup system over heterogeneous higher-ed data with Gemini 3 Flash + Claude Haiku 4.5 fallback routing under strict JSON schema validation."
-          - "Designed and shipped 3-layer multilingual hybrid-RAG backend: FAISS disk-MMAP (zero-RAM) + multilingual-e5-small (query:/passage: prefixing + L2 norm) + Reciprocal Rank Fusion (k=60) over vector + keyword search."
-          - "Stack: Python · FastAPI · MongoDB · FAISS · Gemini · Claude · AWS EC2/EBS/S3 · Redis · Docker."
+          - "Architected the Vidysea global universities data platform — SeleniumBase UC + BeautifulSoup scraper orchestrating 4 LLM browsers (ChatGPT · Google AI · Grok · Perplexity) over 100+ international portals → 3.5M+ raw records → 5-layer dedup → **100,000+ locked institutions** (universities · colleges · polytechnics · research) across two MongoDB databases, with hybrid Claude Haiku → Sonnet enrichment under v8 schema validation."
+          - "Built **Pathlynks** — world's largest career library (**59k+ careers**) with salary / growth / job-openings filters and AI personalize-recommendations search. Live at pathlynks.vidysea.com."
+          - "Shipped end-to-end **psychometric → AI report pipeline**: 6-test battery + multi-stage Claude pipeline producing a **32+ page** combined career-fit report; adopted by **10+ schools**."
+          - "Built **hybrid-RAG retrieval** for the universities DB: dense embeddings (multilingual-e5-small) + sparse keyword search fused via **Reciprocal Rank Fusion**; **FAISS index memory-mapped from disk** for million-record search at near-zero RAM."
+          - "**Voice-AI counsellor for 1,400+ students**: real-time TTS/STT multi-turn dialogue + persona graph; multi-agent voting + dedup over heterogeneous higher-ed data with Gemini 3 Flash + Claude Haiku 4.5 fallback under strict JSON schema validation."
+          - "Built `ai_os` operating brain — **107 concept pages + 19 shared skills + vectorless-RAG via PageIndex tree** (no embeddings) — now adopted as the Vidysea team's internal dev tool."
+          - "Stack: Python · FastAPI · MongoDB · FAISS · SeleniumBase · BeautifulSoup · Claude · Gemini · AWS EC2/EBS/S3 · Redis · Docker."
       - company: GlobalLogic — onsite at Google
         position: Software Engineer, AI
         location: Gurugram, India
