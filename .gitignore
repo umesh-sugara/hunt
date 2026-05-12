@@ -12,6 +12,12 @@ data/
 # ── Superpowers brainstorm artifacts ──────────
 .superpowers/
 
+# ── Vendor (OSS clones for audit, never pip-installed from here) ──
+/vendor/*
+!/vendor/AUDIT_*.md
+!/vendor/INDIA_*.md
+!/vendor/README.md
+
 # ── Python ────────────────────────────────────
 __pycache__/
 *.py[cod]
