@@ -29,11 +29,25 @@
 
 ## Failures — triage
 
-No failures or errors were recorded in this run.
+The 96/96 result above is the **post-fix** run. The initial run surfaced 4 failures, all categorized `fix-now-small` and fixed inline in commit [`2f41bcd`](../../) before this baseline was finalized. Per Task 3 of the vendor-pull plan, those fixes are documented in the next section.
 
-| Test | Failure summary (first line of traceback) | Triage |
+| Test | Failure summary | Triage |
 |---|---|---|
-| — | — | — |
+| `test_submit_api.py::test_delete_blacklist_entry` | FastAPI 0.115+ rejects `status_code=204` with default response_model | `fix-now-small` — fixed |
+| `test_submit_blacklist.py::test_is_blacklisted_normalized_match` | `'Anthropic, PBC'` not matching seeded `'Anthropic'` (exact-match only) | `fix-now-small` — fixed |
+| `test_submit_blacklist.py::test_seed_inserts_global_entries_idempotently` | Race with app-startup auto-seed | `fix-now-small` — fixed |
+| `test_submit_platforms.py::*` (parametrised) | `Beanie.CollectionWasNotInitialized` constructing models in unit context | `fix-now-small` — fixed |
+
+## Fixed in Task 3 (small fixes only)
+
+All 4 above were typo/wiring class — fixable in minutes — and addressed inline before the final baseline snapshot:
+
+- `backend/src/hunt/submit/router.py` — switched `DELETE /blacklist/{id}` to `response_class=Response` + explicit `Response(204)` return (FastAPI 0.115+ compat)
+- `backend/src/hunt/submit/safety/blacklist.py::is_blacklisted` — normalized prefix match so `'Anthropic, PBC'`, `'Anthropic Inc.'`, `'Hugging Face Inc'` resolve to seed entries; still anchors at start so `'Acme Anthropic'` doesn't false-positive
+- `tests/test_submit_blacklist.py::test_seed_inserts_global_entries_idempotently` — drops globals before re-seeding so idempotency is testable without app-startup race
+- `tests/test_submit_platforms.py` — `.model_construct()` for `Job`/`TailoredArtifact` in pure-unit paths to avoid Beanie init dependency
+
+Result: 96/96 SP-12 tests green (full repo suite: 178/179, the one remaining failure is a pre-existing SP-2 `test_hunt_with_remotive` isolation issue unrelated to SP-12). See `2026-05-12-submit-pytest-raw.txt` for the post-fix run output.
 
 ## Warnings noted (not failures)
 
