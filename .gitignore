@@ -17,6 +17,10 @@ data/
 !/vendor/AUDIT_*.md
 !/vendor/INDIA_*.md
 !/vendor/README.md
+!/vendor/india/
+/vendor/india/*
+!/vendor/india/AUDIT_*.md
+!/vendor/india/INDIA_*.md
 
 # ── Python ────────────────────────────────────
 __pycache__/
