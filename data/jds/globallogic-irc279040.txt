@@ -1,0 +1,20 @@
+GlobalLogic — Generative AI Engineer (IRC279040)
+Location: Noida / Gurgaon / Bangalore (India)
+
+We are looking for an experienced Generative AI Engineer with strong Python skills to design, build, and deploy production-grade GenAI systems. The role focuses on LLM integration, RAG pipelines, multi-agent orchestration, and prompt engineering for enterprise clients.
+
+Required:
+- 3+ years of Python engineering experience
+- Hands-on production experience with LLMs (Claude, GPT, Gemini)
+- RAG pipeline design and implementation (vector DBs, hybrid search, reranking)
+- Multi-agent frameworks (LangGraph, CrewAI, AutoGen)
+- Strong system design and API skills (FastAPI / Flask)
+- Cloud experience: AWS, Azure, or GCP
+
+Preferred:
+- Prior consulting/services background
+- Experience with Google Cloud AI Platform
+- Voice AI / speech systems experience
+- Prior GlobalLogic or Google client exposure
+
+About GlobalLogic: Hitachi Group Company, digital engineering services, working with Fortune 500 clients.
