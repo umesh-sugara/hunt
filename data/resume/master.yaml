@@ -2,15 +2,13 @@
 cv:
   name: UMESH RATAN SINGH SUGARA
   location: Noida, Uttar Pradesh, 210305
-  email: explorersera@gmail.com
+  email: umeshratansinghsugara@gmail.com
   phone: tel:+91-9761401674
   social_networks:
     - network: LinkedIn
       username: umesh-sugara
     - network: GitHub
       username: umesh-sugara
-    - network: GitHub
-      username: umeshsugara-ai
   sections:
     summary:
       - "AI / GenAI Engineer · ex-Google · 3+ years shipping production agentic AI, RAG, and LLM systems. Currently at Vidysea (early-stage startup) — voice-AI counsellor for 1,400+ students + multilingual hybrid-RAG (FAISS disk-MMAP + RRF + Gemini/Claude routing). Previously at Google (via GlobalLogic) led CrewAI multi-agent workflow delivering $1M cost savings (Best Employee Jan 2025, 1 of 18). Open to GenAI · AI/ML · ML · Data Scientist · Python Engineer roles in Gurgaon / NCR / remote."
@@ -59,12 +57,6 @@ cv:
         highlights:
           - "A/B testing + user-segmentation models + engagement-funnel analysis — 5% conversion uplift."
     projects:
-      - name: Vidysea Backend Engine
-        date: "2025"
-        highlights:
-          - "Production-ready 3-layer architecture (Vector Router → Plan Cache → AI Query Engine) with disk-mapped FAISS, hybrid RRF search, e5 prefix discipline, and 33 enumerated edge-case mitigations."
-          - "Stack: Python · FastAPI · FAISS · multilingual-e5-small · Gemini · Claude · MongoDB"
-          - "github.com/umeshsugara-ai/vidysea2"
       - name: Website-Data-Extraction-RAG-Bot
         date: "2024"
         highlights:
