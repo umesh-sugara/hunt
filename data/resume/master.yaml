@@ -1,7 +1,6 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/rendercv/rendercv/refs/tags/v2.8/schema.json
 cv:
   name: UMESH RATAN SINGH SUGARA
-  location: Noida, Uttar Pradesh, 210305
   email: umeshratansinghsugara@gmail.com
   phone: tel:+91-9761401674
   social_networks:
@@ -11,7 +10,7 @@ cv:
       username: umesh-sugara
   sections:
     summary:
-      - "AI / GenAI Engineer · ex-Google · 3+ years shipping production agentic AI, RAG, and LLM systems. Currently at Vidysea (early-stage startup) — voice-AI counsellor for 1,400+ students + multilingual hybrid-RAG (FAISS disk-MMAP + RRF + Gemini/Claude routing). Previously at Google (via GlobalLogic) led CrewAI multi-agent workflow delivering $1M cost savings (Best Employee Jan 2025, 1 of 18). Open to GenAI · AI/ML · ML · Data Scientist · Python Engineer roles in Gurgaon / NCR / remote."
+      - "**Ex-Google** AI engineer (onsite via GlobalLogic, Oct 2024 – Aug 2025) — delivered **$1M cost savings** for Google Content Team with CrewAI multi-agent localization; **Best Employee Jan 2025** (1 of 18). Now founding AI at Vidysea: shipped a **100,000+ institution** global data platform (4-LLM-browser scraper across 100+ portals), built **Pathlynks** (**world's largest career library, 59k+ careers**), and a voice-AI counsellor for **1,400+ students** with production hybrid-RAG over millions of records. Open to senior GenAI / AI / ML / Python Engineer roles · NCR or remote · **immediate joiner**."
     experience:
       - company: Vidysea (early-stage startup)
         position: AI Engineer
@@ -26,7 +25,7 @@ cv:
           - "**Voice-AI counsellor for 1,400+ students**: real-time TTS/STT multi-turn dialogue + persona graph; multi-agent voting + dedup over heterogeneous higher-ed data with Gemini 3 Flash + Claude Haiku 4.5 fallback under strict JSON schema validation."
           - "Built `ai_os` operating brain — **107 concept pages + 19 shared skills + vectorless-RAG via PageIndex tree** (no embeddings) — now adopted as the Vidysea team's internal dev tool."
           - "Stack: Python · FastAPI · MongoDB · FAISS · SeleniumBase · BeautifulSoup · Claude · Gemini · AWS EC2/EBS/S3 · Redis · Docker."
-      - company: GlobalLogic — onsite at Google
+      - company: Google (onsite via GlobalLogic)
         position: Software Engineer, AI
         location: Gurugram, India
         start_date: 2024-10
