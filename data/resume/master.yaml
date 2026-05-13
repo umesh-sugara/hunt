@@ -33,13 +33,13 @@ cv:
         highlights:
           - "Spearheaded AI Agents implementation for Google Content Team using CrewAI + Python + Gemini for language-localization automation — delivered $1M in cost savings; integrated 5+ low-tier languages into Google Search."
           - "Best Employee Jan 2025 (selected among 18 AI engineers)."
-      - company: Idcube
+      - company: Idcube (early-stage AI/ML/IoT startup)
         position: Software Engineer, AI/ML
         location: Noida, India
         start_date: 2024-04
         end_date: 2024-10
         highlights:
-          - "Led AI/ML-powered Global Data Dashboard (Python, SQL, .NET) — real-time decision-making + 20% resource cost reduction; engineered ChatGPT/AI chatbots (NLP, LSTM, LLMs) automating FAQs and increasing revenue 40%."
+          - "Founding-engineer role at an AI/ML/IoT enablement startup — shipped AI/ML-powered Global Data Dashboard (Python · SQL · .NET) delivering real-time decision-making + **20% resource cost reduction**, and engineered ChatGPT/LLM-backed chatbots (NLP · LSTM · LLMs) automating FAQs that drove **40% revenue uplift**."
       - company: Paytm
         position: Software Engineer, AI Automation
         location: Noida, India
