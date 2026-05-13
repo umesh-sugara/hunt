@@ -2,7 +2,7 @@
 cv:
   name: UMESH RATAN SINGH SUGARA
   email: umeshratansinghsugara@gmail.com
-  phone: tel:+91-9761401674
+  phone: "+91-9761401674"
   social_networks:
     - network: LinkedIn
       username: umesh-sugara
@@ -10,10 +10,10 @@ cv:
       username: umesh-sugara
   sections:
     summary:
-      - "**Ex-Google** AI engineer (onsite via GlobalLogic, Oct 2024 – Aug 2025) — delivered **$1M cost savings** for Google Content Team with CrewAI multi-agent localization; **Best Employee Jan 2025** (1 of 18). Now founding AI at Vidysea: shipped a **100,000+ institution** global data platform (4-LLM-browser scraper across 100+ portals), built **Pathlynks** (**world's largest career library, 59k+ careers**), and a voice-AI counsellor for **1,400+ students** with production hybrid-RAG over millions of records. Open to senior GenAI / AI / ML / Python Engineer roles · NCR or remote · **immediate joiner**."
+      - "**Generative AI Engineer · 3+ years** shipping production GenAI, multi-agent, and hybrid-RAG systems across **Google (onsite via GlobalLogic) · Paytm · Vidysea**. **Best Employee at BOTH Google** (Jan 2025, 1 of 18 AI engineers) **and Paytm** (2023, 1 of 76) · delivered **$1M cost savings** with CrewAI multi-agent localization at Google. Now founding AI at Vidysea: **100,000+ institution** global data platform, **Pathlynks** (world's largest career library, **59k+ careers**), and voice-AI counsellor for **1,400+ students** with production hybrid-RAG over millions of records. Open to senior GenAI / AI / ML / Python Engineer roles · NCR or remote · **immediate joiner**."
     experience:
       - company: Vidysea (early-stage startup)
-        position: AI Engineer
+        position: Generative AI Engineer
         location: Noida, India
         start_date: 2025-08
         end_date: present
@@ -48,13 +48,6 @@ cv:
         highlights:
           - "AI-automated fraud-analysis pipelines — saved 6 hrs/day per analyst, improved team efficiency 300%; productionized ML scoring on AWS behind real-time payment flows."
           - "Designed Python/ML data pipelines for Hindustan Petroleum client (60% efficiency uplift). Best Employee 2023 from team of 76."
-      - company: Analytics Vidhya
-        position: Data Science Intern
-        location: Remote
-        start_date: 2022-06
-        end_date: 2022-12
-        highlights:
-          - "A/B testing + user-segmentation models + engagement-funnel analysis — 5% conversion uplift."
     projects:
       - name: Website-Data-Extraction-RAG-Bot
         date: "2024"
@@ -70,13 +63,15 @@ cv:
           - "github.com/umesh-sugara/Text_To_SQL"
     skills:
       - label: Languages
-        details: "Python · SQL · JavaScript / TypeScript"
-      - label: GenAI / LLM / Agentic AI
-        details: "LangChain · LangGraph · CrewAI · Claude SDK · Anthropic · Gemini · OpenAI · Hugging Face · Multi-agent orchestration · RAG (vector + vectorless / hybrid) · Reciprocal Rank Fusion · LoRA / QLoRA fine-tuning · Prompt engineering · MCP"
-      - label: ML / Deep Learning / NLP
-        details: "PyTorch · TensorFlow · CNN · RNN · Transformers · Word2Vec / GloVe / Sentence Transformers · Recommender systems · Fraud-detection ML · Computer Vision (OCR)"
-      - label: Infra / Vector DBs / Cloud
-        details: "FastAPI · Docker · Kubernetes · MLflow · Airflow · Pinecone · ChromaDB · FAISS · MongoDB · PostgreSQL · Redis · AWS (EC2/EBS/S3) · GCP · Azure"
+        details: "Python · SQL · JavaScript · TypeScript"
+      - label: Generative AI / GenAI / LLM / Agentic AI
+        details: "Generative AI · CrewAI · LangGraph · LangChain · Multi-agent orchestration · Agentic AI · RAG (Retrieval-Augmented Generation, vector + hybrid + reranking) · Reciprocal Rank Fusion · Embeddings · Claude SDK · Anthropic · Gemini · OpenAI · GPT · Hugging Face · Prompt engineering · MCP (Model Context Protocol) · Fine-tuning · LoRA · QLoRA"
+      - label: Machine Learning / Deep Learning / NLP
+        details: "Machine Learning · Deep Learning · PyTorch · TensorFlow · CNN · RNN · Transformers · Word2Vec · GloVe · Sentence Transformers · Recommender systems · Fraud-detection ML · Computer Vision · OCR"
+      - label: Backend / APIs / Microservices / Cloud
+        details: "FastAPI · REST API · RESTful API · Microservices · Distributed Systems · AWS (EC2 / EBS / S3) · GCP · Google Cloud · Azure · Docker · Kubernetes · MLOps · CI/CD · MLflow · Airflow · Production deployment"
+      - label: Databases / Vector Stores
+        details: "MongoDB · PostgreSQL · Redis · FAISS · Pinecone · ChromaDB · Weaviate · Vector database"
     education:
       - institution: Deen Dayal Upadhyaya College, University of Delhi
         area: Computer Science (Honors)
