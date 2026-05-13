@@ -97,3 +97,6 @@ design:
     right_margin: 1.5cm
   sections:
     show_time_spans_in: []
+  header:
+    connections:
+      phone_number_format: international
