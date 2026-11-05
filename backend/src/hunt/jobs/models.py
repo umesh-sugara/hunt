@@ -41,6 +41,10 @@ class Job(Document):
     rank_score: float  # composite: weight match * legitimacy * remote_bonus * salary_bonus
     discovered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     status: str = "shortlisted"  # shortlisted | applied | rejected | interview | offer | ghosted
+    # JD read (apply.tailor.analyze_jd); optional so older jobs still load
+    years_required: int | None = None
+    seniority: str | None = None
+    role_family: str | None = None
 
     class Settings:
         name = "jobs"
@@ -68,3 +72,6 @@ class JobOut(BaseModel):
     posted_at: datetime | None
     discovered_at: datetime
     status: str
+    years_required: int | None = None
+    seniority: str | None = None
+    role_family: str | None = None

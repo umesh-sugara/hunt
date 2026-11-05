@@ -98,7 +98,7 @@ class PlaywrightSession:
 
     async def __aenter__(self) -> "Page":
         # Validate cookies up front — fail fast before launching a browser
-        cookies_file = assert_cookies_fresh(self.user_id, self.platform)
+        cookies_file = None if self.platform in ('greenhouse', 'lever', 'ashby', 'workday') else assert_cookies_fresh(self.user_id, self.platform)
 
         # Import here so missing playwright doesn't break module import
         from playwright.async_api import async_playwright
@@ -106,7 +106,7 @@ class PlaywrightSession:
         self._pw = await async_playwright().start()
         self._browser = await self._pw.chromium.launch(headless=self.headless)
         self._context = await self._browser.new_context(
-            storage_state=str(cookies_file),
+            storage_state=str(cookies_file) if cookies_file else None,
             viewport={"width": 1280, "height": 800},
         )
         page = await self._context.new_page()

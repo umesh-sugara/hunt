@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
+from beanie import PydanticObjectId
+from bson.errors import InvalidId
 
 from hunt.auth.dependencies import get_current_user
 from hunt.auth.models import User
@@ -44,6 +46,9 @@ def _to_out(job: Job) -> JobOut:
         posted_at=job.posted_at,
         discovered_at=job.discovered_at,
         status=job.status,
+        years_required=getattr(job, "years_required", None),
+        seniority=getattr(job, "seniority", None),
+        role_family=getattr(job, "role_family", None),
     )
 
 
@@ -65,6 +70,31 @@ async def list_jobs(
         .to_list()
     )
     return [_to_out(j) for j in jobs]
+
+
+@router.post("/{job_id}/shortlist", response_model=JobOut)
+async def shortlist_job(job_id: str, user: User = Depends(get_current_user)) -> JobOut:
+    try:
+        identity = PydanticObjectId(job_id)
+    except (InvalidId, ValueError, TypeError):
+        raise HTTPException(404, "job not found")
+    owned = {"_id": identity, "user_id": str(user.id)}
+    job = await Job.find_one(owned)
+    if job is None:
+        raise HTTPException(404, "job not found")
+    if job.status == "shortlisted":
+        return _to_out(job)
+    if job.status != "discovered":
+        raise HTTPException(409, "only discovered jobs can be shortlisted")
+    await Job.get_motor_collection().update_one(
+        {**owned, "status": "discovered"}, {"$set": {"status": "shortlisted"}},
+    )
+    current = await Job.find_one(owned)
+    if current is None:
+        raise HTTPException(404, "job not found")
+    if current.status != "shortlisted":
+        raise HTTPException(409, "job changed; refresh before shortlisting")
+    return _to_out(current)
 
 
 @router.post("/hunt", response_model=list[JobOut], status_code=status.HTTP_201_CREATED)

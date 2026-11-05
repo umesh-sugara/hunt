@@ -13,30 +13,47 @@ Order of operations is tuned to minimize wasted work:
      waste an LLM call when at cap)
   6. tailor_with_critic (expensive — Anthropic calls)
   7. tier_router gates on critic verdict (≥0.80 required)
-  8. Playwright session + platform submitter (the slow part)
-  9. persist Application + emit events
+  8. review gate: a review-first platform parks the packet for approval
+     (submit/review.py); a trusted platform continues
+  9. Playwright session + platform submitter (the slow part)
+ 10. persist Application + emit events
 """
 from __future__ import annotations
+
+import asyncio
+from uuid import uuid4
+from pymongo.errors import DuplicateKeyError
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from hunt.apply.orchestrator import tailor_with_critic
+from hunt.apply.tailor import persona_total_years
+from hunt.apply.pdf import ensure_resume_pdf
 from hunt.cockpit.bus import event_bus
 from hunt.jobs.models import Job
 from hunt.logging import log
+from hunt.persona.repo import PersonaRepo
 from hunt.submit.models import Application, SubmitStatus, SubmitTier
 from hunt.submit.platforms.foundit import FounditSubmitter
 from hunt.submit.platforms.indeed import IndeedSubmitter
 from hunt.submit.platforms.linkedin import LinkedInEasyApplySubmitter
 from hunt.submit.platforms.naukri import NaukriSubmitter
 from hunt.submit.platforms.wellfound import WellfoundSubmitter
+from hunt.submit.platforms import GreenhouseSubmitter, LeverSubmitter, AshbySubmitter, WorkdaySubmitter, hosted_ats_platform
 from hunt.submit.playwright_session import PlaywrightSession, human_delay
+from hunt.submit.review import (
+    TRUSTED_AUTO,
+    already_reviewed,
+    get_owned,
+    platform_phase,
+    record_packet,
+)
 from hunt.submit.safety import rate_limiter
 from hunt.submit.safety.blacklist import is_blacklisted
 from hunt.submit.safety.kill_switch import is_killed
 from hunt.submit.safety.scheduler import is_active
-from hunt.submit.tier_router import SUBMIT_GATE_SCORE
+from hunt.submit.tier_router import SUBMIT_GATE_SCORE, level_mismatch_reason
 
 if TYPE_CHECKING:
     from hunt.submit.platforms.base import PlatformSubmitter
@@ -44,6 +61,10 @@ if TYPE_CHECKING:
 
 # Platform registry. Each name maps to a submitter class.
 SUBMITTER_REGISTRY: dict[str, type["PlatformSubmitter"]] = {
+    "workday": WorkdaySubmitter,
+    "greenhouse": GreenhouseSubmitter,
+    "lever": LeverSubmitter,
+    "ashby": AshbySubmitter,
     "naukri": NaukriSubmitter,
     "indeed": IndeedSubmitter,
     "wellfound": WellfoundSubmitter,
@@ -51,6 +72,47 @@ SUBMITTER_REGISTRY: dict[str, type["PlatformSubmitter"]] = {
     "linkedin": LinkedInEasyApplySubmitter,  # alias from job sources
     "linkedin_easy_apply": LinkedInEasyApplySubmitter,
 }
+
+
+def _persona_years(user_id: str) -> float | None:
+    """Persona total years for the level-gate reason text; never blocks the run if the persona is unavailable."""
+    try:
+        return persona_total_years(PersonaRepo(user_id).fetch())
+    except Exception:  # noqa: BLE001 — the gate itself does not depend on this number
+        return None
+
+
+def resolve_submit_platform(source: str, url: str) -> str | None:
+    """Resolve submission destination while retaining discovery provenance."""
+    from urllib.parse import urlsplit
+
+    if not isinstance(url, str) or any(ord(c) < 32 or ord(c) == 127 for c in url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        _ = parsed.port  # validate malformed ports too
+        if parsed.scheme not in ("http", "https") or not host or parsed.username is not None or parsed.password is not None:
+            return None
+    except ValueError:
+        return None
+    platform = (source or "").strip().lower()
+    hosted = hosted_ats_platform(url)
+    if hosted:
+        return hosted if platform not in ('greenhouse', 'lever', 'ashby', 'workday') or platform == hosted else None
+    if platform in ('greenhouse', 'lever', 'ashby', 'workday'):
+        return None
+    if platform in SUBMITTER_REGISTRY:
+        return "linkedin_easy_apply" if platform == "linkedin" else platform
+    domains = {
+        "linkedin.com": "linkedin_easy_apply", "naukri.com": "naukri",
+        "indeed.com": "indeed", "wellfound.com": "wellfound", "foundit.in": "foundit",
+    }
+    host = host.lower()
+    for domain, destination in domains.items():
+        if host == domain or host.endswith("." + domain):
+            return destination
+    return None
 
 
 @dataclass
@@ -67,6 +129,9 @@ class RunSummary:
     skipped_rate_limit: int = 0
     skipped_critic: int = 0
     skipped_no_submitter: int = 0
+    queued_for_review: int = 0  # review-first platform: packet parked for approval
+    skipped_in_review: int = 0  # job already has a pending/rejected packet
+    skipped_level: int = 0  # level_mismatch: routed to a human, not tailored or submitted
     failed: int = 0
     captcha_paused: set[str] | None = None
 
@@ -84,6 +149,9 @@ class RunSummary:
             "skipped_rate_limit": self.skipped_rate_limit,
             "skipped_critic": self.skipped_critic,
             "skipped_no_submitter": self.skipped_no_submitter,
+            "queued_for_review": self.queued_for_review,
+            "skipped_in_review": self.skipped_in_review,
+            "skipped_level": self.skipped_level,
             "failed": self.failed,
             "captcha_paused": sorted(self.captcha_paused or set()),
         }
@@ -94,11 +162,35 @@ class RunSummary:
         return self.submitted + self.prepared
 
 
+async def _flagged_job_ids(user_id: str) -> list:
+    """Job ids that already have a NEEDS_HUMAN_REVIEW application: a person owns the decision, so the daily
+    loop must not spend candidate-window slots on them."""
+    from beanie import PydanticObjectId
+    rows = await Application.find(
+        Application.user_id == user_id,
+        Application.status == SubmitStatus.NEEDS_HUMAN_REVIEW.value,
+    ).to_list()
+    ids = []
+    for row in rows:
+        try:
+            ids.append(PydanticObjectId(row.job_id))
+        except Exception:
+            continue
+    return ids
+
+
 async def run_daily_submits(
     *,
     user_id: str,
     target_total_today: int = 100,
+    prepare_only: bool = False,
+    admitted_job_ids: list[str] | None = None,
+    guard=None,
 ) -> RunSummary:
+    from beanie import PydanticObjectId
+    if prepare_only and admitted_job_ids is None:
+        raise ValueError("scheduled preparation requires explicit shortlisted job IDs")
+    admitted_ids = None if admitted_job_ids is None else [PydanticObjectId(value) for value in admitted_job_ids]
     from hunt.submit.platforms._shared import current_submit_mode
 
     mode = current_submit_mode()
@@ -108,6 +200,7 @@ async def run_daily_submits(
         mode=mode.value,
     )
     summary.captcha_paused = set()
+    persona_years = _persona_years(user_id)
 
     # Gate 0: global kill switch (rechecked per-job too, but early exit if set)
     killed, reason = await is_killed(user_id)
@@ -123,12 +216,17 @@ async def run_daily_submits(
         return summary
 
     # Over-fetch to allow filtering
-    candidates = (
-        await Job.find(
+    query = Job.find(
             Job.user_id == user_id,
             Job.status == "shortlisted",
         )
-        .sort(-Job.rank_score)
+    if admitted_ids is not None:
+        query = query.find({"_id": {"$in": admitted_ids}})
+    flagged_ids = await _flagged_job_ids(user_id)
+    if flagged_ids:
+        query = query.find({"_id": {"$nin": flagged_ids}})
+    candidates = (
+        await query.sort(-Job.rank_score)
         .limit(target_total_today * 3)
         .to_list()
     )
@@ -145,7 +243,10 @@ async def run_daily_submits(
         return summary
 
     for job in candidates:
-        if summary.total_completed >= target_total_today:
+        if guard: await guard()
+        # Queued packets count toward the target so review-first mode doesn't
+        # tailor 3x the day's target in LLM calls.
+        if summary.total_completed + summary.queued_for_review >= target_total_today:
             break
 
         # Recheck kill switch on every iteration (user can flip mid-run)
@@ -162,28 +263,29 @@ async def run_daily_submits(
             )
             break
 
-        platform = (job.source or "").lower()
-
-        # Skip platforms paused by captcha this run
-        if platform in summary.captcha_paused:
-            continue
+        platform = resolve_submit_platform(job.source, job.url)
 
         # Submitter must exist
         submitter_cls = SUBMITTER_REGISTRY.get(platform)
         if submitter_cls is None:
             summary.skipped_no_submitter += 1
             continue
+        submit_platform = getattr(submitter_cls, "platform_name", platform)
+
+        # Skip platforms paused by captcha this run
+        if submit_platform in summary.captcha_paused:
+            continue
 
         # Active hours
-        ok, reason = is_active(platform)
+        ok, reason = is_active(submit_platform)
         if not ok:
             summary.skipped_active_hours += 1
             await event_bus.emit(
                 user_id=user_id,
                 kind="submit_outside_hours",
                 agent="submitter",
-                summary=f"{platform}: outside active hours",
-                payload={"job_id": str(job.id), "platform": platform, "reason": reason},
+                summary=f"{submit_platform}: outside active hours",
+                payload={"job_id": str(job.id), "platform": submit_platform, "reason": reason},
             )
             continue
 
@@ -206,8 +308,34 @@ async def run_daily_submits(
             )
             continue
 
+        # Level gate (cheap, pre-tailor): above-level roles go to a person, never to the auto path
+        level_reason = level_mismatch_reason(job, persona_years)
+        if level_reason:
+            summary.skipped_level += 1
+            already_flagged = await Application.find_one(
+                Application.user_id == user_id,
+                Application.job_id == str(job.id),
+                Application.status == SubmitStatus.NEEDS_HUMAN_REVIEW.value,
+            )
+            if already_flagged is None:
+                await _persist_skip(
+                    user_id=user_id, job=job, tier=SubmitTier.HUMAN_REVIEW,
+                    status=SubmitStatus.NEEDS_HUMAN_REVIEW, skip_reason=level_reason,
+                )
+                await event_bus.emit(
+                    user_id=user_id, kind="submit_level_mismatch", agent="submitter", severity="warn",
+                    summary=f"Needs your decision: {job.title} @ {job.company} ({level_reason})",
+                    payload={"job_id": str(job.id), "reason": level_reason},
+                )
+            continue
+
+        # Already in the review queue (pending, rejected or sent back for edits)
+        if await already_reviewed(user_id, str(job.id)):
+            summary.skipped_in_review += 1
+            continue
+
         # Rate-limit reservation (atomic; pre-tailor to avoid wasted LLM cost)
-        reservation = await rate_limiter.check_and_reserve(user_id, platform)
+        reservation = await rate_limiter.check_and_reserve(user_id, submit_platform)
         if not reservation.allowed:
             summary.skipped_rate_limit += 1
             await event_bus.emit(
@@ -215,10 +343,10 @@ async def run_daily_submits(
                 kind="submit_rate_limited",
                 agent="submitter",
                 severity="warn",
-                summary=f"{platform}: {reservation.reason} ({reservation.count_after}/{reservation.cap})",
+                summary=f"{submit_platform}: {reservation.reason} ({reservation.count_after}/{reservation.cap})",
                 payload={
                     "job_id": str(job.id),
-                    "platform": platform,
+                    "platform": submit_platform,
                     "used": reservation.count_after,
                     "cap": reservation.cap,
                 },
@@ -230,12 +358,16 @@ async def run_daily_submits(
             user_id=user_id,
             kind="submit_attempt",
             agent="submitter",
-            summary=f"Preparing {platform} submit for {job.company}",
-            payload={"job_id": str(job.id), "platform": platform},
+            summary=f"Preparing {submit_platform} submit for {job.company}",
+            payload={"job_id": str(job.id), "platform": submit_platform},
         )
 
         try:
             artifact = await tailor_with_critic(user_id=user_id, job_id=str(job.id))
+            if guard: await guard()
+        except asyncio.CancelledError:
+            await rate_limiter.release(reservation)
+            raise
         except Exception as exc:  # noqa: BLE001
             summary.failed += 1
             await rate_limiter.release(reservation)
@@ -251,7 +383,7 @@ async def run_daily_submits(
 
         # Critic submit-gate
         verdict = artifact.critic_verdict
-        if verdict.verdict != "pass" or verdict.score < SUBMIT_GATE_SCORE:
+        if verdict.verdict != "pass" or not verdict.score >= SUBMIT_GATE_SCORE:
             summary.skipped_critic += 1
             await rate_limiter.release(reservation)
             status = (
@@ -290,13 +422,63 @@ async def run_daily_submits(
             )
             continue
 
+        # Review gate: until this platform has earned trust, park the packet
+        if prepare_only or await platform_phase(user_id, submit_platform) != TRUSTED_AUTO:
+            await rate_limiter.release(reservation)
+            if prepare_only:
+                if guard: await guard()
+                current_job = await Job.get(job.id)
+                if (artifact.user_id != user_id or artifact.job_id != str(job.id)
+                    or current_job is None or current_job.user_id != user_id
+                    or current_job.status != "shortlisted"
+                    or (current_job.source, current_job.url, current_job.title, current_job.company, current_job.description)
+                       != (job.source, job.url, job.title, job.company, job.description)):
+                    summary.failed += 1
+                    await event_bus.emit(user_id=user_id, kind="submit_failed", agent="submitter",
+                        severity="warn", summary="Selected job or packet changed during preparation",
+                        payload={"job_id": str(job.id), "error": "packet_context_changed"})
+                    continue
+                if guard:
+                    history = await Application.find({"user_id": user_id, "job_id": str(job.id)}).to_list()
+                    if _history_blocks(history):
+                        summary.skipped_in_review += 1
+                        continue
+                try:
+                    await ensure_resume_pdf(artifact)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    summary.failed += 1
+                    await event_bus.emit(user_id=user_id, kind="submit_failed", agent="submitter",
+                        severity="warn", summary=f"Packet PDF failed for {job.company}",
+                        payload={"job_id": str(job.id), "error": type(exc).__name__})
+                    continue
+            if guard: await guard()
+            review = await record_packet(
+                user_id=user_id, job=job, artifact=artifact,
+                platform=submit_platform, status="pending",
+            )
+            summary.queued_for_review += 1
+            await event_bus.emit(
+                user_id=user_id,
+                kind="submit_review_queued",
+                agent="submitter",
+                summary=f"Resume packet for {job.company} ({submit_platform}) waiting for your review",
+                payload={"job_id": str(job.id), "platform": submit_platform, "review_id": str(review.id)},
+            )
+            continue
+
         # Live submit
-        submitter = submitter_cls()
         try:
-            async with PlaywrightSession(user_id, platform) as page:
-                result = await submitter.submit(
-                    user_id=user_id, job=job, artifact=artifact, page=page
-                )
+            result = await _execute_packet(user_id=user_id, job=job, artifact=artifact,
+                platform=submit_platform, submitter_cls=submitter_cls)
+            if result is None:
+                await rate_limiter.release(reservation)
+                summary.skipped_in_review += 1
+                continue
+        except asyncio.CancelledError:
+            await rate_limiter.release(reservation)
+            raise
         except Exception as exc:  # noqa: BLE001
             summary.failed += 1
             await rate_limiter.release(reservation)
@@ -305,22 +487,22 @@ async def run_daily_submits(
                 kind="submit_failed",
                 agent="submitter",
                 severity="warn",
-                summary=f"Submit error on {platform}: {exc}",
-                payload={"job_id": str(job.id), "platform": platform, "error": str(exc)},
+                summary=f"Submit error on {submit_platform}: {exc}",
+                payload={"job_id": str(job.id), "platform": submit_platform, "error": str(exc)},
             )
             continue
 
-        await _persist_result(
-            user_id=user_id,
-            job=job,
-            artifact_id=str(artifact.id),
-            result=result,
-        )
+        if result.status in (SubmitStatus.SUBMITTED, SubmitStatus.READY_FOR_SUBMIT):
+            # Audit trail for packets that went out without a human look
+            await record_packet(
+                user_id=user_id, job=job, artifact=artifact,
+                platform=submit_platform, status="auto",
+            )
 
         if result.status == SubmitStatus.SUBMITTED:
             summary.submitted += 1
             job.status = "applied"
-            await job.save()
+            await Job.get_motor_collection().update_one({"_id": job.id, "user_id": user_id}, {"$set": {"status": "applied"}})
             await event_bus.emit(
                 user_id=user_id,
                 kind="submit_success",
@@ -328,11 +510,13 @@ async def run_daily_submits(
                 summary=f"Applied to {job.company} via {platform}",
                 payload={
                     "job_id": str(job.id),
-                    "platform": platform,
+                    "platform": submit_platform,
                     "confirmation_url": result.confirmation_url,
                 },
             )
         elif result.status == SubmitStatus.READY_FOR_SUBMIT:
+            if result.error == "handoff_timeout":
+                await rate_limiter.release(reservation)
             summary.prepared += 1
             # Job stays in 'shortlisted'; user marks 'applied' via UI after they
             # actually click submit in the visible browser
@@ -340,23 +524,25 @@ async def run_daily_submits(
                 user_id=user_id,
                 kind="submit_ready",
                 agent="submitter",
-                summary=f"Form filled for {job.company} via {platform}; awaiting your click",
+                summary=(f"Form prepared for {job.company}; handoff expired without confirmation"
+                         if result.error == "handoff_timeout" else
+                         f"Form prepared for {job.company} via {platform}; no submission confirmed"),
                 payload={
                     "job_id": str(job.id),
-                    "platform": platform,
+                    "platform": submit_platform,
                     "form_url": result.confirmation_url,
                 },
             )
         elif result.status == SubmitStatus.CAPTCHA:
-            summary.captcha_paused.add(platform)
+            summary.captcha_paused.add(submit_platform)
             await rate_limiter.release(reservation)
             await event_bus.emit(
                 user_id=user_id,
                 kind="submit_captcha",
                 agent="submitter",
                 severity="warn",
-                summary=f"Captcha on {platform}: pausing this platform for run",
-                payload={"job_id": str(job.id), "platform": platform},
+                summary=f"Captcha on {submit_platform}: pausing this platform for run",
+                payload={"job_id": str(job.id), "platform": submit_platform},
             )
         else:
             summary.failed += 1
@@ -366,10 +552,10 @@ async def run_daily_submits(
                 kind="submit_failed",
                 agent="submitter",
                 severity="warn",
-                summary=f"Submit failed on {platform}: {result.error}",
+                summary=f"Submit failed on {submit_platform}: {result.error}",
                 payload={
                     "job_id": str(job.id),
-                    "platform": platform,
+                    "platform": submit_platform,
                     "error": result.error,
                 },
             )
@@ -389,46 +575,105 @@ async def _persist_skip(
     status: SubmitStatus,
     skip_reason: str,
     tailored_artifact_id: str | None = None,
+    review_id: str | None = None,
+    retry_of: str | None = None,
 ) -> Application:
     doc = Application(
         user_id=user_id,
         job_id=str(job.id),
         tailored_artifact_id=tailored_artifact_id,
+        review_id=review_id, retry_of=retry_of, submission_certainty="not_submitted",
         tier=tier.value,
         status=status.value,
-        platform=(job.source or "").lower(),
+        platform=resolve_submit_platform(job.source, job.url) or (job.source or "").lower(),
         skip_reason=skip_reason,
     )
     await doc.insert()
     return doc
 
 
-async def _persist_result(
-    *,
-    user_id: str,
-    job: Job,
-    artifact_id: str,
-    result,
-) -> Application:
-    from datetime import datetime, timezone
-
-    doc = Application(
-        user_id=user_id,
-        job_id=str(job.id),
-        tailored_artifact_id=artifact_id,
-        tier=SubmitTier.T1_AUTO.value,
-        status=result.status.value,
-        platform=result.platform,
-        error=result.error,
-        screening_answers=result.screening_answers or None,
-        confirmation_url=result.confirmation_url,
-        confirmation_screenshot_path=result.confirmation_screenshot_path,
-        submitted_at=datetime.now(timezone.utc)
-        if result.status == SubmitStatus.SUBMITTED
-        else None,
+def _history_blocks(history, retry_of: str | None = None) -> bool:
+    """All history matters: a newer safe skip cannot hide an uncertain attempt."""
+    return any(
+        row.active_claim or row.submission_certainty != "not_submitted"
+        or (row.retry_started and not row.retry_child_id
+            and not any(getattr(child, "retry_of", None) == str(row.id) for child in history)
+            and str(row.id) != retry_of)
+        for row in history
     )
-    await doc.insert()
-    return doc
+
+
+async def _persist_result(*, claim: Application, result) -> Application:
+    certainty = "submitted" if result.status == SubmitStatus.SUBMITTED else "unknown"
+    updates = {
+        "status": result.status.value, "error": result.error,
+        "screening_answers": result.screening_answers or None,
+        "confirmation_url": result.confirmation_url,
+        "confirmation_screenshot_path": result.confirmation_screenshot_path,
+        "submission_certainty": certainty, "active_claim": True,
+    }
+    from datetime import datetime, timezone
+    if certainty == "submitted": updates["submitted_at"] = datetime.now(timezone.utc)
+    result_update = await Application.get_motor_collection().update_one(
+        {"_id": claim.id, "attempt_token": claim.attempt_token, "active_claim": True},
+        {"$set": updates},
+    )
+    if result_update.modified_count != 1:
+        raise RuntimeError("Attempt claim no longer owned")
+    for key, value in updates.items(): setattr(claim, key, value)
+    return claim
+
+
+async def _execute_packet(*, user_id: str, job, artifact, platform: str, submitter_cls,
+                          review_id: str | None = None, retry_of: str | None = None) -> Application | None:
+    """One durable admission shared by daily, approval and explicit retry paths."""
+    current_job = await Job.get(job.id)
+    if (current_job is None or current_job.user_id != user_id or current_job.status != "shortlisted"
+            or any(getattr(current_job, field, None) != getattr(job, field, None)
+                   for field in ("source", "url", "title", "company"))):
+        return None
+    history = await Application.find({"user_id": user_id, "job_id": str(job.id)}).to_list()
+    if _history_blocks(history, retry_of): return None
+    claim = Application(user_id=user_id, job_id=str(job.id), tailored_artifact_id=str(artifact.id),
+        review_id=review_id, retry_of=retry_of, attempt_token=uuid4().hex, active_claim=True,
+        submission_certainty="unknown", tier=(SubmitTier.T2_FORM.value if platform in ('greenhouse', 'lever', 'ashby', 'workday') else SubmitTier.T1_AUTO.value),
+        status=SubmitStatus.PENDING.value, platform=platform)
+    try:
+        await claim.insert()
+    except DuplicateKeyError:
+        return None
+    entered = False
+    async def mark_failure(error: str):
+        updates = {"status": SubmitStatus.FAILED.value, "error": error,
+                   "submission_certainty": "unknown" if entered else "not_submitted",
+                   "active_claim": entered}
+        written = await Application.get_motor_collection().update_one(
+            {"_id": claim.id, "attempt_token": claim.attempt_token, "status": "pending"},
+            {"$set": updates})
+        if written.modified_count != 1:
+            authoritative = await Application.get(claim.id)
+            if authoritative is None:
+                raise RuntimeError("Attempt claim missing")
+            for key in (*updates, "submitted_at"):
+                setattr(claim, key, getattr(authoritative, key))
+            return
+        for key, value in updates.items(): setattr(claim, key, value)
+    try:
+        await ensure_resume_pdf(artifact)
+        async with PlaywrightSession(user_id, platform) as page:
+            entered = True
+            result = await submitter_cls().submit(user_id=user_id, job=job, artifact=artifact, page=page)
+        return await _persist_result(claim=claim, result=result)
+    except asyncio.CancelledError:
+        # Claim remains held even if the bounded cleanup cannot reach Mongo.
+        try:
+            await asyncio.shield(asyncio.wait_for(mark_failure("Attempt cancelled"), timeout=3))
+        except Exception:
+            pass
+        raise
+    except Exception as exc:
+        await mark_failure(f"Attempt failed ({type(exc).__name__})")
+        return claim
 
 
 async def attempt_single(
@@ -436,9 +681,12 @@ async def attempt_single(
     user_id: str,
     job_id: str,
     artifact_id: str | None = None,
+    review_id: str | None = None,
+    retry_of: str | None = None,
 ) -> Application | None:
     """Single-job submit hook for the `tailor → critic → submit` chain from
-    apply/orchestrator.py (when `submit_after_pass=True`).
+    apply/orchestrator.py (when `submit_after_pass=True`), and for packets the
+    user approved in the review queue (`review_id`).
 
     Returns the persisted Application or None if rejected pre-submit.
     """
@@ -448,7 +696,7 @@ async def attempt_single(
     if job is None or job.user_id != user_id:
         return None
 
-    platform = (job.source or "").lower()
+    platform = resolve_submit_platform(job.source, job.url)
     submitter_cls = SUBMITTER_REGISTRY.get(platform)
     if submitter_cls is None:
         return await _persist_skip(
@@ -458,7 +706,9 @@ async def attempt_single(
             status=SubmitStatus.FAILED,
             skip_reason="no_submitter",
             tailored_artifact_id=artifact_id,
+            review_id=review_id, retry_of=retry_of,
         )
+    submit_platform = getattr(submitter_cls, "platform_name", platform)
 
     # Walk the same gates as the daily loop
     killed, _ = await is_killed(user_id)
@@ -467,14 +717,16 @@ async def attempt_single(
             user_id=user_id, job=job, tier=SubmitTier.SKIP,
             status=SubmitStatus.KILL_SWITCHED, skip_reason="kill_switch",
             tailored_artifact_id=artifact_id,
+            review_id=review_id, retry_of=retry_of,
         )
 
-    ok, _ = is_active(platform)
+    ok, _ = is_active(submit_platform)
     if not ok:
         return await _persist_skip(
             user_id=user_id, job=job, tier=SubmitTier.SKIP,
             status=SubmitStatus.OUTSIDE_HOURS, skip_reason="outside_active_hours",
             tailored_artifact_id=artifact_id,
+            review_id=review_id, retry_of=retry_of,
         )
 
     if await is_blacklisted(user_id, job.company):
@@ -482,50 +734,117 @@ async def attempt_single(
             user_id=user_id, job=job, tier=SubmitTier.SKIP,
             status=SubmitStatus.BLACKLISTED, skip_reason="blacklisted_pending_t3",
             tailored_artifact_id=artifact_id,
+            review_id=review_id, retry_of=retry_of,
         )
 
-    reservation = await rate_limiter.check_and_reserve(user_id, platform)
+    # Level gate: above-level roles stop here for a person to decide (before any reservation or
+    # tailoring). A packet a person already approved in the review queue (review_id) is exempt.
+    if review_id is None:
+        level_reason = level_mismatch_reason(job, _persona_years(user_id))
+        if level_reason:
+            existing = await Application.find_one(
+                Application.user_id == user_id,
+                Application.job_id == str(job.id),
+                Application.status == SubmitStatus.NEEDS_HUMAN_REVIEW.value,
+            )
+            if existing is not None:
+                return existing   # already waiting on a person: never write a second row
+            return await _persist_skip(
+                user_id=user_id, job=job, tier=SubmitTier.HUMAN_REVIEW,
+                status=SubmitStatus.NEEDS_HUMAN_REVIEW, skip_reason=level_reason,
+                tailored_artifact_id=artifact_id, retry_of=retry_of,
+            )
+
+    reservation = await rate_limiter.check_and_reserve(user_id, submit_platform)
     if not reservation.allowed:
         return await _persist_skip(
             user_id=user_id, job=job, tier=SubmitTier.SKIP,
             status=SubmitStatus.RATE_LIMITED, skip_reason=reservation.reason,
             tailored_artifact_id=artifact_id,
+            review_id=review_id, retry_of=retry_of,
         )
 
-    # If artifact_id is None, tailor now
-    if artifact_id is None:
-        artifact = await tailor_with_critic(user_id=user_id, job_id=str(job.id))
-        artifact_id = str(artifact.id)
-    else:
-        from hunt.apply.models import TailoredArtifact
-        artifact = await TailoredArtifact.get(PydanticObjectId(artifact_id))
-        if artifact is None:
-            await rate_limiter.release(reservation)
-            return None
-
-    submitter = submitter_cls()
+    # Resolve and validate the exact packet before review or browser work.
     try:
-        async with PlaywrightSession(user_id, platform) as page:
-            result = await submitter.submit(
-                user_id=user_id, job=job, artifact=artifact, page=page
-            )
-    except Exception as exc:  # noqa: BLE001
+        if artifact_id is None:
+            artifact = await tailor_with_critic(user_id=user_id, job_id=str(job.id))
+            artifact_id = str(artifact.id)
+        else:
+            from hunt.apply.models import TailoredArtifact
+            artifact = await TailoredArtifact.get(PydanticObjectId(artifact_id))
+    except Exception:
         await rate_limiter.release(reservation)
-        from datetime import datetime, timezone
-
-        doc = Application(
-            user_id=user_id,
-            job_id=str(job.id),
+        return await _persist_skip(
+            user_id=user_id, job=job, tier=SubmitTier.SKIP,
+            status=SubmitStatus.FAILED, skip_reason="artifact_resolution_failed",
             tailored_artifact_id=artifact_id,
-            tier=SubmitTier.T1_AUTO.value,
-            status=SubmitStatus.FAILED.value,
-            platform=platform,
-            error=f"{type(exc).__name__}: {exc}",
-            attempted_at=datetime.now(timezone.utc),
+            review_id=review_id, retry_of=retry_of,
         )
-        await doc.insert()
-        return doc
+    if artifact is None or artifact.user_id != user_id or artifact.job_id != str(job.id):
+        await rate_limiter.release(reservation)
+        return await _persist_skip(
+            user_id=user_id, job=job, tier=SubmitTier.SKIP,
+            status=SubmitStatus.FAILED, skip_reason="artifact_identity_mismatch",
+        )
+    verdict = artifact.critic_verdict
+    if verdict.verdict != "pass" or not verdict.score >= SUBMIT_GATE_SCORE:
+        await rate_limiter.release(reservation)
+        return await _persist_skip(
+            user_id=user_id, job=job, tier=SubmitTier.SKIP,
+            status=SubmitStatus.BLOCKED_BY_CRITIC, skip_reason="critic_submit_gate",
+            tailored_artifact_id=artifact_id,
+            review_id=review_id, retry_of=retry_of,
+        )
 
-    return await _persist_result(
-        user_id=user_id, job=job, artifact_id=artifact_id, result=result
-    )
+    # Review gate. A named review must be the user's approval of this exact job;
+    # without one, only a trusted platform may proceed.
+    try:
+        if review_id is not None:
+            review = await get_owned(user_id, review_id)
+            cleared = (
+                review is not None and review.status == "approved"
+                and review.job_id == str(job.id) and review.artifact_id == str(artifact.id)
+                and review.platform == submit_platform
+            )
+        else:
+            cleared = await platform_phase(user_id, submit_platform) == TRUSTED_AUTO
+            if not cleared and not await already_reviewed(user_id, str(job.id)):
+                await record_packet(
+                    user_id=user_id, job=job, artifact=artifact,
+                    platform=submit_platform, status="pending",
+                )
+    except Exception:
+        await rate_limiter.release(reservation)
+        return await _persist_skip(
+            user_id=user_id, job=job, tier=SubmitTier.SKIP,
+            status=SubmitStatus.FAILED, skip_reason="review_resolution_failed",
+            tailored_artifact_id=artifact_id,
+            review_id=review_id, retry_of=retry_of,
+        )
+    if not cleared:
+        await rate_limiter.release(reservation)
+        return await _persist_skip(
+            user_id=user_id, job=job, tier=SubmitTier.SKIP,
+            status=SubmitStatus.AWAITING_REVIEW, skip_reason="awaiting_review",
+            tailored_artifact_id=artifact_id,
+            review_id=review_id, retry_of=retry_of,
+        )
+
+    try:
+        result = await _execute_packet(user_id=user_id, job=job, artifact=artifact,
+            platform=submit_platform, submitter_cls=submitter_cls, review_id=review_id, retry_of=retry_of)
+    except asyncio.CancelledError:
+        await rate_limiter.release(reservation)
+        raise
+    except Exception:
+        await rate_limiter.release(reservation)
+        raise
+    if result is None:
+        await rate_limiter.release(reservation)
+        return None
+    if result.status not in (SubmitStatus.SUBMITTED, SubmitStatus.READY_FOR_SUBMIT) or result.error == "handoff_timeout":
+        await rate_limiter.release(reservation)
+    if result.status == SubmitStatus.SUBMITTED:
+        job.status = "applied"
+        await Job.get_motor_collection().update_one({"_id": job.id, "user_id": user_id}, {"$set": {"status": "applied"}})
+    return result

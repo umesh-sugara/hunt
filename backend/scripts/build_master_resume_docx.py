@@ -1,14 +1,14 @@
-"""Build Umesh's master resume as ATS-friendly .docx.
+"""Build Umesh's master resume as ATS-friendly 1-page .docx.
 
-This is a one-shot generator that produces the "agentic-AI" summary variant.
-HUNT's actual per-JD pipeline (apply/tailor.py + apply/pdf.py) picks variants
-+ renders per-job. This script gives you a single static .docx to inspect.
+v5 — rebuilt 2026-05-12 with format + layout fixes per user feedback:
+  - ORG-first format (company bold on top, role+location italic below)
+  - keep_with_next on role headers (no page-break orphans)
+  - Strict 1-pager: 0.5" margins, 10pt body, content trimmed
+  - 6 role-keyword sweep retained for ATS
 
 Run:
     cd backend
     python scripts/build_master_resume_docx.py [--out path]
-
-Default output: outputs/master_resume.docx (relative to repo root)
 """
 from __future__ import annotations
 
@@ -16,238 +16,262 @@ import argparse
 from pathlib import Path
 
 from docx import Document
-from docx.enum.text import WD_PARAGRAPH_ALIGNMENT
-from docx.shared import Pt, RGBColor
+from docx.enum.text import WD_PARAGRAPH_ALIGNMENT, WD_TAB_ALIGNMENT
+from docx.oxml import OxmlElement
+from docx.shared import Inches, Pt, RGBColor
 
 
 NAME = "UMESH RATAN SINGH SUGARA"
 CONTACT_LINES = [
-    "+91 9761401674 · umeshratansinghsugara@gmail.com · India (remote)",
-    "linkedin.com/in/umeshsugara · github.com/umeshsugara",
+    "+91 9761401674 · explorersera@gmail.com · Noida, India",
+    "linkedin.com/in/umesh-sugara · github.com/umesh-sugara · github.com/umeshsugara-ai",
 ]
 
+# Trimmed to 3 lines for 1-page fit; "ex-Google" leads psychology.
 SUMMARY = (
-    "AI Engineer with 3+ years building production-grade agentic AI systems. "
-    "Currently shipping multi-agent extraction pipelines, a self-healing 59K-entry "
-    "career knowledge base, and real-time voice AI counseling at Vidysea. "
-    "Delivered $1M in cost savings at Google through agentic automation workflows. "
-    "Best Employee at Google (Jan 2025) and Paytm (2023)."
+    "AI / GenAI Engineer · ex-Google · 3+ years shipping production agentic AI, RAG, and LLM "
+    "systems. Currently at Vidysea (early-stage startup) — voice-AI counsellor for 1,400+ "
+    "students + multilingual hybrid-RAG (FAISS disk-MMAP + RRF + Gemini/Claude routing). "
+    "Previously at Google (via GlobalLogic) led CrewAI multi-agent workflow delivering $1M "
+    "cost savings (Best Employee Jan 2025, 1 of 18). Open to GenAI · AI/ML · ML · Data "
+    "Scientist · Python Engineer roles in Gurgaon / NCR / remote."
 )
 
+# ORG-first format. Each entry: company (bold heading), role (italic detail line), location, bullets.
 EXPERIENCE = [
     {
+        "company": "Vidysea (early-stage startup)",
         "role": "AI Engineer",
-        "company": "Vidysea",
         "dates": "Aug 2025 – Present",
-        "location": "India (remote)",
-        "bullets": [
-            "Architected vectorless RAG pipeline over 59K career documents using PageIndex-style hierarchical retrieval; cut retrieval latency 40% vs FAISS baseline; powers production student-counseling chatbot serving 10K+ MAU.",
-            "Designed and shipped V3.3 multi-agent country-deduplication extraction pipeline (USA, Japan, GBR, NZL across 46 portals). Four specialised Claude agents — discover, extract, dedupe, validate — with schema-conformance loop and citation-grounded outputs.",
-            "Built real-time voice AI counseling system for grade 6-12 students. Future-self chat and Ikigai-interview personas via Gemini, persona graph derived from onboarding signals.",
-            "Authored personal Agentic Operating System (AIOS) on top of Claude Code — 107 curated brain pages, 19 production skills, deterministic knowledge router preventing training-data hallucinations on LangGraph, RAG, and multi-agent patterns.",
-        ],
-    },
-    {
-        "role": "Software Engineer (on-site)",
-        "company": "Google",
-        "dates": "Jan 2024 – Jul 2025",
-        "location": "Bengaluru, India",
-        "bullets": [
-            "Led language-localization automation initiative; delivered $1M measurable cost savings through agentic workflows. Recognized as Best Employee, Jan 2025.",
-            "Built LLM-driven content quality pipelines processing multi-language streams with structured output validation.",
-        ],
-    },
-    {
-        "role": "Software Engineer",
-        "company": "Paytm",
-        "dates": "Sep 2022 – Dec 2023",
         "location": "Noida, India",
         "bullets": [
-            "Engineered fraud-detection automation systems improving operational efficiency 300%. Recognized as Best Employee 2023 from a 200-engineer org.",
-            "Productionized ML scoring models behind real-time payment flows; Docker and AWS deployment with structured observability.",
+            "Building voice-AI counsellor for 1,400+ students (multi-turn dialogue + persona graph + real-time TTS/STT) and a multi-agent voting + dedup system over heterogeneous higher-ed data with Gemini 3 Flash + Claude Haiku 4.5 fallback routing under strict JSON schema validation.",
+            "Designed and shipped 3-layer multilingual hybrid-RAG backend: FAISS disk-MMAP (zero-RAM) + multilingual-e5-small (query:/passage: prefixing + L2 norm) + Reciprocal Rank Fusion (k=60) over vector + keyword search.",
+            "Stack: Python · FastAPI · MongoDB · FAISS · Gemini · Claude · AWS EC2/EBS/S3 · Redis · Docker.",
         ],
     },
     {
-        "role": "Software Engineer",
-        "company": "Idcube",
-        "dates": "Jun 2022 – Sep 2022",
-        "location": "Delhi, India",
+        # Headline-psychology: Google brand in role line for 10-sec scan.
+        "company": "GlobalLogic — onsite at Google",
+        "role": "Software Engineer, AI",
+        "dates": "Oct 2024 – Aug 2025",
+        "location": "Gurugram, India",
         "bullets": [
-            "Built recommendation engines and workspace computer-vision analysis tools.",
+            "Spearheaded AI Agents implementation for Google Content Team using CrewAI + Python + Gemini for language-localization automation — delivered $1M in cost savings; integrated 5+ low-tier languages into Google Search.",
+            "Best Employee Jan 2025 (selected among 18 AI engineers).",
+        ],
+    },
+    {
+        "company": "Idcube",
+        "role": "Software Engineer, AI/ML",
+        "dates": "Apr 2024 – Oct 2024",
+        "location": "Noida, India",
+        "bullets": [
+            "Led AI/ML-powered Global Data Dashboard (Python, SQL, .NET) — real-time decision-making + 20% resource cost reduction; engineered ChatGPT/AI chatbots (NLP, LSTM, LLMs) automating FAQs and increasing revenue 40%.",
+        ],
+    },
+    {
+        "company": "Paytm",
+        "role": "Software Engineer, AI Automation",
+        "dates": "Jan 2023 – Mar 2024",
+        "location": "Noida, India",
+        "bullets": [
+            "AI-automated fraud-analysis pipelines — saved 6 hrs/day per analyst, improved team efficiency 300%; productionized ML scoring on AWS behind real-time payment flows.",
+            "Designed Python/ML data pipelines for Hindustan Petroleum client (60% efficiency uplift). Best Employee 2023 from team of 76.",
+        ],
+    },
+    {
+        "company": "Analytics Vidhya",
+        "role": "Data Science Intern",
+        "dates": "Jun 2022 – Dec 2022",
+        "location": "Remote",
+        "bullets": [
+            "A/B testing + user-segmentation models + engagement-funnel analysis — 5% conversion uplift.",
         ],
     },
 ]
 
+# Top 3 projects only (1-page constraint).
 PROJECTS = [
     {
-        "name": "HUNT — Autonomous Job-Hunt Platform",
-        "url": "github.com/umeshsugara/hunt",
-        "stack": "Python · Next.js · Claude · LangGraph · MongoDB · Kuzu · Playwright",
-        "description": (
-            "End-to-end agentic platform: persona graph (Kuzu) + multi-board discovery + tailor and critic loop "
-            "(Sonnet 4.6 with Opus 4.7 reviewer) + tier-routed auto-submit across 5 platforms "
-            "(LinkedIn, Naukri, Indeed, Wellfound, Foundit). Safety rails: per-platform rate limiter (atomic Mongo), "
-            "IST-aware active-hours scheduler, dual kill-switch, banned-phrase style guard, top-50 ToS-fragile company blacklist. "
-            "Live cockpit via SSE event stream."
-        ),
+        "name": "Vidysea Backend Engine",
+        "link": "github.com/umeshsugara-ai/vidysea2",
+        "stack": "Python · FastAPI · FAISS · multilingual-e5-small · Gemini · Claude · MongoDB",
+        "description": "Production-ready 3-layer architecture (Vector Router → Plan Cache → AI Query Engine) with disk-mapped FAISS, hybrid RRF search, e5 prefix discipline, and 33 enumerated edge-case mitigations.",
     },
     {
-        "name": "Vidysea AIOS and /brain",
-        "stack": "Claude Code · MCP · custom skills · YAML/Markdown",
-        "description": (
-            "107-page curated operating brain (LangGraph patterns, Nate Herk methodology, business and community clusters) "
-            "routed via INDEX.md. 19 production Claude Code skills. The /brain skill consults the curated wiki before "
-            "training-data fallback, eliminating hallucinated answers on agent-design questions."
-        ),
+        "name": "Website-Data-Extraction-RAG-Bot",
+        "link": "github.com/umesh-sugara/Website-Data-Extraction-Rag-Bot",
+        "stack": "Python · LangChain · Jupyter",
+        "description": "End-to-end GenAI RAG: scrape arbitrary website → chunk → embed → vector store → conversational chatbot grounded on scraped content.",
     },
     {
-        "name": "V3.3 Country Dedup Pipeline · Vidysea",
-        "stack": "Python · PageIndex · Claude · MongoDB",
-        "description": (
-            "Multi-agent extraction across USA, Japan, GBR, NZL. PageIndex + LLM hybrid, schema-conformance with "
-            "self-healing drift detection, 46 portals ingested with citation grounding."
-        ),
+        "name": "Text-to-SQL LLM Benchmark",
+        "link": "github.com/umesh-sugara/Text_To_SQL",
+        "stack": "Python · GPT / Claude / Gemini · Jupyter",
+        "description": "Research benchmarking multiple LLMs on Text-to-SQL across schema complexity, ambiguity, and multi-step reasoning.",
     },
 ]
 
+# Trimmed to 4 categories for 1-page fit; covers all 6 role keywords.
 SKILLS = {
-    "Languages": "Python · TypeScript · SQL",
-    "AI / LLM": "LangChain · LangGraph · CrewAI · Claude Code SDK · Anthropic SDK · Gemini · RAG · Vectorless RAG · Multi-agent systems · LoRA / QLoRA fine-tuning · Hugging Face · PyTorch · TensorFlow",
-    "Vector DBs": "Pinecone · ChromaDB · FAISS",
-    "Databases": "MongoDB · DynamoDB · PostgreSQL · Redis · Kuzu (graph)",
-    "Cloud": "AWS · GCP · Azure",
-    "MLOps": "Docker · Kubernetes · MLflow · Airflow · Playwright",
+    "Languages": "Python · SQL · JavaScript / TypeScript",
+    "GenAI / LLM / Agentic AI": "LangChain · LangGraph · CrewAI · Claude SDK · Anthropic · Gemini · OpenAI · Hugging Face · Multi-agent orchestration · RAG (vector + vectorless / hybrid) · Reciprocal Rank Fusion · LoRA / QLoRA fine-tuning · Prompt engineering · MCP",
+    "ML / Deep Learning / NLP": "PyTorch · TensorFlow · CNN · RNN · Transformers · Word2Vec / GloVe / Sentence Transformers · Recommender systems · Fraud-detection ML · Computer Vision (OCR)",
+    "Infra / Vector DBs / Cloud": "FastAPI · Docker · Kubernetes · MLflow · Airflow · Pinecone · ChromaDB · FAISS · MongoDB · PostgreSQL · Redis · AWS (EC2/EBS/S3) · GCP · Azure",
 }
 
 EDUCATION = [
     {
         "degree": "B.Sc. Computer Science (Honors)",
-        "institution": "University of Delhi",
+        "institution": "Deen Dayal Upadhyaya College, University of Delhi",
         "dates": "Aug 2019 – Jun 2022",
         "extra": "CGPA 8.6",
     },
     {
-        "degree": "12th PCM",
-        "institution": "Jawahar Navodaya Vidyalaya",
-        "dates": "",
-        "extra": "",
+        "degree": "12th PCM · Jawahar Navodaya Vidyalaya",
+        "institution": "",
+        "dates": "Mar 2018",
+        "extra": "91.2%",
     },
 ]
 
 
+# ─────────────────────────────────────────────────────────────────
+# Render helpers
+# ─────────────────────────────────────────────────────────────────
+
 def _set_base_font(doc: Document) -> None:
     style = doc.styles["Normal"]
     style.font.name = "Calibri"
-    style.font.size = Pt(10.5)
+    style.font.size = Pt(10)
+
+
+def _keep_with_next(p) -> None:
+    """Tell Word: don't page-break between this paragraph and the next."""
+    p.paragraph_format.keep_with_next = True
+    p.paragraph_format.keep_together = True
 
 
 def _add_name_block(doc: Document) -> None:
     p = doc.add_paragraph()
     p.alignment = WD_PARAGRAPH_ALIGNMENT.CENTER
+    p.paragraph_format.space_after = Pt(0)
     run = p.add_run(NAME)
     run.bold = True
-    run.font.size = Pt(20)
+    run.font.size = Pt(18)
     run.font.color.rgb = RGBColor(0x1A, 0x1A, 0x1A)
+    _keep_with_next(p)
 
     for line in CONTACT_LINES:
         cp = doc.add_paragraph()
         cp.alignment = WD_PARAGRAPH_ALIGNMENT.CENTER
+        cp.paragraph_format.space_after = Pt(0)
         r = cp.add_run(line)
-        r.font.size = Pt(10)
+        r.font.size = Pt(9)
         r.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+        _keep_with_next(cp)
 
 
 def _add_section_heading(doc: Document, title: str) -> None:
     p = doc.add_paragraph()
-    p.paragraph_format.space_before = Pt(12)
-    p.paragraph_format.space_after = Pt(4)
+    p.paragraph_format.space_before = Pt(8)
+    p.paragraph_format.space_after = Pt(3)
     run = p.add_run(title.upper())
     run.bold = True
-    run.font.size = Pt(11)
+    run.font.size = Pt(10.5)
     run.font.color.rgb = RGBColor(0x22, 0x22, 0x22)
-    # Bottom rule under heading
     pPr = p._p.get_or_add_pPr()
-    from docx.oxml import OxmlElement
     pBdr = OxmlElement("w:pBdr")
     bottom = OxmlElement("w:bottom")
-    bottom.set("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val", "single")
-    bottom.set("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}sz", "6")
-    bottom.set("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}space", "1")
-    bottom.set("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}color", "888888")
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    bottom.set(ns + "val", "single")
+    bottom.set(ns + "sz", "6")
+    bottom.set(ns + "space", "1")
+    bottom.set(ns + "color", "888888")
     pBdr.append(bottom)
     pPr.append(pBdr)
+    _keep_with_next(p)
 
 
 def _add_experience_entry(doc: Document, entry: dict) -> None:
-    # Role + company on one line; dates right-aligned via tab stop
+    # Line 1: ORG (bold) + tab + dates (muted)
     p = doc.add_paragraph()
-    role_run = p.add_run(f"{entry['role']} · {entry['company']}")
-    role_run.bold = True
-    role_run.font.size = Pt(11)
+    p.paragraph_format.space_after = Pt(0)
+    org_run = p.add_run(entry["company"])
+    org_run.bold = True
+    org_run.font.size = Pt(11)
     p.add_run("\t")
     date_run = p.add_run(entry["dates"])
-    date_run.font.size = Pt(10)
+    date_run.font.size = Pt(9.5)
     date_run.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+    p.paragraph_format.tab_stops.add_tab_stop(Inches(7.0), WD_TAB_ALIGNMENT.RIGHT)
+    _keep_with_next(p)
 
-    # Right-align tab stop at 6.5 inches
-    from docx.enum.text import WD_TAB_ALIGNMENT
-    from docx.shared import Inches
-    p.paragraph_format.tab_stops.add_tab_stop(Inches(6.5), WD_TAB_ALIGNMENT.RIGHT)
-
+    # Line 2: role · location (italic, muted)
+    role_p = doc.add_paragraph()
+    role_p.paragraph_format.space_after = Pt(2)
+    role_text = entry["role"]
     if entry.get("location"):
-        loc_p = doc.add_paragraph()
-        r = loc_p.add_run(entry["location"])
-        r.italic = True
-        r.font.size = Pt(10)
-        r.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
-        loc_p.paragraph_format.space_after = Pt(2)
+        role_text += f"  ·  {entry['location']}"
+    r = role_p.add_run(role_text)
+    r.italic = True
+    r.font.size = Pt(9.5)
+    r.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+    _keep_with_next(role_p)
 
-    for bullet in entry["bullets"]:
+    # Bullets (keep all except last with next)
+    bullets = entry["bullets"]
+    for i, bullet in enumerate(bullets):
         bp = doc.add_paragraph(style="List Bullet")
-        bp.add_run(bullet).font.size = Pt(10.5)
-        bp.paragraph_format.space_after = Pt(2)
+        bp.add_run(bullet).font.size = Pt(10)
+        bp.paragraph_format.space_after = Pt(1)
+        # keep all but the LAST bullet with the next paragraph (which is the next entry header)
+        if i < len(bullets) - 1:
+            _keep_with_next(bp)
 
 
 def _add_project_entry(doc: Document, entry: dict) -> None:
     p = doc.add_paragraph()
+    p.paragraph_format.space_after = Pt(0)
     n = p.add_run(entry["name"])
     n.bold = True
-    n.font.size = Pt(11)
-    if entry.get("url"):
-        p.add_run(" · ")
-        u = p.add_run(entry["url"])
-        u.font.size = Pt(10)
-        u.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+    n.font.size = Pt(10.5)
+    if entry.get("link"):
+        p.add_run("  ·  ")
+        link_run = p.add_run(entry["link"])
+        link_run.font.size = Pt(9.5)
+        link_run.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+    _keep_with_next(p)
 
     stack_p = doc.add_paragraph()
+    stack_p.paragraph_format.space_after = Pt(1)
     sr = stack_p.add_run(entry["stack"])
     sr.italic = True
-    sr.font.size = Pt(10)
+    sr.font.size = Pt(9.5)
     sr.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
-    stack_p.paragraph_format.space_after = Pt(2)
+    _keep_with_next(stack_p)
 
     desc_p = doc.add_paragraph()
-    desc_p.add_run(entry["description"]).font.size = Pt(10.5)
-    desc_p.paragraph_format.space_after = Pt(6)
+    desc_p.add_run(entry["description"]).font.size = Pt(10)
+    desc_p.paragraph_format.space_after = Pt(4)
 
 
 def build_resume(out_path: Path) -> Path:
     doc = Document()
-
-    # Page margins (0.75" all around → max content width)
-    from docx.shared import Inches
     for section in doc.sections:
-        section.top_margin = Inches(0.75)
-        section.bottom_margin = Inches(0.75)
-        section.left_margin = Inches(0.75)
-        section.right_margin = Inches(0.75)
+        section.top_margin = Inches(0.5)
+        section.bottom_margin = Inches(0.5)
+        section.left_margin = Inches(0.55)
+        section.right_margin = Inches(0.55)
 
     _set_base_font(doc)
     _add_name_block(doc)
 
     _add_section_heading(doc, "Summary")
     sp = doc.add_paragraph()
-    sp.add_run(SUMMARY).font.size = Pt(10.5)
+    sp.paragraph_format.space_after = Pt(2)
+    sp.add_run(SUMMARY).font.size = Pt(10)
 
     _add_section_heading(doc, "Experience")
     for entry in EXPERIENCE:
@@ -259,33 +283,30 @@ def build_resume(out_path: Path) -> Path:
 
     _add_section_heading(doc, "Skills")
     for label, value in SKILLS.items():
-        skill_p = doc.add_paragraph()
-        lbl = skill_p.add_run(f"{label}   ")
+        sp2 = doc.add_paragraph()
+        sp2.paragraph_format.space_after = Pt(1)
+        lbl = sp2.add_run(f"{label}   ")
         lbl.bold = True
-        lbl.font.size = Pt(10.5)
-        skill_p.add_run(value).font.size = Pt(10.5)
-        skill_p.paragraph_format.space_after = Pt(2)
+        lbl.font.size = Pt(10)
+        sp2.add_run(value).font.size = Pt(10)
 
     _add_section_heading(doc, "Education")
     for entry in EDUCATION:
         ep = doc.add_paragraph()
+        ep.paragraph_format.space_after = Pt(1)
         deg = ep.add_run(entry["degree"])
         deg.bold = True
-        deg.font.size = Pt(11)
-        ep.add_run(f" · {entry['institution']}").font.size = Pt(10.5)
+        deg.font.size = Pt(10.5)
+        if entry["institution"]:
+            ep.add_run(f"  ·  {entry['institution']}").font.size = Pt(10)
         if entry["dates"]:
             ep.add_run("\t")
             d = ep.add_run(entry["dates"])
-            d.font.size = Pt(10)
+            d.font.size = Pt(9.5)
             d.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
-            from docx.enum.text import WD_TAB_ALIGNMENT
-            ep.paragraph_format.tab_stops.add_tab_stop(Inches(6.5), WD_TAB_ALIGNMENT.RIGHT)
+            ep.paragraph_format.tab_stops.add_tab_stop(Inches(7.0), WD_TAB_ALIGNMENT.RIGHT)
         if entry["extra"]:
-            xp = doc.add_paragraph()
-            xr = xp.add_run(entry["extra"])
-            xr.italic = True
-            xr.font.size = Pt(10)
-            xr.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
+            ep.add_run(f"  ({entry['extra']})").font.size = Pt(9.5)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out_path))
@@ -294,13 +315,8 @@ def build_resume(out_path: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--out",
-        default=str(Path("outputs") / "master_resume.docx"),
-        help="Output .docx path (default: outputs/master_resume.docx)",
-    )
+    parser.add_argument("--out", default=str(Path("outputs") / "master_resume.docx"))
     args = parser.parse_args()
-
     path = build_resume(Path(args.out))
     print(f"OK Resume written to {path.resolve()}")
     print(f"   Size: {path.stat().st_size:,} bytes")

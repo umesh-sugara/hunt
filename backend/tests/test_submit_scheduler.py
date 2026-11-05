@@ -47,9 +47,13 @@ def test_linkedin_after_window():
     assert ok is False
 
 
-def test_naukri_during_indian_workday():
-    ok, _ = is_active("naukri", _utc_from_ist(2026, 5, 11, 14, 0))
-    assert ok is True
+@pytest.mark.parametrize('platform,hour,minute,expected', [
+    ('naukri',14,0,True), ('workday',7,59,False), ('workday',8,0,True),
+    ('workday',21,59,True), ('workday',22,0,False),
+])
+def test_naukri_during_indian_workday(platform, hour, minute, expected):
+    ok, _ = is_active(platform, _utc_from_ist(2026, 5, 11, hour, minute))
+    assert ok is expected
 
 
 def test_naukri_late_night():
@@ -84,3 +88,355 @@ def test_naive_datetime_treated_as_utc():
     naive = datetime(2026, 5, 11, 4, 30)  # = IST 10:00 once interpreted as UTC
     ok, _ = is_active("linkedin_easy_apply", naive)
     assert ok is True
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', ['live', 'expired', 'wrong_token', 'inactive'])
+async def test_daily_run_fencing_without_db(monkeypatch, scenario):
+    from types import SimpleNamespace
+    from hunt.submit.models import DailyRun
+    from hunt.submit.safety.scheduler import update_daily_run
+    now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    row = dict(_id='run', token='good', active=scenario!='inactive', lease_expires_at=now+timedelta(seconds=-1 if scenario=='expired' else 30))
+    writes = []
+    async def update(condition, mutation):
+        assert condition['lease_expires_at']=={'$gt':now}
+        matched = all(row[key]==condition[key] for key in ('_id','token','active')) and row['lease_expires_at']>now
+        if matched: writes.append(mutation)
+        return SimpleNamespace(matched_count=int(matched))
+    monkeypatch.setattr(DailyRun,'get_motor_collection',lambda:SimpleNamespace(update_one=update))
+    run = SimpleNamespace(id='run',token='bad' if scenario=='wrong_token' else 'good')
+    assert await update_daily_run(run, {'phase':'prepare'}, now=now, renew=True) == (scenario=='live')
+    assert await update_daily_run(run, {'state':'completed','active':False,'finished_at':now}, now=now) == (scenario=='live')
+    assert len(writes)==(2 if scenario=='live' else 0)
+    with pytest.raises(ValueError): await update_daily_run(run,{'token':'replacement'},now=now)
+
+
+def test_daily_defaults_and_indexes_without_db():
+    from hunt.auth.models import UserSettings
+    from hunt.submit.models import DailyRun
+    from pydantic import ValidationError
+    settings=UserSettings()
+    assert not settings.daily_enabled and not settings.daily_email_sync
+    for fields in ({'daily_hour_ist':24},{'daily_minute_ist':60},{'daily_prepare_limit':0},{'daily_sources':['unknown']}):
+        with pytest.raises(ValidationError): UserSettings(**fields)
+    indexes=[index.document for index in DailyRun.Settings.indexes]
+    assert indexes[0]['unique'] and list(indexes[0]['key'])==['user_id','date_ist']
+    assert indexes[1]['unique'] and indexes[1]['partialFilterExpression']=={'active':True}
+
+@pytest.mark.asyncio
+async def test_daily_admission_real_mongo(app):
+    import asyncio
+    from hunt.submit.models import DailyRun
+    from hunt.submit.safety.scheduler import claim_daily_run, update_daily_run
+    now = datetime.now(timezone.utc)
+    results=await asyncio.gather(*(claim_daily_run('owner','2026-10-01',0,now=now) for _ in range(2)))
+    winner=next(row for row in results if row is not None)
+    assert sum(row is not None for row in results)==1
+    assert await claim_daily_run('owner','2026-10-02',0,now=now) is None
+    other=await claim_daily_run('other','2026-10-01',0,now=now)
+    assert other is not None
+    expired=now+timedelta(seconds=121)
+    assert not await update_daily_run(winner,{'phase':'prepare'},now=expired,renew=True)
+    assert not await update_daily_run(winner,{'state':'completed','active':False},now=expired)
+    assert await update_daily_run(winner,{'state':'completed','active':False,'finished_at':now},now=now)
+    assert await claim_daily_run('owner','2026-10-01',0,now=now) is None
+    assert await claim_daily_run('owner','2026-10-02',0,now=now) is not None
+    indexes=await DailyRun.get_motor_collection().index_information()
+    assert indexes['unique_active_daily_run']['partialFilterExpression']=={'active':True}
+    assert indexes['unique_daily_run']['unique']
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario',['completed','source_failure','schedule_changed','lease_lost','heartbeat_lost','fresh_schedule'])
+async def test_daily_execution_without_db(monkeypatch,scenario):
+    import asyncio
+    from types import SimpleNamespace
+    from hunt.submit.safety import scheduler as worker
+    from hunt.auth.models import User,UserSettings
+    from hunt.config import get_settings
+    from hunt import config
+    from hunt.jobs import models as jobs_models, orchestrator as discovery
+    from hunt.submit import orchestrator as preparation
+    from hunt.email import sync
+    user=SimpleNamespace(id='owner',settings=UserSettings(daily_enabled=True,daily_email_sync=True))
+    stale_user=SimpleNamespace(id='owner',settings=UserSettings(daily_enabled=True,daily_revision=1,daily_query='stale'))
+    if scenario=='fresh_schedule':user.settings.daily_query='fresh'
+    run=SimpleNamespace(id='run',token='token',schedule_revision=0)
+    calls=[]
+    writes=[]
+    heartbeat_ready=False
+    original_sleep=asyncio.sleep
+    async def fast_sleep(delay): await original_sleep(0 if delay==30 else delay)
+    if scenario=='heartbeat_lost': monkeypatch.setattr(asyncio,'sleep',fast_sleep)
+    async def user_get(identity): return user
+    monkeypatch.setattr(User,'get',user_get)
+    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True))
+    async def update(run,fields,**kwargs):
+        writes.append(dict(fields))
+        return not ((scenario=='lease_lost' and fields.get('phase')=='preparation') or (scenario=='heartbeat_lost' and heartbeat_ready and not fields))
+    monkeypatch.setattr(worker,'update_daily_run',update)
+    class Query:
+        def sort(self,*args):return self
+        def limit(self,value):return self
+        async def to_list(self):return [SimpleNamespace(id='selected-before-discovery')]
+    def find(condition):
+        assert condition=={'user_id':'owner','status':'shortlisted'}
+        calls.append('snapshot')
+        return Query()
+    monkeypatch.setattr(jobs_models,'Job',SimpleNamespace(find=find,rank_score=1))
+    async def hunt(**kwargs):
+        nonlocal heartbeat_ready
+        if scenario=='fresh_schedule':assert kwargs['query']=='fresh'
+        calls.append('discovery')
+        await kwargs['guard']()
+        kwargs['source_outcomes']['fixture']='failed' if scenario=='source_failure' else 'ok'
+        if scenario=='schedule_changed':user.settings.daily_revision+=1
+        if scenario=='heartbeat_lost':
+            heartbeat_ready=True
+            await asyncio.Event().wait()
+        return [SimpleNamespace(id='newly-discovered')]
+    async def prepare(**kwargs):
+        calls.append('preparation')
+        assert kwargs['prepare_only']
+        assert kwargs['admitted_job_ids']==['selected-before-discovery']
+        await kwargs['guard']()
+        return SimpleNamespace(queued_for_review=1,failed=0)
+    async def track(**kwargs):
+        calls.append('tracking')
+        await kwargs['guard']()
+        return {'new':2}
+    monkeypatch.setattr(discovery,'hunt',hunt)
+    monkeypatch.setattr(preparation,'run_daily_submits',prepare)
+    monkeypatch.setattr(sync,'sync_user_email',track)
+    if scenario in ('schedule_changed','lease_lost','heartbeat_lost'):
+        with pytest.raises(asyncio.CancelledError):await asyncio.create_task(worker.execute_daily_run(user,run))
+        assert 'preparation' not in calls and 'tracking' not in calls
+        assert writes[-1]['state']=='interrupted' and 'active' not in writes[-1]
+    else:
+        await worker.execute_daily_run(stale_user if scenario=='fresh_schedule' else user,run)
+        assert calls==['snapshot','discovery','preparation','tracking']
+        assert writes[-1]['active'] is False
+        assert writes[-1]['state']==('completed_with_errors' if scenario=='source_failure' else 'completed')
+        assert writes[-1]['summary']['synced']==2
+        assert writes[-1]['summary']['submitted']==0
+
+
+@pytest.mark.asyncio
+async def test_daily_worker_disabled_and_fair_without_db(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from hunt.submit.safety import scheduler as worker
+    from hunt.auth.models import User,UserSettings
+    from hunt import config
+    settings=SimpleNamespace(daily_worker_enabled=False,daily_poll_seconds=5)
+    monkeypatch.setattr(config,'get_settings',lambda:settings)
+    calls=[]
+    def find(condition):
+        assert condition=={'settings.daily_enabled':True}
+        class Query:
+            async def to_list(self):
+                return [SimpleNamespace(id=name,settings=UserSettings(daily_enabled=True,daily_hour_ist=0)) for name in ('blocked','eligible')]
+        calls.append('users')
+        return Query()
+    monkeypatch.setattr(User,'find',find)
+    stop=asyncio.Event()
+    await worker.daily_worker(stop)
+    assert calls==[]
+    settings.daily_worker_enabled=True
+    async def claim(owner,date,revision):
+        calls.append(owner)
+        return None if owner=='blocked' else SimpleNamespace(id='run')
+    async def execute(user,run):
+        calls.append('executed')
+        stop.set()
+    async def recover(user,date,**kwargs):return None
+    monkeypatch.setattr(worker,'recover_daily_run',recover)
+    monkeypatch.setattr(worker,'claim_daily_run',claim)
+    monkeypatch.setattr(worker,'execute_daily_run',execute)
+    await worker.daily_worker(stop)
+    assert calls==['users','blocked','eligible','executed']
+
+
+def test_provider_transport_bounds_without_db(monkeypatch):
+    from types import SimpleNamespace
+    from hunt.llm import gemini
+    from hunt.email import gmail_client
+    options=[]
+    class Model:
+        def generate_content(self,*args,**kwargs):
+            options.append(kwargs['request_options'])
+            return SimpleNamespace(text='{}')
+    monkeypatch.setattr(gemini,'_ensure_configured',lambda:None)
+    monkeypatch.setattr(gemini,'get_settings',lambda:SimpleNamespace(gemini_model_fast='fake',gemini_model_deep='fake'))
+    monkeypatch.setattr(gemini.genai,'GenerativeModel',lambda name:Model())
+    assert gemini.extract_json_fast('fixture')=={}
+    assert gemini.extract_json_deep('fixture','fixture')=={}
+    assert options==[{'timeout':60,'retry':None}]*2
+    http_seen=[]
+    def authorized(creds,http):
+        assert http.timeout==60
+        http_seen.append(http)
+        return http
+    monkeypatch.setattr(gmail_client,'AuthorizedHttp',authorized)
+    request=SimpleNamespace(execute=lambda:{'messages':[]})
+    messages=SimpleNamespace(list=lambda **kwargs:request)
+    service=SimpleNamespace(users=lambda:SimpleNamespace(messages=lambda:messages))
+    def build(*args,**kwargs):
+        assert 'credentials' not in kwargs and kwargs['http'] is http_seen[0]
+        return service
+    monkeypatch.setattr(gmail_client,'build',build)
+    assert gmail_client.fetch_recent(SimpleNamespace())==[]
+
+@pytest.mark.asyncio
+async def test_daily_lifespan_shutdown_without_db(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from hunt import main
+    from hunt.submit.safety import scheduler
+    from hunt.submit.safety import blacklist
+    calls=[]
+    async def init(models):pass
+    async def close():calls.append('mongo_closed')
+    async def seed():return 0
+    async def worker(stop):
+        calls.append('worker_started')
+        try:await asyncio.Event().wait()
+        finally:
+            assert stop.is_set()
+            calls.append('worker_stopped')
+    monkeypatch.setattr(main,'init_db',init)
+    monkeypatch.setattr(main,'close_db',close)
+    monkeypatch.setattr(main,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True))
+    monkeypatch.setattr(blacklist,'seed_global_blacklist',seed)
+    monkeypatch.setattr(scheduler,'daily_worker',worker)
+    app=FastAPI()
+    async with main.lifespan(app):
+        await asyncio.sleep(0)
+        assert not app.state.daily_worker_task.done()
+    assert calls==['worker_started','worker_stopped','mongo_closed']
+
+
+@pytest.mark.asyncio
+async def test_daily_worker_execution_real_mongo(app,monkeypatch):
+    from hunt.auth.models import User,UserSettings
+    from hunt.jobs.models import Job
+    from hunt.submit.models import ResumePacketReview,DailyRun
+    from hunt.submit.safety import scheduler
+    from hunt.jobs import orchestrator as discovery
+    from hunt.submit import orchestrator as prep
+    from hunt.config import get_settings
+    from tests.test_submit_orchestrator import _make_job,_make_tailored_artifact
+    user=User(email='daily-worker@fixture.co',settings=UserSettings(daily_enabled=True,daily_prepare_limit=2))
+    await user.insert()
+    selected=await _make_job(str(user.id),'naukri','Work Fixture','daily-selected')
+    other=await _make_job('other','naukri','Other Fixture','daily-other')
+    async def hunt(**kwargs):
+        await kwargs['guard']()
+        job=await _make_job(str(user.id),'naukri','Work Fixture','daily-new')
+        job.status='discovered'
+        await job.save()
+        kwargs['source_outcomes']['fixture']='ok'
+        return [job]
+    async def tailor(**kwargs):
+        assert kwargs['job_id']==str(selected.id)
+        return await _make_tailored_artifact(kwargs['user_id'],kwargs['job_id'])
+    async def pdf(artifact):
+        assert artifact.job_id==str(selected.id)
+    async def forbidden(*args,**kwargs):raise AssertionError('worker must not open browser or bypass review')
+    monkeypatch.setattr(discovery,'hunt',hunt)
+    monkeypatch.setattr(prep,'tailor_with_critic',tailor)
+    monkeypatch.setattr(prep,'ensure_resume_pdf',pdf)
+    monkeypatch.setattr(prep,'is_active',lambda name:(True,''))
+    monkeypatch.setattr(prep,'platform_phase',forbidden)
+    monkeypatch.setattr(prep,'_execute_packet',forbidden)
+    settings=get_settings()
+    monkeypatch.setattr(settings,'daily_worker_enabled',True)
+    run=await scheduler.claim_daily_run(str(user.id),'2026-10-01',0)
+    await scheduler.execute_daily_run(user,run)
+    persisted=await DailyRun.get(run.id)
+    assert persisted.state=='completed' and not persisted.active
+    assert persisted.summary['discovered']==1 and persisted.summary['queued_for_review']==1
+    reviews=await ResumePacketReview.find({'user_id':str(user.id)}).to_list()
+    assert len(reviews)==1 and reviews[0].job_id==str(selected.id) and reviews[0].status=='pending'
+    assert await scheduler.claim_daily_run(str(user.id),'2026-10-01',0) is None
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario',['same_day','old_day','race','no_safe_run','disabled'])
+async def test_daily_preprovider_recovery_without_db(monkeypatch,scenario):
+    from types import SimpleNamespace
+    from hunt.auth.models import User,UserSettings
+    from hunt.submit.models import DailyRun
+    from hunt.submit.safety import scheduler
+    from hunt import config
+    now=datetime(2026,10,1,tzinfo=timezone.utc)
+    user=SimpleNamespace(id='owner',settings=UserSettings(daily_enabled=scenario!='disabled',daily_revision=2))
+    old=SimpleNamespace(id='run',date_ist='2026-09-30' if scenario=='old_day' else '2026-10-01',token='old',phase='snapshot')
+    writes=[]
+    async def get_user(identity):return user
+    async def find(condition):
+        assert condition['phase']=={'$in':['claimed','snapshot']}
+        assert condition['lease_expires_at']=={'$lte':now}
+        assert condition['user_id']=='owner' and condition['active']
+        return None if scenario=='no_safe_run' else old
+    async def update(condition,mutation):
+        assert condition['token']=='old' and condition['phase']=='snapshot' and condition['_id']=='run'
+        writes.append(mutation['$set'])
+        return SimpleNamespace(modified_count=int(scenario!='race'))
+    async def get_run(identity):return SimpleNamespace(token=writes[-1]['token'],schedule_revision=2)
+    monkeypatch.setattr(User,'get',get_user)
+    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True))
+    monkeypatch.setattr(DailyRun,'find_one',find)
+    monkeypatch.setattr(DailyRun,'get_motor_collection',lambda:SimpleNamespace(update_one=update))
+    monkeypatch.setattr(DailyRun,'get',get_run)
+    recovered=await scheduler.recover_daily_run(user,'2026-10-01',now=now)
+    assert (recovered is not None)==(scenario=='same_day')
+    if scenario=='same_day':
+        assert recovered.token!='old' and writes[0]['lease_expires_at']>now
+        assert writes[0]['summary']=={} and writes[0]['error'] is None
+    if scenario=='old_day':assert writes[0]['state']=='missed' and not writes[0]['active']
+    if scenario in ('disabled','no_safe_run'):assert writes==[]
+
+@pytest.mark.asyncio
+async def test_daily_recovery_race_real_mongo(app,monkeypatch):
+    import asyncio
+    from hunt.auth.models import User,UserSettings
+    from hunt.submit.models import DailyRun
+    from hunt.submit.safety import scheduler
+    from hunt.jobs import orchestrator as discovery
+    from hunt.config import get_settings
+    user=User(email='recovery@fixture.co',settings=UserSettings(daily_enabled=True))
+    await user.insert()
+    monkeypatch.setattr(get_settings(),'daily_worker_enabled',True)
+    now=datetime.now(timezone.utc)
+    date=now.astimezone(scheduler._IST_TZ).date().isoformat()
+    old=DailyRun(user_id=str(user.id),date_ist=date,schedule_revision=0,token='old-token',phase='snapshot',lease_expires_at=now-timedelta(seconds=1))
+    await old.insert()
+    original_find=DailyRun.find_one
+    ready=asyncio.Event()
+    reads=0
+    async def barrier_find(condition, **kwargs):
+        nonlocal reads
+        row=await original_find(condition, **kwargs)
+        if 'lease_expires_at' not in condition:
+            return row
+        reads+=1
+        if reads==2:ready.set()
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        return row
+    monkeypatch.setattr(DailyRun,'find_one',barrier_find)
+    recovered=await asyncio.gather(*(scheduler.recover_daily_run(user,date,now=now) for _ in range(2)))
+    assert sum(row is not None for row in recovered)==1
+    current=await DailyRun.get(old.id)
+    assert current.token!='old-token' and current.phase=='claimed' and current.active
+    calls=[]
+    async def forbidden(**kwargs):
+        calls.append('source')
+        raise AssertionError('old worker must never invoke sources')
+    monkeypatch.setattr(discovery,'hunt',forbidden)
+    with pytest.raises(asyncio.CancelledError):await scheduler.execute_daily_run(user,old)
+    assert calls==[]
+    current=await DailyRun.get(old.id)
+    assert current.token!='old-token' and current.state=='running'
+    monkeypatch.setattr(DailyRun,'find_one',original_find)
+    await DailyRun.get_motor_collection().update_one({'_id':old.id},{'$set':{'phase':'preparation','lease_expires_at':now-timedelta(seconds=1)}})
+    assert await scheduler.recover_daily_run(user,date,now=now) is None

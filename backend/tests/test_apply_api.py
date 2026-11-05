@@ -61,10 +61,521 @@ async def test_tailor_full_flow(client, tmp_path, monkeypatch):
     body = r.json()
     assert body["resume"]["full_name"] == "Alice Test"
     assert body["critic_verdict"]["verdict"] == "pass"
-    assert body["pdf_url"] == f"/apply/{job.id}/resume.pdf"
+    assert body["pdf_url"] == f"/apply/{job.id}/resume.pdf?artifact_id={body['id']}"
 
     # Confirm PDF can be downloaded
     r2 = await client.get(f"/apply/{job.id}/resume.pdf")
     assert r2.status_code == 200
     assert r2.headers["content-type"] == "application/pdf"
     assert r2.content[:4] == b"%PDF"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["foreign_owner", "wrong_job", "missing", "invalid", "blocked"])
+async def test_exact_pdf_download_rejects_wrong_packet_without_db(scenario):
+    from types import SimpleNamespace
+    from beanie import PydanticObjectId
+    from fastapi import HTTPException
+    from hunt.apply.router import download_resume
+    from hunt.apply.models import TailoredArtifact
+    packet = SimpleNamespace(user_id="owner", job_id="job", critic_verdict=SimpleNamespace(verdict="pass"))
+    if scenario == "foreign_owner": packet.user_id = "other"
+    if scenario == "wrong_job": packet.job_id = "other"
+    if scenario == "missing": packet = None
+    if scenario == "blocked": packet.critic_verdict.verdict = "block"
+    with patch.object(TailoredArtifact, "get", AsyncMock(return_value=packet)), patch("hunt.apply.router.ensure_resume_pdf", AsyncMock()) as render:
+        with pytest.raises(HTTPException) as error:
+            await download_resume("job", user=SimpleNamespace(id="owner"), artifact_id="invalid" if scenario=="invalid" else str(PydanticObjectId()))
+        assert error.value.status_code == 404
+        render.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exact_pdf_download_and_latest_without_db(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from beanie import PydanticObjectId
+    from unittest.mock import MagicMock
+    from hunt.apply.router import download_resume, get_tailored
+    from hunt.apply.models import TailoredArtifact, TailoredResume
+    from hunt.apply.pdf import ensure_resume_pdf
+    from pypdf import PdfReader
+    monkeypatch.chdir(tmp_path)
+    first = SimpleNamespace(id=PydanticObjectId(), user_id="owner", job_id="job", pdf_path=None, save=AsyncMock(), resume=TailoredResume(full_name="First Candidate", headline="Engineer", summary="First version", blocks=[]), critic_verdict=SimpleNamespace(verdict="pass"))
+    second = SimpleNamespace(**{**vars(first), "id":PydanticObjectId(), "pdf_path":None, "save":AsyncMock(), "resume":TailoredResume(full_name="Second Candidate", headline="Engineer", summary="Second version", blocks=[])})
+    query = MagicMock()
+    query.sort.return_value = query
+    query.limit.return_value = query
+    query.to_list = AsyncMock(return_value=[second])
+    with patch.object(TailoredArtifact, "get", AsyncMock(return_value=first)), patch.object(TailoredArtifact, "find", return_value=query):
+        exact = await download_resume("job", user=SimpleNamespace(id="owner"), artifact_id=str(first.id))
+        latest = await download_resume("job", user=SimpleNamespace(id="owner"))
+    assert "First Candidate" in PdfReader(exact.path).pages[0].extract_text()
+    assert "Second Candidate" in PdfReader(latest.path).pages[0].extract_text()
+    assert exact.path != latest.path
+
+
+@pytest.mark.asyncio
+async def test_retailoring_retains_prior_packets_without_db():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from beanie import PydanticObjectId
+    from hunt.apply import orchestrator as flow
+    from hunt.apply.models import TailoredResume, CriticVerdict
+    prior = object()
+    stored = [prior]
+    job_id = str(PydanticObjectId())
+    job = SimpleNamespace(id=job_id, user_id="owner", title="Engineer", company="Acme", description="Python")
+    output = SimpleNamespace(resume=TailoredResume(full_name="Candidate", headline="Engineer", summary="Python", blocks=[]), cover_letter="Hello")
+    def construct(**kwargs):
+        doc = SimpleNamespace(id=PydanticObjectId(), **kwargs)
+        async def insert(): stored.append(doc)
+        doc.insert = insert
+        return doc
+    documents = MagicMock(side_effect=construct)
+    with (
+        patch.object(flow.Job, "get", AsyncMock(return_value=job)),
+        patch.object(flow, "PersonaRepo", return_value=MagicMock(fetch=MagicMock(return_value=MagicMock()))),
+        patch.object(flow, "tailor_for_job", AsyncMock(return_value=output)),
+        patch.object(flow, "critique", AsyncMock(return_value=CriticVerdict(verdict="pass", score=0.95))),
+        patch.object(flow, "TailoredArtifact", documents),
+        patch("hunt.cockpit.bus.event_bus.emit", AsyncMock()),
+    ):
+        first = await flow.tailor_with_critic(user_id="owner", job_id=job_id)
+        second = await flow.tailor_with_critic(user_id="owner", job_id=job_id)
+    assert stored == [prior, first, second]
+    assert first.id != second.id
+    documents.find.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reviewer_notes_survive_critic_revisions_without_db(monkeypatch):
+    from unittest.mock import MagicMock
+    from types import SimpleNamespace
+    from beanie import PydanticObjectId
+    from hunt.apply import orchestrator as flow
+    from hunt.apply.models import TailoredResume, CriticVerdict
+    from hunt.apply.tailor import TailorOutput
+    notes=["Keep project scope accurate"]
+    resume=TailoredResume(full_name="Candidate",headline="Engineer",summary="Summary",blocks=[])
+    output=TailorOutput(resume=resume,cover_letter="Letter")
+    documents=MagicMock()
+    documents.return_value=SimpleNamespace(id=PydanticObjectId(),insert=AsyncMock(),revision_count=1)
+    job_id=str(PydanticObjectId())
+    monkeypatch.setattr(flow.Job,"get",AsyncMock(return_value=SimpleNamespace(user_id="owner",title="Engineer",company="Co",description="JD")))
+    monkeypatch.setattr(flow,"PersonaRepo",lambda _:SimpleNamespace(fetch=lambda:None))
+    monkeypatch.setattr("hunt.cockpit.bus.event_bus.emit",AsyncMock())
+    tailor=AsyncMock(return_value=output)
+    monkeypatch.setattr(flow,"tailor_for_job",tailor)
+    monkeypatch.setattr(flow,"critique",AsyncMock(side_effect=[CriticVerdict(verdict="revise",score=.7,issues=["Improve alignment"]),CriticVerdict(verdict="pass",score=.9,issues=[])]))
+    monkeypatch.setattr(flow,"TailoredArtifact",documents)
+    await flow.tailor_with_critic(user_id="owner",job_id=job_id,reviewer_notes=notes)
+    assert tailor.await_args_list[0].kwargs["revision_notes"]==notes
+    assert tailor.await_args_list[1].kwargs["revision_notes"]==notes+["Improve alignment"]
+    assert notes==["Keep project scope accurate"]
+
+
+@pytest.mark.asyncio
+async def test_low_keyword_coverage_adds_revision_note_and_retries(monkeypatch):
+    from unittest.mock import MagicMock
+    from types import SimpleNamespace
+    from beanie import PydanticObjectId
+    from hunt.apply import orchestrator as flow
+    from hunt.apply.models import TailoredResume, CriticVerdict
+    from hunt.apply.tailor import TailorOutput
+    from hunt.persona.models import PersonaIn, SkillIn
+    persona = PersonaIn(skills=[SkillIn(name="Python"), SkillIn(name="LangGraph"), SkillIn(name="FastAPI")])
+    weak = TailorOutput(resume=TailoredResume(full_name="C", headline="Engineer", summary="Engineer.", blocks=[]), cover_letter="L")
+    strong = TailorOutput(resume=TailoredResume(full_name="C", headline="Engineer",
+        summary="Core stack: Python, LangGraph, FastAPI.", blocks=[]), cover_letter="L")
+    documents = MagicMock(return_value=SimpleNamespace(id=PydanticObjectId(), insert=AsyncMock(), revision_count=1))
+    job_id = str(PydanticObjectId())
+    monkeypatch.setattr(flow.Job, "get", AsyncMock(return_value=SimpleNamespace(
+        user_id="owner", title="Agentic AI Engineer", company="Co",
+        description="Python, LangGraph and FastAPI for agents. Kubernetes is a plus.")))
+    monkeypatch.setattr(flow, "PersonaRepo", lambda _: SimpleNamespace(fetch=lambda: persona))
+    monkeypatch.setattr("hunt.cockpit.bus.event_bus.emit", AsyncMock())
+    tailor = AsyncMock(side_effect=[weak, strong])
+    critic = AsyncMock(return_value=CriticVerdict(verdict="pass", score=.9, issues=[]))
+    monkeypatch.setattr(flow, "tailor_for_job", tailor)
+    monkeypatch.setattr(flow, "critique", critic)
+    monkeypatch.setattr(flow, "TailoredArtifact", documents)
+    await flow.tailor_with_critic(user_id="owner", job_id=job_id)
+    assert tailor.await_count == 2
+    second_notes = tailor.await_args_list[1].kwargs["revision_notes"]
+    assert "langgraph" in second_notes[0].lower() and "fastapi" in second_notes[0].lower()
+    assert "kubernetes" not in second_notes[0].lower()   # persona lacks it: never demanded
+    assert critic.await_count == 1                        # weak attempt never reached the critic
+    stored = documents.call_args.kwargs
+    assert stored["keyword_coverage"] >= 0.70
+    assert stored["missing_keywords"] == []
+    assert stored["jd_profile"].role_family == "agentic_ai_engineer"
+
+
+@pytest.mark.asyncio
+async def test_coverage_gate_gives_up_after_max_revisions_and_stores_gap(monkeypatch):
+    from unittest.mock import MagicMock
+    from types import SimpleNamespace
+    from beanie import PydanticObjectId
+    from hunt.apply import orchestrator as flow
+    from hunt.apply.models import TailoredResume, CriticVerdict
+    from hunt.apply.tailor import TailorOutput
+    from hunt.persona.models import PersonaIn, SkillIn
+    persona = PersonaIn(skills=[SkillIn(name="Python"), SkillIn(name="LangGraph")])
+    weak = TailorOutput(resume=TailoredResume(full_name="C", headline="Engineer", summary="Engineer.", blocks=[]), cover_letter="L")
+    documents = MagicMock(return_value=SimpleNamespace(id=PydanticObjectId(), insert=AsyncMock(), revision_count=2))
+    monkeypatch.setattr(flow.Job, "get", AsyncMock(return_value=SimpleNamespace(
+        user_id="owner", title="AI Engineer", company="Co", description="Python and LangGraph.")))
+    monkeypatch.setattr(flow, "PersonaRepo", lambda _: SimpleNamespace(fetch=lambda: persona))
+    monkeypatch.setattr("hunt.cockpit.bus.event_bus.emit", AsyncMock())
+    tailor = AsyncMock(return_value=weak)
+    monkeypatch.setattr(flow, "tailor_for_job", tailor)
+    monkeypatch.setattr(flow, "critique", AsyncMock(return_value=CriticVerdict(verdict="pass", score=.9, issues=[])))
+    monkeypatch.setattr(flow, "TailoredArtifact", documents)
+    await flow.tailor_with_critic(user_id="owner", job_id=str(PydanticObjectId()))
+    assert tailor.await_count == flow.MAX_REVISIONS + 1
+    stored = documents.call_args.kwargs
+    assert stored["keyword_coverage"] < 0.70
+    assert set(stored["missing_keywords"]) == {"python", "langgraph"}
+    assert any("coverage" in i.lower() for i in stored["critic_verdict"].issues)
+
+
+def test_render_resume_pdf_returns_page_count_and_warns_when_long(tmp_path):
+    from hunt.apply.models import ResumeBlock, TailoredResume
+    from hunt.apply import pdf
+    short = TailoredResume(full_name="A", headline="h", summary="s", blocks=[ResumeBlock(heading="Skills", bullets=["Python"])])
+    assert pdf.render_resume_pdf(short, tmp_path / "s.pdf") == 1
+    long = TailoredResume(full_name="A", headline="h", summary="s",
+        blocks=[ResumeBlock(heading="Experience", bullets=[f"Bullet number {i} " * 6 for i in range(120)])])
+    with patch.object(pdf, "log") as log:
+        assert pdf.render_resume_pdf(long, tmp_path / "l.pdf") >= 2
+    assert log.warning.called
+
+
+# --- review round 1: fabrication gate, revision-note hygiene, coverage retry ----------
+
+def _gate_persona():
+    from hunt.persona.models import EducationIn, ExperienceIn, PersonaIn, ProjectIn, SkillIn
+    return PersonaIn(
+        full_name="Alice Test", headline="AI Engineer", summary="Builds agents with Python.",
+        skills=[SkillIn(name="Python", years=4), SkillIn(name="LangGraph"), SkillIn(name="FastAPI")],
+        experiences=[ExperienceIn(title="AI Engineer", company="Acme Corp", start_date="2021-01",
+                                  end_date="2024-07", description="Cut latency by 40% for 10K students")],
+        projects=[ProjectIn(name="agent-kit", description="LangGraph agents served by FastAPI")],
+        educations=[EducationIn(degree="BTech", institution="Delhi Institute", field="CS")],
+    )
+
+
+def _out(summary="Python and LangGraph engineer.", headline="AI Engineer", bullets=None, cover="Dear team."):
+    from hunt.apply.models import ResumeBlock, TailoredResume
+    from hunt.apply.tailor import TailorOutput
+    return TailorOutput(
+        resume=TailoredResume(full_name="Alice Test", headline=headline, summary=summary,
+                              contact_line="alice@example.com +91 98765 43210",
+                              blocks=[ResumeBlock(heading="Experience", bullets=bullets or ["Built LangGraph agents with Python"])]),
+        cover_letter=cover)
+
+
+def test_validate_clean_artifact_has_no_failures():
+    from hunt.apply.orchestrator import _validate_artifact
+    out = _out(bullets=["Cut latency by 40% for 10K students using Python and FastAPI at Acme Corp"],
+               cover="Dear team at Foo Inc, I have 3+ years building LangGraph agents.")
+    assert _validate_artifact(_gate_persona(), out, company="Foo Inc") == []
+
+
+def test_validate_flags_unsupported_skill_term():
+    from hunt.apply.orchestrator import _validate_artifact
+    fails = _validate_artifact(_gate_persona(), _out(bullets=["Deployed on Kubernetes with Kafka"]))
+    joined = " ".join(fails).lower()
+    assert "kubernetes" in joined and "kafka" in joined
+
+
+def test_validate_flags_unknown_employer_and_institution():
+    from hunt.apply.orchestrator import _validate_artifact
+    fails = _validate_artifact(_gate_persona(), _out(bullets=["Led agents at Globex Technologies",
+                                                              "Studied at Oxford University"]))
+    joined = " ".join(fails)
+    assert "Globex" in joined and "Oxford" in joined
+
+
+def test_validate_flags_inflated_years():
+    from hunt.apply.orchestrator import _validate_artifact
+    assert any("years" in f for f in _validate_artifact(_gate_persona(), _out(summary="8+ years of Python.")))
+    assert not any("years" in f for f in _validate_artifact(_gate_persona(), _out(summary="3+ years of Python.")))
+
+
+def test_validate_flags_seniority_words_not_in_persona():
+    from hunt.apply.orchestrator import _validate_artifact
+    fails = _validate_artifact(_gate_persona(), _out(headline="Principal AI Architect"))
+    joined = " ".join(fails).lower()
+    assert "principal" in joined and "architect" in joined
+
+
+def test_validate_numeric_provenance():
+    from hunt.apply.orchestrator import _validate_artifact
+    fails = _validate_artifact(_gate_persona(), _out(bullets=["Improved accuracy by 95%", "Served 500 users",
+                                                              "Cut latency by 40%", "Reached 10K students in 2024"]))
+    joined = " ".join(fails)
+    assert "95%" in joined and "500" in joined
+    assert "40%" not in joined and "10K" not in joined and "2024" not in joined
+
+
+def test_validate_skipped_when_persona_unknown():
+    from hunt.apply.orchestrator import _validate_artifact
+    assert _validate_artifact(None, _out(bullets=["Kubernetes 99%"])) == []
+
+
+def test_evidence_warnings_core_stack_and_repetition():
+    from hunt.apply.models import ResumeBlock, TailoredResume
+    from hunt.apply.orchestrator import _evidence_warnings
+    from hunt.apply.tailor import TailorOutput
+    out = TailorOutput(cover_letter="c", resume=TailoredResume(
+        full_name="A", headline="h", summary="Python and Python engineer. Core stack: Python, LangGraph, FastAPI.",
+        blocks=[ResumeBlock(heading="Experience", bullets=["Python Python Python Python service"])]))
+    joined = " ".join(_evidence_warnings(out))
+    assert "langgraph" in joined and "fastapi" in joined   # no bullet evidence
+    assert "'python' appears 3 times" in joined and "max 2" in joined   # summary + core line
+
+
+def test_evidence_warnings_count_only_headline_summary_and_core_line():
+    from hunt.apply.models import ResumeBlock, TailoredResume
+    from hunt.apply.orchestrator import _evidence_warnings
+    from hunt.apply.tailor import TailorOutput
+    # Skills used in many Experience/Projects bullets are fine; core line stops at the sentence end.
+    out = TailorOutput(cover_letter="c", resume=TailoredResume(
+        full_name="A", headline="AI Engineer", summary="Builds agents.",
+        blocks=[ResumeBlock(heading="Skills", bullets=["Core stack: Python, LangGraph. Also Python and Python here"]),
+                ResumeBlock(heading="Experience", bullets=["Python service", "Python jobs", "Python tests", "LangGraph"])]))
+    assert not any("appears" in w for w in _evidence_warnings(out))
+    out.resume.blocks[0].bullets = ["Core stack: Python, Python, Python"]
+    assert any("'python' appears 3 times" in w for w in _evidence_warnings(out))
+
+
+async def _run_flow(monkeypatch, persona, outputs, verdicts, job_desc, *, reviewer_notes=None, title="AI Engineer",
+                    submit_after_pass=False):
+    from unittest.mock import MagicMock
+    from types import SimpleNamespace
+    from beanie import PydanticObjectId
+    from hunt.apply import orchestrator as flow
+    documents = MagicMock(return_value=SimpleNamespace(id=PydanticObjectId(), insert=AsyncMock(), revision_count=0))
+    monkeypatch.setattr(flow.Job, "get", AsyncMock(return_value=SimpleNamespace(
+        user_id="owner", title=title, company="Foo Inc", description=job_desc)))
+    monkeypatch.setattr(flow, "PersonaRepo", lambda _: SimpleNamespace(fetch=lambda: persona))
+    monkeypatch.setattr("hunt.cockpit.bus.event_bus.emit", AsyncMock())
+    tailor = AsyncMock(side_effect=outputs)
+    critic = AsyncMock(side_effect=verdicts)
+    monkeypatch.setattr(flow, "tailor_for_job", tailor)
+    monkeypatch.setattr(flow, "critique", critic)
+    monkeypatch.setattr(flow, "TailoredArtifact", documents)
+    await flow.tailor_with_critic(user_id="owner", job_id=str(PydanticObjectId()), reviewer_notes=reviewer_notes,
+                                  submit_after_pass=submit_after_pass)
+    return tailor, critic, documents.call_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_fabrication_gate_retries_with_remove_note_before_critic(monkeypatch):
+    from hunt.apply.models import CriticVerdict
+    bad = _out(bullets=["Deployed on Kubernetes"])
+    good = _out(bullets=["Built LangGraph agents with Python"])
+    ok = CriticVerdict(verdict="pass", score=.9, issues=[])
+    tailor, critic, stored = await _run_flow(monkeypatch, _gate_persona(), [bad, good], [ok],
+                                             "Python LangGraph role")
+    assert tailor.await_count == 2 and critic.await_count == 1
+    note = tailor.await_args_list[1].kwargs["revision_notes"][0]
+    assert note.startswith("Remove:") and "kubernetes" in note.lower()
+    assert stored["validation_issues"] == []
+    assert stored["critic_verdict"].verdict == "pass"
+
+
+@pytest.mark.asyncio
+async def test_persistent_fabrication_forces_revise_never_pass(monkeypatch):
+    from hunt.apply import orchestrator as flow
+    from hunt.apply.models import CriticVerdict
+    bad = _out(bullets=["Deployed on Kubernetes"])
+    ok = CriticVerdict(verdict="pass", score=.95, issues=[])
+    tailor, critic, stored = await _run_flow(monkeypatch, _gate_persona(), [bad] * 3, [ok],
+                                             "Python LangGraph role")
+    assert tailor.await_count == flow.MAX_REVISIONS + 1 and critic.await_count == 1
+    v = stored["critic_verdict"]
+    assert v.verdict == "revise" and v.score < 0.80
+    assert any("kubernetes" in i.lower() for i in v.issues)
+    assert stored["validation_issues"]
+
+
+@pytest.mark.asyncio
+async def test_only_issues_feed_revision_notes_not_flags_for_human(monkeypatch):
+    from hunt.apply.models import CriticVerdict
+    out = _out(bullets=["Built LangGraph agents with Python"])
+    revise = CriticVerdict(verdict="revise", score=.7, issues=["tighten summary"],
+                           flags_for_human=["JD asks 10+ years; candidate has 3"])
+    ok = CriticVerdict(verdict="pass", score=.9, issues=[])
+    tailor, _, stored = await _run_flow(monkeypatch, _gate_persona(), [out, out], [revise, ok],
+                                        "Python LangGraph role")
+    notes = tailor.await_args_list[1].kwargs["revision_notes"]
+    assert "tighten summary" in " ".join(notes)
+    assert "10+ years" not in " ".join(notes)
+
+
+@pytest.mark.asyncio
+async def test_reviewer_notes_survive_coverage_gate_retry(monkeypatch):
+    from hunt.apply.models import CriticVerdict, TailoredResume
+    from hunt.apply.tailor import TailorOutput
+    weak = TailorOutput(cover_letter="c", resume=TailoredResume(full_name="A", headline="AI Engineer", summary="Engineer.", blocks=[]))
+    strong = _out(summary="Core stack: Python, LangGraph, FastAPI.", bullets=["Built LangGraph agents with Python and FastAPI"])
+    ok = CriticVerdict(verdict="pass", score=.9, issues=[])
+    notes = ["Keep project scope accurate"]
+    tailor, _, _ = await _run_flow(monkeypatch, _gate_persona(), [weak, strong], [ok],
+                                   "Python, LangGraph and FastAPI for agents.", reviewer_notes=notes)
+    assert tailor.await_args_list[0].kwargs["revision_notes"] == notes
+    second = tailor.await_args_list[1].kwargs["revision_notes"]
+    assert second[0] == notes[0]
+    assert "Missing JD keywords that ARE in the persona" in second[1]
+    assert "Never repeat a keyword more than twice in the summary and Core stack line combined" in second[1]
+    assert "Experience and Projects bullets may use a skill wherever the persona genuinely shows it" in second[1]
+
+
+# --- round 3: contextual ambiguity checks, headline, years, seniority, org, ATS (2026-10-04) ---
+
+def _fails(persona, out, **kw):
+    from hunt.apply.orchestrator import _validate_artifact
+    return _validate_artifact(persona, out, **kw)
+
+
+def test_go_to_market_prose_is_not_a_skill_claim():
+    out = _out(summary="Python engineer who ran go-to-market analytics. Go beyond the basics.")
+    assert _fails(_gate_persona(), out) == []
+
+
+def test_skills_go_fails_when_persona_lacks_go_and_passes_when_it_has_it():
+    from hunt.persona.models import SkillIn
+    persona = _gate_persona()
+    out = _out(bullets=["Go"])
+    assert any("Go" in f for f in _fails(persona, out))
+    out2 = _out(bullets=["Python, Go, FastAPI"])
+    assert any("Go" in f for f in _fails(persona, out2))
+    assert any("Go" in f for f in _fails(persona, _out(bullets=["Services in Golang"])))
+    with_go = persona.model_copy(update={"skills": [*persona.skills, SkillIn(name="Go")]})
+    assert _fails(with_go, out) == [] and _fails(with_go, out2) == []
+
+
+@pytest.mark.parametrize("text,label", [
+    ("Backend in Node.js", "Node"),
+    ("Backend in NodeJS", "Node"),
+    ("Designed RESTful API layers", "REST"),
+    ("Built REST API endpoints", "REST"),
+    ("Fine-tuned models from Hugging Face", "Hugging"),
+    ("Ran a vector database", "vector"),
+    ("Added vector search", "vector"),
+])
+def test_contextual_ambiguous_terms_fail_without_persona_evidence(text, label):
+    fails = _fails(_gate_persona(), _out(bullets=[text]))
+    assert any(label.lower() in f.lower() for f in fails), fails
+
+
+def test_contextual_ambiguous_terms_pass_when_persona_has_them():
+    persona = _gate_persona().model_copy(update={"summary": "Builds agents with Python, Node.js, REST API design, "
+                                                  "Hugging Face and vector search."})
+    out = _out(bullets=["Node.js services", "REST API design", "Hugging Face models", "vector search"])
+    assert _fails(persona, out) == []
+    # the bare English words stay harmless
+    assert _fails(_gate_persona(), _out(summary="Python engineer. Prompt design, voice of the customer, evaluation, "
+                                                "a rest day, a node in the graph, vector of values.")) == []
+
+
+def test_headline_must_be_real_headline_or_title():
+    persona = _gate_persona()
+    assert _fails(persona, _out(headline="AI Engineer")) == []
+    assert _fails(persona, _out(headline="ai  engineer.")) == []
+    assert any("headline" in f for f in _fails(persona, _out(headline="Agentic AI Engineer")))
+    other = persona.model_copy(update={"headline": "Builder of agents"})
+    assert _fails(other, _out(headline="AI Engineer")) == []          # real job title
+    assert any("headline" in f for f in _fails(other, _out(headline="Staff ML Platform Owner")))
+    from hunt.persona.models import PersonaIn, SkillIn
+    bare = PersonaIn(skills=[SkillIn(name="Python")])
+    assert not any("headline" in f for f in _fails(bare, _out(headline="Anything Goes", summary="Python.")))
+
+
+def test_seniority_word_needs_headline_or_title_not_summary():
+    persona = _gate_persona().model_copy(update={"summary": "Worked with senior leadership, a founder and a fellow."})
+    for word in ("Senior", "Sr", "Chief", "VP", "Distinguished", "Fellow", "Founder"):
+        fails = _fails(persona, _out(headline=f"{word} AI Engineer"))
+        assert any(f"'{word.lower()}'" in f for f in fails), (word, fails)
+    senior = persona.model_copy(update={"headline": "Senior AI Engineer"})
+    assert not any("seniority" in f for f in _fails(senior, _out(headline="Senior AI Engineer")))
+
+
+def test_years_skill_specific_and_general_ceiling():
+    persona = _gate_persona()    # total ~3.5y -> floor 3; Python 4y; LangGraph no years
+    assert not any("years" in f for f in _fails(persona, _out(summary="4 years of Python.")))
+    assert any("years" in f for f in _fails(persona, _out(summary="5 years of Python.")))
+    assert not any("years" in f for f in _fails(persona, _out(summary="3+ years with LangGraph.")))
+    assert any("years" in f for f in _fails(persona, _out(summary="4+ years in LangGraph.")))
+    assert any("years" in f for f in _fails(persona, _out(summary="4+ years building agents.")))   # general: floor(total)
+    assert not any("years" in f for f in _fails(persona, _out(summary="3+ years building agents.")))
+
+
+def test_years_without_total_must_appear_verbatim_in_persona():
+    from hunt.persona.models import ExperienceIn, PersonaIn, SkillIn
+    persona = PersonaIn(headline="AI Engineer", skills=[SkillIn(name="Python")], summary="Over 6 years shipping software.",
+                        experiences=[ExperienceIn(title="AI Engineer", company="Acme", start_date="2018-01",
+                                                  end_date="not a date")])
+    assert any("years" in f for f in _fails(persona, _out(summary="9+ years of Python.")))
+    assert not any("years" in f for f in _fails(persona, _out(summary="6+ years of Python.")))
+
+
+def test_org_heuristic_ignores_common_phrases_and_jd_names_in_cover_letter():
+    persona = _gate_persona()
+    out = _out(bullets=["Designed Distributed Systems for agents", "Ran agents at Scale", "Worked at Production speed",
+                        "Operated at The edge"])
+    assert _fails(persona, out) == []
+    cover = "Dear team, Globex Corp builds products that serve 500 customers."
+    assert any("Globex" in f for f in _fails(persona, _out(cover=cover)))
+    assert any("500" in f for f in _fails(persona, _out(cover=cover)))
+    jd = "Globex Corp is hiring. We serve 500 customers."
+    assert _fails(persona, _out(cover=cover), jd_description=jd) == []
+    # no JD exemption for the resume body
+    assert any("500" in f for f in _fails(persona, _out(bullets=["Served 500 customers"]), jd_description=jd))
+
+
+def test_org_suffix_restricted():
+    persona = _gate_persona()
+    assert any("Initech Pvt" in f for f in _fails(persona, _out(bullets=["Built agents for Initech Pvt"])))
+    assert _fails(persona, _out(bullets=["Built agents with Cloud Solutions Labs patterns"])) == []
+
+
+def test_ats_heading_and_character_checks():
+    from hunt.apply.models import ResumeBlock
+    persona = _gate_persona()
+    ok = _out()
+    for heading in ("Skills", "experience", "PROJECTS", "Education", "Certifications"):
+        ok.resume.blocks = [ResumeBlock(heading=heading, bullets=["Built LangGraph agents with Python"])]
+        assert _fails(persona, ok) == []
+    for heading in ("Summary", "Technical Wizardry"):
+        ok.resume.blocks = [ResumeBlock(heading=heading, bullets=["Built LangGraph agents with Python"])]
+        assert any("heading" in f.lower() for f in _fails(persona, ok)), heading
+    for bad in ("Python | LangGraph", "Python\tLangGraph", "**Python** agents", "# Python agents"):
+        fails = _fails(persona, _out(bullets=["fine line", bad]))
+        assert any("ATS format" in f for f in fails), bad
+    # contact line may use separators
+    assert _fails(persona, _out()) == []
+
+
+def test_ats_resume_word_limit():
+    persona = _gate_persona()
+    long = _out(bullets=["Built Python agents " * 40] * 8)      # 8 * 120 words
+    assert any("words" in f for f in _fails(persona, long))
+    assert not any("words" in f for f in _fails(persona, _out()))
+
+
+@pytest.mark.asyncio
+async def test_flags_for_human_block_auto_submit(monkeypatch):
+    from unittest.mock import AsyncMock
+    from hunt.apply.models import CriticVerdict
+    out = _out(bullets=["Built LangGraph agents with Python"])
+    attempt = AsyncMock()
+    monkeypatch.setattr("hunt.submit.orchestrator.attempt_single", attempt)
+    flagged = CriticVerdict(verdict="pass", score=.95, issues=[], flags_for_human=["JD asks 10+ years"])
+    await _run_flow(monkeypatch, _gate_persona(), [out], [flagged], "Python LangGraph role", submit_after_pass=True)
+    attempt.assert_not_awaited()
+    clean = CriticVerdict(verdict="pass", score=.95, issues=[])
+    await _run_flow(monkeypatch, _gate_persona(), [out], [clean], "Python LangGraph role", submit_after_pass=True)
+    attempt.assert_awaited_once()

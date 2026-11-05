@@ -30,12 +30,14 @@ def extract_json_fast(prompt: str) -> dict[str, Any]:
     resp = model.generate_content(
         prompt,
         generation_config={"response_mime_type": "application/json", "temperature": 0.0},
+        request_options={"timeout": 60, "retry": None},
     )
     text = resp.text.strip()
     return json.loads(text)
 
 
-def extract_json_deep(system_prompt: str, user_content: str, max_tokens: int = 4096) -> dict[str, Any]:
+def extract_json_deep(system_prompt: str, user_content: str, max_tokens: int = 4096,
+                      temperature: float = 0.4) -> dict[str, Any]:
     """Heavy LLM call via Gemini DEEP model. Used for tailor / critic / extraction."""
     _ensure_configured()
     settings = get_settings()
@@ -46,9 +48,10 @@ def extract_json_deep(system_prompt: str, user_content: str, max_tokens: int = 4
         full_prompt,
         generation_config={
             "response_mime_type": "application/json",
-            "temperature": 0.4,
+            "temperature": temperature,
             "max_output_tokens": max_tokens,
         },
+        request_options={"timeout": 60, "retry": None},
     )
     text = resp.text.strip()
     # Gemini occasionally wraps JSON in ``` fences despite response_mime_type — strip them.

@@ -20,29 +20,35 @@ def match_job_for_email(
     candidate_jobs: list[dict],
     classification: MailClassification,
 ) -> str | None:
-    """Return the best-matching Job id for the given email, or None.
-
-    Strategy:
-    1. If interview_invite → prefer the company name extracted by the classifier.
-    2. Otherwise → look for any candidate company name appearing in from_addr / subject / body.
-    3. Skip 'unrelated' / 'spam'.
-    """
+    """Link only uniquely evidenced jobs; ambiguous replies stay unlinked."""
     if classification.classification in {"unrelated", "spam"}:
         return None
-
-    if classification.classification == "interview_invite" and classification.interview:
-        target = classification.interview.company
-        if target:
-            target_tokens = _tokens(target)
-            for j in candidate_jobs:
-                if target_tokens & _tokens(j["company"]):
-                    return j["id"]
-
-    haystack = " ".join([from_addr, subject, body[:1000]]).lower()
-    for j in candidate_jobs:
-        toks = _tokens(j["company"])
-        # Require at least one token >=4 chars to match (avoid false positives on common short words)
-        meaningful = {t for t in toks if len(t) >= 4}
-        if any(t in haystack for t in meaningful):
-            return j["id"]
-    return None
+    text = " ".join([subject, body]).lower()
+    haystack_tokens = _tokens(" ".join([from_addr, subject, body]))
+    generic = {"inc", "incorporated", "corp", "corporation", "company", "co",
+               "ltd", "limited", "llc", "pbc", "group", "plc", "private", "pvt"}
+    company_matches = set()
+    explicit_matches = set()
+    for job in candidate_jobs:
+        company_tokens = _tokens(job["company"]) - generic
+        if company_tokens and any(len(t) >= 4 for t in company_tokens) and company_tokens <= haystack_tokens:
+            company_matches.add(job["id"])
+        external_id = str(job.get("external_id") or "").lower()
+        if len(external_id) >= 4 and re.search(
+            r"\b(?:job|requisition|req|posting)(?:\s*(?:id|number|no\.?))?\s*[:#-]?\s*"
+            + re.escape(external_id) + r"(?![a-z0-9_-])", text
+        ):
+            explicit_matches.add(job["id"])
+        url = str(job.get("url") or "").lower()
+        if url and re.search(re.escape(url) + r"(?=$|[\s<>\"'])", text):
+            explicit_matches.add(job["id"])
+    if explicit_matches:
+        if len(explicit_matches) != 1:
+            return None
+        chosen = next(iter(explicit_matches))
+        if company_matches and chosen not in company_matches:
+            return None
+        return chosen
+    if classification.classification == 'application_receipt':
+        return None  # Receipt identity requires explicit posting evidence, not company alone.
+    return next(iter(company_matches)) if len(company_matches) == 1 else None

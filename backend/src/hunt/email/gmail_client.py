@@ -7,6 +7,8 @@ from email.utils import parsedate_to_datetime
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from google_auth_httplib2 import AuthorizedHttp
+from httplib2 import Http
 
 
 @dataclass
@@ -44,7 +46,7 @@ def _header(headers: list[dict], name: str) -> str:
 
 
 def fetch_recent(creds: Credentials, *, max_results: int = 50, query: str | None = None) -> list[FetchedMail]:
-    service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    service = build("gmail", "v1", http=AuthorizedHttp(creds, http=Http(timeout=60)), cache_discovery=False)
     list_resp = service.users().messages().list(
         userId="me", maxResults=max_results, q=query or "newer_than:7d"
     ).execute()

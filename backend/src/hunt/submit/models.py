@@ -13,6 +13,7 @@ class SubmitTier(str, Enum):
     T1_AUTO = "T1_AUTO"
     T2_FORM = "T2_FORM"
     T3_WARM_DM = "T3_WARM_DM"
+    HUMAN_REVIEW = "HUMAN_REVIEW"  # level_mismatch: a person decides, never auto-skipped
     SKIP = "SKIP"
 
 
@@ -27,6 +28,8 @@ class SubmitStatus(str, Enum):
     KILL_SWITCHED = "kill_switched"
     OUTSIDE_HOURS = "outside_hours"
     CAPTCHA = "captcha"
+    AWAITING_REVIEW = "awaiting_review"  # review-first platform: packet queued for approval
+    NEEDS_HUMAN_REVIEW = "needs_human_review"  # level_mismatch: above the candidate's level, a person decides
 
 
 class SubmitMode(str, Enum):
@@ -34,7 +37,8 @@ class SubmitMode(str, Enum):
 
     FORM_FILL_ONLY (default, safe) — fills the form fields and resume upload,
     highlights the platform's Submit button visually, then STOPS. The browser
-    stays open so the user can review and click Submit themselves. No ToS
+    stays open for a bounded handoff (default 300 seconds) so the user can
+    review and click Submit themselves; timeout remains unsubmitted. No ToS
     violation: the human submits.
 
     AUTO_SUBMIT (opt-in, risky) — also clicks the Submit button. Violates the
@@ -51,6 +55,13 @@ class Application(Document):
     user_id: Annotated[str, Indexed()]
     job_id: Annotated[str, Indexed()]
     tailored_artifact_id: str | None = None
+    review_id: str | None = None
+    retry_of: str | None = None
+    retry_started: bool = False
+    retry_child_id: str | None = None
+    attempt_token: str | None = None
+    active_claim: bool = False
+    submission_certainty: str = "unknown"
     tier: str  # SubmitTier value
     status: str  # SubmitStatus value
     platform: str
@@ -65,11 +76,38 @@ class Application(Document):
     class Settings:
         name = "applications"
         indexes = [
+            pymongo.IndexModel([("user_id", pymongo.ASCENDING), ("job_id", pymongo.ASCENDING)],
+                name="unique_active_application", unique=True,
+                partialFilterExpression={"active_claim": True}),
             [("user_id", pymongo.ASCENDING), ("status", pymongo.ASCENDING)],
             [
                 ("user_id", pymongo.ASCENDING),
                 ("job_id", pymongo.ASCENDING),
+                ("attempted_at", pymongo.DESCENDING),
             ],
+        ]
+
+
+class DailyRun(Document):
+    user_id: str
+    date_ist: str
+    schedule_revision: int
+    token: str
+    active: bool = True
+    lease_expires_at: datetime
+    state: str = "running"
+    phase: str = "claimed"
+    summary: dict = Field(default_factory=dict)
+    error: str | None = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    finished_at: datetime | None = None
+
+    class Settings:
+        name = "daily_runs"
+        indexes = [
+            pymongo.IndexModel([("user_id", 1), ("date_ist", 1)], unique=True, name="unique_daily_run"),
+            pymongo.IndexModel([("user_id", 1)], unique=True, name="unique_active_daily_run",
+                partialFilterExpression={"active": True}),
         ]
 
 
@@ -118,8 +156,101 @@ class KillSwitchFlag(Document):
         name = "kill_switch_flags"
 
 
+class ReviewStatus(str, Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EDIT_REQUESTED = "edit_requested"
+    AUTO = "auto"  # trusted platform: submitted without a human look, logged for audit
+
+
+class ResumePacketReview(Document):
+    """One tailored resume packet awaiting (or past) the user's approval.
+
+    Kept apart from `Application` so submit records stay about submission outcomes
+    (confidence-ramp spec 2026-05-31). Trust is earned per platform.
+    """
+
+    user_id: Annotated[str, Indexed()]
+    job_id: str
+    artifact_id: str
+    platform: str
+    company: str
+    title: str
+    url: str | None = None
+    status: str = ReviewStatus.PENDING.value
+    serious: bool = False  # a rejection for fabricated/wrong content resets platform trust
+    notes: str | None = None
+    critic_verdict: str | None = None
+    critic_score: float | None = None
+    critic_issues: list[str] = Field(default_factory=list)
+    matched_keywords: list[str] = Field(default_factory=list)
+    missing_keywords: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    reviewed_at: datetime | None = None
+    edit_state: str | None = None
+    edit_started_at: datetime | None = None
+    edit_token: str | None = None
+    edit_error: str | None = None
+    replacement_review_id: str | None = None
+    replacement_artifact_id: str | None = None
+    parent_review_id: str | None = None
+
+    class Settings:
+        name = "resume_packet_reviews"
+        indexes = [
+            [("user_id", pymongo.ASCENDING), ("platform", pymongo.ASCENDING), ("status", pymongo.ASCENDING)],
+            [("user_id", pymongo.ASCENDING), ("job_id", pymongo.ASCENDING)],
+        ]
+
+
+class ResumePacketReviewOut(BaseModel):
+    id: str
+    job_id: str
+    artifact_id: str
+    platform: str
+    company: str
+    title: str
+    url: str | None
+    status: str
+    serious: bool
+    notes: str | None
+    critic_verdict: str | None
+    critic_score: float | None
+    critic_issues: list[str]
+    matched_keywords: list[str]
+    missing_keywords: list[str]
+    pdf_url: str | None
+    created_at: datetime
+    reviewed_at: datetime | None
+    edit_state: str | None = None
+    edit_started_at: datetime | None = None
+    edit_error: str | None = None
+    replacement_review_id: str | None = None
+    replacement_artifact_id: str | None = None
+    parent_review_id: str | None = None
+
+
+class ConfidenceOut(BaseModel):
+    platform: str
+    phase: str  # "review_first" | "trusted_auto"
+    approved: int  # approvals counted toward trust (since the last serious reject)
+    threshold: int
+    pending: int
+    rejected: int
+    auto: int
+
+
 class ApplicationOut(BaseModel):
     id: str
+    job_title: str | None = None
+    company: str | None = None
+    tailored_artifact_id: str | None = None
+    review_id: str | None = None
+    retry_of: str | None = None
+    submission_certainty: str = "unknown"
+    retry_eligible: bool = False
+    retry_reason: str | None = None
     job_id: str
     tier: str
     status: str

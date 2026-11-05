@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,9 +21,11 @@ async def lifespan(_app: FastAPI):
     from hunt.jobs.models import Job
     from hunt.submit.models import (
         Application,
+        DailyRun,
         CompanyBlacklist,
         KillSwitchFlag,
         RateLimitState,
+        ResumePacketReview,
     )
 
     await init_db([
@@ -36,9 +39,11 @@ async def lifespan(_app: FastAPI):
         CoachSession,
         AgentEvent,
         Application,
+        DailyRun,
         CompanyBlacklist,
         RateLimitState,
         KillSwitchFlag,
+        ResumePacketReview,
     ])
 
     from hunt.submit.safety.blacklist import seed_global_blacklist
@@ -48,8 +53,20 @@ async def lifespan(_app: FastAPI):
         log.info("blacklist_seeded", inserted=seeded)
 
     log.info("app_started")
-    yield
-    await close_db()
+    stop = asyncio.Event()
+    worker = None
+    if get_settings().daily_worker_enabled:
+        from hunt.submit.safety.scheduler import daily_worker
+        worker = asyncio.create_task(daily_worker(stop))
+    _app.state.daily_worker_task = worker
+    try:
+        yield
+    finally:
+        stop.set()
+        if worker:
+            worker.cancel()
+            await asyncio.wait({worker}, timeout=5)
+        await close_db()
     log.info("app_stopped")
 
 

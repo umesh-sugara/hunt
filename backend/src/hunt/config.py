@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, HttpUrl, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,6 +16,15 @@ class Settings(BaseSettings):
     auth_secret: str = Field(..., alias="AUTH_SECRET")
     auth_session_days: int = Field(30, alias="AUTH_SESSION_DAYS")
     auth_cookie_secure: bool = Field(False, alias="AUTH_COOKIE_SECURE")
+
+    frontend_base_url: HttpUrl = Field("http://localhost:3000", alias="FRONTEND_BASE_URL")
+
+    @field_validator("frontend_base_url")
+    @classmethod
+    def validate_frontend_origin(cls, value):
+        if value.username or value.password or value.path not in (None, "", "/") or value.query is not None or value.fragment is not None:
+            raise ValueError("FRONTEND_BASE_URL must be an HTTP(S) origin without credentials, path, query or fragment")
+        return value
 
     backend_port: int = Field(8005, alias="BACKEND_PORT")
     log_level: str = Field("INFO", alias="LOG_LEVEL")
@@ -54,6 +63,11 @@ class Settings(BaseSettings):
     submit_cookies_max_age_days: int = Field(30, alias="SUBMIT_COOKIES_MAX_AGE_DAYS")
     # form_fill_only (default, safe) | auto_submit (opt-in, ToS-violating)
     submit_mode: str = Field("form_fill_only", alias="SUBMIT_MODE")
+    submit_handoff_seconds: int = Field(300, ge=0, le=900, alias="SUBMIT_HANDOFF_SECONDS")
+    # Approved packets a platform needs before it may submit without review.
+    review_threshold: int = Field(10, alias="REVIEW_THRESHOLD")
+    daily_worker_enabled: bool = Field(False, alias="DAILY_WORKER_ENABLED")
+    daily_poll_seconds: int = Field(30, ge=5, le=300, alias="DAILY_POLL_SECONDS")
 
     stripe_secret_key: str = Field("", alias="STRIPE_SECRET_KEY")
     stripe_price_id: str = Field("", alias="STRIPE_PRICE_ID")

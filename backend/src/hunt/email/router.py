@@ -8,6 +8,7 @@ from fastapi.responses import RedirectResponse
 
 from hunt.auth.dependencies import get_current_user
 from hunt.auth.models import User
+from hunt.config import get_settings
 from hunt.email.models import (
     EmailAccount,
     EmailAccountStatus,
@@ -65,7 +66,7 @@ async def oauth_callback(request: Request, code: str = Query(...), state: str = 
             token_expiry=expiry,
         ).insert()
     # Redirect to frontend dashboard
-    return RedirectResponse(url="http://localhost:3001/dashboard?email_connected=1")
+    return RedirectResponse(url=f"{str(get_settings().frontend_base_url).rstrip('/')}/dashboard?email_connected=1")
 
 
 @email_router.post("/sync")

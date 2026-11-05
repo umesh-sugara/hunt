@@ -13,11 +13,14 @@ element.
 """
 from __future__ import annotations
 
+import asyncio
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from hunt.apply.models import TailoredArtifact
+from hunt.apply.pdf import resume_pdf_path
 from hunt.config import get_settings
 from hunt.jobs.models import Job
 from hunt.logging import log
@@ -52,7 +55,7 @@ _HIGHLIGHT_SUBMIT_JS = """
     position: 'fixed', top: '0', left: '0', right: '0',
     background: '#ff4444', color: 'white', padding: '14px',
     fontSize: '16px', fontWeight: '600', textAlign: 'center',
-    zIndex: '999999', fontFamily: 'system-ui, sans-serif',
+    zIndex: '999999', fontFamily: 'system-ui, sans-serif', pointerEvents: 'none',
   });
   if (!document.getElementById('__hunt_form_fill_banner')) {
     document.body.appendChild(banner);
@@ -153,42 +156,108 @@ class T1EasyApplyFlow(PlatformSubmitter):
         await page.click(sel.apply_button)
         await human_delay()
 
-        # 3. Captcha check (early exit)
-        if sel.captcha_marker:
-            captcha = await page.query_selector(sel.captcha_marker)
-            if captcha is not None:
-                screenshot = await take_confirmation_screenshot(
-                    page, user_id=user_id, job_id=str(job.id), platform=self.platform_name
-                )
-                return SubmitResult(
-                    status=SubmitStatus.CAPTCHA,
-                    platform=self.platform_name,
-                    confirmation_screenshot_path=str(screenshot),
-                    error="captcha_detected",
-                )
+        screening_answers: dict[str, str] = {}
+        if sel.next_button:
+            uploaded = False
+            for step in range(12):
+                if sel.captcha_marker and await page.query_selector(f":is({sel.captcha_marker}):visible") is not None:
+                    return SubmitResult(status=SubmitStatus.CAPTCHA, platform=self.platform_name, error="captcha_detected")
+                if sel.resume_upload_input and not uploaded:
+                    upload = await page.query_selector(sel.resume_upload_input)
+                    active_upload = upload is not None and await upload.evaluate("""el => {
+                        if (el.disabled) return false;
+                        for (let p=el.parentElement;p;p=p.parentElement) {
+                            if (!p.getClientRects().length || getComputedStyle(p).visibility==='hidden') return false;
+                        }
+                        return true;
+                    }""")
+                    if active_upload:
+                        resume_path = Path(artifact.pdf_path) if artifact.pdf_path else self._resume_path(user_id=user_id, job_id=str(job.id))
+                        if not resume_path.is_file():
+                            return SubmitResult(status=SubmitStatus.FAILED, platform=self.platform_name, error="tailored_resume_missing")
+                        await page.set_input_files(sel.resume_upload_input, str(resume_path))
+                        selected = await upload.evaluate("el => ({count:el.files.length,name:el.files[0]?.name})")
+                        if selected.get("count") != 1 or selected.get("name") != resume_path.name:
+                            return SubmitResult(status=SubmitStatus.FAILED, platform=self.platform_name, error="resume_selection_unverified")
+                        uploaded = True
+                        await human_delay()
+                if sel.screening_question_text and sel.screening_answer_input:
+                    questions = await self._extract_questions(page)
+                    if questions:
+                        persona = PersonaRepo(user_id).fetch()
+                        answers = await answer_questions(persona=persona, resume=artifact.resume,
+                            jd_title=job.title, jd_company=job.company, jd_description=job.description, questions=questions)
+                        from hunt.submit.screening_qa import _CANNED_FALLBACK
+                        if any(not answers.get(q) or answers[q] == _CANNED_FALLBACK for q in questions):
+                            return SubmitResult(status=SubmitStatus.FAILED, platform=self.platform_name, error="screening_answer_requires_review")
+                        answers = {q: answers[q] for q in questions}
+                        await self._fill_answers(page, answers)
+                        screening_answers.update(answers)
+                valid = await page.evaluate("""() => [...document.querySelectorAll('input[required],select[required],textarea[required]')]
+                    .filter(el => el.getClientRects().length && !el.disabled && el.type !== 'hidden')
+                    .every(el => el.checkValidity())""")
+                if not valid:
+                    return SubmitResult(status=SubmitStatus.FAILED, platform=self.platform_name, error="required_fields_need_review")
+                terminal = await page.query_selector(f":is({sel.submit_button}):visible")
+                if terminal is not None:
+                    if not await terminal.is_enabled():
+                        return SubmitResult(status=SubmitStatus.FAILED, platform=self.platform_name, error="wizard_submit_disabled")
+                    if sel.resume_upload_input and not uploaded:
+                        return SubmitResult(status=SubmitStatus.FAILED, platform=self.platform_name, error="wizard_resume_upload_missing")
+                    break
+                navigation = await page.query_selector(f":is({sel.next_button}):visible")
+                if navigation is None or not await navigation.is_enabled():
+                    return SubmitResult(status=SubmitStatus.FAILED, platform=self.platform_name, error="wizard_navigation_missing")
+                await navigation.click()
+                await human_delay()
+            else:
+                return SubmitResult(status=SubmitStatus.FAILED, platform=self.platform_name, error="wizard_step_limit")
+        else:
+            # 3. Captcha check (early exit)
+            if sel.captcha_marker:
+                captcha = await page.query_selector(sel.captcha_marker)
+                if captcha is not None:
+                    screenshot = await take_confirmation_screenshot(
+                        page, user_id=user_id, job_id=str(job.id), platform=self.platform_name
+                    )
+                    return SubmitResult(
+                        status=SubmitStatus.CAPTCHA,
+                        platform=self.platform_name,
+                        confirmation_screenshot_path=str(screenshot),
+                        error="captcha_detected",
+                    )
 
-        # 4. Upload resume if the form has a file input
-        if sel.resume_upload_input:
-            resume_path = self._resume_path(user_id=user_id, job_id=str(job.id))
-            if resume_path.exists():
+            # 4. Upload resume if the form has a file input
+            if sel.resume_upload_input:
+                resume_path = (
+                    Path(artifact.pdf_path)
+                    if artifact.pdf_path
+                    else self._resume_path(user_id=user_id, job_id=str(job.id))
+                )
+                if not resume_path.exists():
+                    return SubmitResult(
+                        status=SubmitStatus.FAILED,
+                        platform=self.platform_name,
+                        error=f"tailored_resume_missing: {resume_path}",
+                    )
                 await page.set_input_files(sel.resume_upload_input, str(resume_path))
                 await human_delay()
 
-        # 5. Answer screening questions if present
-        screening_answers: dict[str, str] = {}
-        if sel.screening_question_text and sel.screening_answer_input:
-            questions = await self._extract_questions(page)
-            if questions:
-                persona: PersonaIn = PersonaRepo(user_id).fetch()
-                screening_answers = await answer_questions(
-                    persona=persona,
-                    resume=artifact.resume,
-                    jd_title=job.title,
-                    jd_company=job.company,
-                    jd_description=job.description,
-                    questions=questions,
-                )
-                await self._fill_answers(page, screening_answers)
+            # 5. Answer screening questions if present
+            screening_answers: dict[str, str] = {}
+            if sel.screening_question_text and sel.screening_answer_input:
+                questions = await self._extract_questions(page)
+                if questions:
+                    persona: PersonaIn = PersonaRepo(user_id).fetch()
+                    screening_answers = await answer_questions(
+                        persona=persona,
+                        resume=artifact.resume,
+                        jd_title=job.title,
+                        jd_company=job.company,
+                        jd_description=job.description,
+                        questions=questions,
+                    )
+                    await self._fill_answers(page, screening_answers)
 
         mode = current_submit_mode()
 
@@ -200,15 +269,35 @@ class T1EasyApplyFlow(PlatformSubmitter):
                 # Highlight is cosmetic; never fail the run on it
                 log.debug("highlight_failed", platform=self.platform_name, error=str(exc))
 
+            seconds = get_settings().submit_handoff_seconds
+            outcome = "disabled"
+            if seconds > 0:
+                from hunt.cockpit.bus import event_bus
+                try:
+                    await asyncio.wait_for(event_bus.emit(
+                        user_id=user_id, kind="submit_ready", agent="submitter",
+                        summary=f"Form ready for {job.company}; review and click Submit within {seconds}s",
+                        payload={"job_id": str(job.id), "platform": self.platform_name,
+                                 "form_url": page.url, "handoff_seconds": seconds},
+                    ), timeout=2)
+                except Exception:
+                    log.warning("handoff_notification_failed", platform=self.platform_name)
+                # Remain inside PlaywrightSession: only the human clicks Submit.
+                outcome = await self._wait_for_outcome(page, timeout_ms=seconds * 1000)
             screenshot = await take_confirmation_screenshot(
                 page, user_id=user_id, job_id=str(job.id), platform=self.platform_name
             )
+            status = (SubmitStatus.SUBMITTED if outcome == "success" else
+                      SubmitStatus.FAILED if outcome == "failure" else
+                      SubmitStatus.READY_FOR_SUBMIT)
             return SubmitResult(
-                status=SubmitStatus.READY_FOR_SUBMIT,
+                status=status,
                 platform=self.platform_name,
                 confirmation_url=page.url,
                 confirmation_screenshot_path=str(screenshot),
                 screening_answers=screening_answers,
+                error="handoff_timeout" if outcome == "timeout" else
+                      "human_submission_failed" if outcome == "failure" else None,
             )
 
         # 6b. AUTO_SUBMIT mode — actually click submit (ToS-violating; opt-in only)
@@ -237,7 +326,7 @@ class T1EasyApplyFlow(PlatformSubmitter):
 
     def _resume_path(self, *, user_id: str, job_id: str) -> Path:
         """Match SP-3's render_resume_pdf output path."""
-        return Path("data/resumes") / user_id / f"{job_id}.pdf"
+        return resume_pdf_path(user_id, job_id)
 
     async def _extract_questions(self, page: "Page") -> list[str]:
         """Scrape screening-question text from the rendered form.
@@ -247,7 +336,9 @@ class T1EasyApplyFlow(PlatformSubmitter):
         """
         sel = self.selectors
         assert sel.screening_question_text is not None
-        elements = await page.query_selector_all(sel.screening_question_text)
+        elements = await page.query_selector_all(
+            f":is({sel.screening_question_text}):visible" if sel.next_button else sel.screening_question_text
+        )
         out: list[str] = []
         for el in elements:
             text = (await el.inner_text()).strip()
@@ -264,31 +355,61 @@ class T1EasyApplyFlow(PlatformSubmitter):
         """
         sel = self.selectors
         assert sel.screening_answer_input is not None
-        inputs = await page.query_selector_all(sel.screening_answer_input)
+        inputs = await page.query_selector_all(
+            f":is({sel.screening_answer_input}):visible" if sel.next_button else sel.screening_answer_input
+        )
+        if sel.next_button:
+            if len(inputs) != len(answers):
+                raise ValueError("screening_field_mapping_requires_review")
+            used: set[str] = set()
+            for input_el in inputs:
+                info = await input_el.evaluate(r"""el => ({
+                    tag:el.tagName.toLowerCase(),type:el.type,
+                    labels:[...(el.labels||[])].map(l=>l.innerText.trim()),
+                    aria:el.getAttribute('aria-label'),
+                    labelled:(el.getAttribute('aria-labelledby')||'').split(/\s+/).map(id=>document.getElementById(id)?.innerText?.trim()).filter(Boolean)
+                })""")
+                labels = set(info.get("labels", []) + info.get("labelled", []) + [info.get("aria")])
+                matches = [q for q in answers if q in labels]
+                if len(matches) != 1 or matches[0] in used:
+                    raise ValueError("screening_field_mapping_requires_review")
+                question = matches[0]
+                answer = answers[question]
+                used.add(question)
+                if info["tag"] == "select":
+                    await input_el.select_option(label=answer)
+                    selected = await input_el.evaluate("el => el.selectedOptions[0]?.textContent.trim()")
+                    if selected != answer:
+                        raise ValueError("screening_selection_unverified")
+                elif info["tag"] == "textarea" or (info["tag"] == "input" and info["type"] in ("text", "email", "number", "tel", "url", "search")):
+                    await input_el.fill("")
+                    await input_el.click()
+                    await page.keyboard.type(answer, delay=50)
+                else:
+                    raise ValueError("screening_control_requires_review")
+                await human_delay()
+            return
         for input_el, (_, answer) in zip(inputs, answers.items()):
-            # Click → focus → type humanlike
             await input_el.click()
-            # We can't use the helper directly on element-handle without a selector,
-            # so we use evaluate + keyboard for the typing cadence
             await page.keyboard.type(answer, delay=50)
             await human_delay()
 
-    async def _wait_for_outcome(self, page: "Page") -> str:
+    async def _wait_for_outcome(self, page: "Page", *, timeout_ms: int = 30000) -> str:
         """Race success selector vs failure selector. Default 30s timeout."""
         from playwright.async_api import TimeoutError as PWTimeout
 
         sel = self.selectors
         try:
             await page.wait_for_selector(
-                f"{sel.confirmation_success}, {sel.confirmation_failure}",
-                timeout=30000,
+                f":is({sel.confirmation_success}, {sel.confirmation_failure}):visible",
+                timeout=timeout_ms,
             )
         except PWTimeout:
             return "timeout"
 
         # Check which one resolved
-        success_el = await page.query_selector(sel.confirmation_success)
-        if success_el is not None:
+        success_el = await page.query_selector(f":is({sel.confirmation_success}):visible")
+        if success_el is not None and await success_el.is_visible():
             return "success"
         return "failure"
 

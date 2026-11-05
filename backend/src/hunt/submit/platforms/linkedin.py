@@ -44,7 +44,7 @@ class LinkedInEasyApplySubmitter(T1EasyApplyFlow):
             "textarea.jobs-easy-apply-form-element__textarea, "
             "select.artdeco-dropdown__select"
         ),
-        next_button="button[aria-label='Continue to next step'], button.artdeco-button--primary[data-easy-apply-next-button]",
+        next_button="button[aria-label='Review your application'], button[aria-label='Continue to next step'], button.artdeco-button--primary[data-easy-apply-next-button]",
         submit_button="button[aria-label='Submit application'], button.jobs-apply-button--submit",
         confirmation_success=(
             "h2.artdeco-modal__header:has-text('application was sent'), "

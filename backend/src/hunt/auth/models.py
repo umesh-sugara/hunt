@@ -4,11 +4,20 @@ import pymongo
 from beanie import Document, Indexed
 from pydantic import BaseModel, EmailStr, Field
 from typing_extensions import Annotated
+from typing import Literal
 
 
 class UserSettings(BaseModel):
     threshold_overrides: dict[str, float] = Field(default_factory=dict)
     portal_blacklist: list[str] = Field(default_factory=list)
+    daily_enabled: bool = False
+    daily_hour_ist: int = Field(10, ge=0, le=23)
+    daily_minute_ist: int = Field(0, ge=0, le=59)
+    daily_query: str | None = None
+    daily_sources: list[Literal["remotive", "linkedin"]] = Field(default_factory=lambda: ["remotive"])
+    daily_prepare_limit: int = Field(3, ge=1, le=20)
+    daily_email_sync: bool = False
+    daily_revision: int = Field(0, ge=0)
 
 
 class User(Document):

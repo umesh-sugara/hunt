@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 
+from hunt.apply.tailor import analyze_jd
 from hunt.jobs.legitimacy import score_legitimacy
 from hunt.jobs.matcher import score_match
 from hunt.jobs.models import Job, RawJob
@@ -27,15 +28,20 @@ async def hunt(
     query: str | None = None,
     per_source_limit: int = 25,
     legitimacy_threshold: float = 0.0,  # store everything; UI filters
+    guard=None,
+    source_outcomes: dict | None = None,
 ) -> list[Job]:
     persona = PersonaRepo(user_id).fetch()
 
     raw_jobs: list[RawJob] = []
     for src in sources:
+        if guard: await guard()
         try:
             raw_jobs.extend(await src.fetch(query=query, limit=per_source_limit))
+            if source_outcomes is not None: source_outcomes[src.name] = "ok"
         except Exception as exc:  # source-level failures shouldn't kill the run
             log.warning("source_fetch_failed", source=src.name, error=str(exc))
+            if source_outcomes is not None: source_outcomes[src.name] = "failed"
 
     persisted: list[Job] = []
     for raw in raw_jobs:
@@ -51,11 +57,13 @@ async def hunt(
         legitimacy_task = asyncio.to_thread(score_legitimacy, raw)
         match_task = asyncio.to_thread(score_match, persona, f"{raw.title} {raw.description}")
         (legit, reasons), match = await asyncio.gather(legitimacy_task, match_task)
+        if guard: await guard()
 
         if legit < legitimacy_threshold:
             continue
 
         rank = _rank_score(match=match, legitimacy=legit, remote=raw.remote, salary_min=raw.salary_min)
+        jd = analyze_jd(raw.title, raw.description)
 
         job = Job(
             user_id=user_id,
@@ -74,8 +82,13 @@ async def hunt(
             legitimacy_reasons=reasons,
             match_score=match,
             rank_score=rank,
+            years_required=jd.years_required,
+            seniority=jd.seniority,
+            role_family=jd.role_family,
+            status="discovered",
             discovered_at=datetime.now(timezone.utc),
         )
+        if guard: await guard()
         await job.insert()
         persisted.append(job)
 

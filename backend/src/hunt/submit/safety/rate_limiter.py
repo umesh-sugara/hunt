@@ -19,6 +19,10 @@ from hunt.submit.models import RateLimitState
 
 # Daily caps per platform. Tunable via PR; not env-driven.
 DAILY_CAPS: dict[str, int] = {
+    "workday": 10,
+    "greenhouse": 10,
+    "lever": 10,
+    "ashby": 10,
     "naukri": 25,
     "indeed": 20,
     "wellfound": 10,

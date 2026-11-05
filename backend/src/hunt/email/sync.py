@@ -19,7 +19,8 @@ _STATUS_BY_CLASS = {
 }
 
 
-async def sync_user_email(*, user_id: str, max_results: int = 50) -> dict:
+async def sync_user_email(*, user_id: str, max_results: int = 50, guard=None) -> dict:
+    if guard: await guard()
     account = await EmailAccount.find_one(EmailAccount.user_id == user_id)
     if account is None:
         return {"synced": 0, "reason": "no account connected"}
@@ -34,16 +35,20 @@ async def sync_user_email(*, user_id: str, max_results: int = 50) -> dict:
         account.access_token = creds.token
         account.token_expiry = (creds.expiry or account.token_expiry).replace(tzinfo=timezone.utc) \
             if creds.expiry and creds.expiry.tzinfo is None else (creds.expiry or account.token_expiry)
+        if guard: await guard()
         await account.save()
 
     fetched = await asyncio.to_thread(fetch_recent, creds, max_results=max_results)
+    if guard: await guard()
 
-    candidate_jobs = await Job.find(Job.user_id == user_id).to_list()
-    job_dicts = [{"id": str(j.id), "company": j.company} for j in candidate_jobs]
+    eligible_statuses = ["applied", "interview", "offer", "rejected", "ghosted"]
+    candidate_jobs = await Job.find({"user_id": user_id, "status": {"$in": eligible_statuses}}).to_list()
+    job_dicts = [{"id": str(j.id), "company": j.company, "external_id": j.external_id, "url": j.url} for j in candidate_jobs]
 
     new_count = 0
     invites = 0
     for mail in fetched:
+        if guard: await guard()
         existing = await EmailMessage.find_one(
             EmailMessage.user_id == user_id,
             EmailMessage.provider_message_id == mail.provider_message_id,
@@ -57,6 +62,7 @@ async def sync_user_email(*, user_id: str, max_results: int = 50) -> dict:
             from_addr=mail.from_addr,
             body_text=mail.body_text,
         )
+        if guard: await guard()
         matched_job_id = match_job_for_email(
             from_addr=mail.from_addr, subject=mail.subject, body=mail.body_text,
             candidate_jobs=job_dicts, classification=cls,
@@ -75,6 +81,7 @@ async def sync_user_email(*, user_id: str, max_results: int = 50) -> dict:
             classification_confidence=cls.confidence,
             matched_job_id=matched_job_id,
         )
+        if guard: await guard()
         await msg_doc.insert()
         new_count += 1
 
@@ -95,8 +102,13 @@ async def sync_user_email(*, user_id: str, max_results: int = 50) -> dict:
         if matched_job_id and cls.classification in _STATUS_BY_CLASS:
             job = next((j for j in candidate_jobs if str(j.id) == matched_job_id), None)
             if job is not None:
-                job.status = _STATUS_BY_CLASS[cls.classification]
-                await job.save()
+                if guard: await guard()
+                updated = await Job.get_motor_collection().update_one(
+                    {"_id": job.id, "user_id": user_id, "status": job.status},
+                    {"$set": {"status": _STATUS_BY_CLASS[cls.classification]}},
+                )
+                if updated.modified_count:
+                    job.status = _STATUS_BY_CLASS[cls.classification]
 
         # Create Interview if invite
         if cls.classification == "interview_invite" and cls.interview:
@@ -110,10 +122,12 @@ async def sync_user_email(*, user_id: str, max_results: int = 50) -> dict:
                 link=cls.interview.link,
                 raw_email_id=str(msg_doc.id),
             )
+            if guard: await guard()
             await iv.insert()
             invites += 1
 
     account.last_synced_at = datetime.now(timezone.utc)
+    if guard: await guard()
     await account.save()
 
     log.info("email_sync_complete", user_id=user_id, fetched=len(fetched), new=new_count, invites=invites)

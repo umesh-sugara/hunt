@@ -35,6 +35,7 @@ class SubmitResult:
     confirmation_screenshot_path: str | None = None
     screening_answers: dict[str, str] = field(default_factory=dict)
     error: str | None = None
+    submission_certainty: str = "unknown"
 
 
 class PlatformSubmitter(ABC):

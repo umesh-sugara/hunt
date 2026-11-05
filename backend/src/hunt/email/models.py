@@ -31,7 +31,7 @@ class EmailMessage(Document):
     snippet: str
     body_text: str
     received_at: datetime
-    classification: str  # interview_invite | rejection | offer | spam | unrelated
+    classification: str  # application_receipt | interview_invite | rejection | offer | spam | unrelated
     classification_confidence: float
     matched_job_id: str | None = None
     processed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

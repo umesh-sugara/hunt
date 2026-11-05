@@ -29,9 +29,10 @@ def get_connection(user_id: str) -> kuzu.Connection:
         is_new = not path.exists()
         db = kuzu.Database(str(path))
         conn = kuzu.Connection(db)
+        # Every statement is IF NOT EXISTS, so re-running upgrades older DBs in place.
+        for stmt in SCHEMA_DDL:
+            conn.execute(stmt)
         if is_new:
-            for stmt in SCHEMA_DDL:
-                conn.execute(stmt)
             log.info("persona_db_initialized", user_id=user_id, path=str(path))
         _dbs[user_id] = db
         _conns[user_id] = conn
