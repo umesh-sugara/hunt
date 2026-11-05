@@ -925,6 +925,8 @@ def _level_job(title, description):
 
 
 def _wire_level_flow(monkeypatch, job, existing=None):
+    from hunt.submit import tier_router
+    monkeypatch.setattr(tier_router, "level_gate_enabled", lambda: True)   # these tests pin the opt-in gate
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from hunt.submit import orchestrator as orch

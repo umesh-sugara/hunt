@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime, timezone
 
 from hunt.apply.tailor import analyze_jd
@@ -11,14 +12,55 @@ from hunt.jobs.sources.base import JobSource
 from hunt.logging import log
 from hunt.persona.repo import PersonaRepo
 
+# Preference multipliers (Umesh 2026-11-06): they order the queue, they never exclude a job.
+_AI_TITLE = re.compile(r"\b(ai|ml|machine learning|genai|gen ai|generative|agentic|llm|nlp|deep learning|"
+                       r"computer vision|voice ai|rag)\b", re.I)
+_ADJ_TITLE = re.compile(r"\b(mlops|applied|forward[- ]deployed|solutions engineer|data scientist|research engineer)\b", re.I)
+_SWE_TITLE = re.compile(r"\b(backend|back-end|python|data engineer|software engineer|full[- ]?stack|platform)\b", re.I)
+_VISA = re.compile(r"visa sponsor|sponsorship|relocation", re.I)
+_INDIA = re.compile(r"india|bengaluru|bangalore|hyderabad|pune|mumbai|delhi|gurgaon|gurugram|noida|chennai|"
+                    r"kolkata|ahmedabad|jaipur|kochi", re.I)
+_BLR = re.compile(r"bengaluru|bangalore", re.I)
+_TOP_LEVEL = {"staff", "principal", "architect", "scientist"}
+_MAX_FACTOR = 1.25 * 1.10 * 1.15 * 1.0   # best location * salary * title * level
 
-def _rank_score(*, match: float, legitimacy: float, remote: bool, salary_min: float | None) -> float:
+
+def _salary_lakhs(salary_min: float | None) -> float | None:
+    """Best-effort INR lakhs: <1000 is already LPA, <1M is taken as annual USD, else annual INR."""
+    if not salary_min:
+        return None
+    if salary_min < 1000:
+        return salary_min
+    if salary_min < 1_000_000:
+        return salary_min * 85 / 100_000
+    return salary_min / 100_000
+
+
+def _rank_score(*, match: float, legitimacy: float, remote: bool, salary_min: float | None,
+                title: str = "", location: str | None = None, description: str = "",
+                years_required: int | None = None, seniority: str | None = None) -> float:
     base = 0.6 * match + 0.4 * legitimacy
-    if remote:
-        base *= 1.05
-    if salary_min and salary_min >= 100000:
-        base *= 1.05
-    return min(1.0, base)
+    loc = location or ""
+    if remote or "remote" in loc.lower():
+        f_loc = 1.25
+    elif _BLR.search(loc):
+        f_loc = 1.15
+    elif _INDIA.search(loc):
+        f_loc = 1.05
+    elif _VISA.search(description or ""):
+        f_loc = 0.95
+    else:
+        f_loc = 0.85
+    lakhs = _salary_lakhs(salary_min)
+    f_sal = 1.0 if lakhs is None else 1.10 if lakhs >= 40 else 1.05 if lakhs >= 30 else 0.9
+    f_title = 1.15 if _AI_TITLE.search(title) else 1.05 if _ADJ_TITLE.search(title) else 1.0 if _SWE_TITLE.search(title) else 0.9
+    if (seniority or "").lower() in _TOP_LEVEL or (years_required or 0) > 5:
+        f_level = 0.8
+    elif (seniority or "").lower() == "senior":
+        f_level = 0.95
+    else:
+        f_level = 1.0
+    return min(1.0, base * f_loc * f_sal * f_title * f_level / _MAX_FACTOR)
 
 
 async def hunt(
@@ -62,8 +104,10 @@ async def hunt(
         if legit < legitimacy_threshold:
             continue
 
-        rank = _rank_score(match=match, legitimacy=legit, remote=raw.remote, salary_min=raw.salary_min)
         jd = analyze_jd(raw.title, raw.description)
+        rank = _rank_score(match=match, legitimacy=legit, remote=raw.remote, salary_min=raw.salary_min,
+                           title=raw.title, location=raw.location, description=raw.description,
+                           years_required=jd.years_required, seniority=jd.seniority)
 
         job = Job(
             user_id=user_id,

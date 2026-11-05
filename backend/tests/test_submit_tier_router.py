@@ -166,6 +166,23 @@ async def test_hosted_t2_routing_without_db(monkeypatch,source,url,expected):
 
 # --- level_mismatch gate (no DB) --------------------------------------------------
 
+@pytest.fixture
+def level_gate_on(monkeypatch):
+    from hunt.submit import tier_router
+    monkeypatch.setattr(tier_router, "level_gate_enabled", lambda: True)
+
+
+@pytest.mark.asyncio
+async def test_level_gate_is_off_by_default_so_above_level_jobs_auto_route(monkeypatch):
+    """Umesh 2026-11-06: no hard no; level only lowers rank (jobs.orchestrator._rank_score)."""
+    from unittest.mock import AsyncMock
+    from hunt.submit import tier_router
+    monkeypatch.setattr(tier_router, "is_blacklisted", AsyncMock(return_value=False))
+    d = await route(user_id="owner", job=_lvl_job("Staff Machine Learning Engineer", "10+ years."),
+                    critic_verdict=_verdict(), persona_years=4.0)
+    assert d.tier == SubmitTier.T1_AUTO
+
+
 def _lvl_job(title, description, source="naukri"):
     from types import SimpleNamespace
     return SimpleNamespace(source=source, url="https://example.test/j", company="Fixture",
@@ -182,7 +199,7 @@ def _lvl_job(title, description, source="naukri"):
     ("Software Engineer Level 4", "Build services."),
     ("Pre-Sales Solutions Engineer", "5+ years pre-sales experience, customer demos."),
 ])
-async def test_level_mismatch_routes_to_human_review_not_skip(monkeypatch, title, description):
+async def test_level_mismatch_routes_to_human_review_not_skip(level_gate_on, monkeypatch, title, description):
     from unittest.mock import AsyncMock
     from hunt.submit import tier_router
     monkeypatch.setattr(tier_router, "is_blacklisted", AsyncMock(return_value=False))
@@ -205,7 +222,7 @@ async def test_on_level_ai_engineer_is_not_level_gated(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_stored_job_level_fields_are_preferred(monkeypatch):
+async def test_stored_job_level_fields_are_preferred(level_gate_on, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from hunt.submit import tier_router

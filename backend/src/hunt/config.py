@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     submit_handoff_seconds: int = Field(300, ge=0, le=900, alias="SUBMIT_HANDOFF_SECONDS")
     # Approved packets a platform needs before it may submit without review.
     review_threshold: int = Field(10, alias="REVIEW_THRESHOLD")
+    # Off by default (Umesh 2026-11-06): above-level roles are ranked lower, not sent to a person.
+    level_gate_enabled: bool = Field(False, alias="LEVEL_GATE_ENABLED")
     daily_worker_enabled: bool = Field(False, alias="DAILY_WORKER_ENABLED")
     daily_poll_seconds: int = Field(30, ge=5, le=300, alias="DAILY_POLL_SECONDS")
 

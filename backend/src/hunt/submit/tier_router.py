@@ -12,7 +12,7 @@ Blacklist gate:
      (will become T3_WARM_DM once SP-13 ships the warm-DM path)
 
 Level gate (after destination check, before platform routing):
-  5. JD asks > 5 years, or title is staff/principal/architect/scientist/level 4+,
+  5. (only with LEVEL_GATE_ENABLED) JD asks > 5 years, or title is staff/principal/architect/scientist/level 4+,
      or a pre-sales role asking 5+ years   → HUMAN_REVIEW, "level_mismatch: <why>"
      (a person decides; nothing is auto-skipped or auto-submitted at the wrong level)
 
@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 from hunt.apply.models import CriticVerdict
 from hunt.apply.tailor import analyze_jd
+from hunt.config import get_settings
 from hunt.jobs.models import Job
 from hunt.submit.models import SubmitTier
 from hunt.submit.safety.blacklist import is_blacklisted
@@ -67,8 +68,15 @@ class TierDecision:
     reason: str = ""
 
 
+def level_gate_enabled() -> bool:
+    return get_settings().level_gate_enabled
+
+
 def level_mismatch_reason(job, persona_years: float | None = None) -> str | None:
-    """Why this JD is above the candidate's level, or None. Prefers the Job's stored JD read."""
+    """Why this JD is above the candidate's level, or None. Prefers the Job's stored JD read.
+    Always None while LEVEL_GATE_ENABLED is off: level then only lowers the job's rank."""
+    if not level_gate_enabled():
+        return None
     profile = analyze_jd(getattr(job, "title", "") or "", getattr(job, "description", "") or "")
     years = getattr(job, "years_required", None)
     years = profile.years_required if years is None else years
