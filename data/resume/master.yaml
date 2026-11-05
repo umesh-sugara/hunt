@@ -1,102 +1,133 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/rendercv/rendercv/refs/tags/v2.8/schema.json
+# v17-agentic (2026-09-28): rebuilt from Umesh's updated Google-Doc resume + the persona-graph gap audit.
+#   - Vidysea numbers taken from Umesh's 2026-09-28 doc (55K universities, 330K programmes). v18 (2026-09-28): career engine now 10,000+ students across 30+ schools (Umesh); mission_raj shown as ProspectForge.
+#   - Paytm title = "Engineer" (Umesh 2026-09-28). Idcube LSTM/LLM wording fixed.
+#   - Projects = HUNT, WhisperFlow, mission_raj (verified in the graph); tutorial/take-home repos dropped.
+#   - Skills limited to items with evidence; Kafka/Power BI/Azure/Kubernetes/MLflow removed.
+#   - APJ Kalam instructor role (BGV-confirmed Sep-Nov 2022) omitted for one-page length, as in Umesh's doc.
+#   - "Immediate joiner" removed: outward notice period is 30 days (see D:/hunt/CLAUDE.md).
+#   - Official/legal name = "Umesh Sugara" (Umesh, 2026-10-04): use it for legal-name, ID and payment fields
+#     (Toptal, Arc, Upwork, BGV). The display name below is the resume header only.
 cv:
   name: UMESH RATAN SINGH SUGARA
+  headline: "Forward Deployed Engineer | AI Engineering | Python, Agents and RAG"
+  location: Delhi, India
   email: umeshratansinghsugara@gmail.com
   phone: "+91-9761401674"
   social_networks:
     - network: LinkedIn
       username: umesh-sugara
     - network: GitHub
-      username: umesh-sugara
+      username: umeshsugara-ai
   sections:
     summary:
-      - "**Generative AI Engineer · 3+ years** shipping production GenAI, multi-agent, and hybrid-RAG systems across **Google (onsite via GlobalLogic) · Paytm · Vidysea**. **Best Employee at BOTH Google** (Jan 2025, 1 of 18 AI engineers) **and Paytm** (2023, 1 of 76) · delivered **$1M cost savings** with CrewAI multi-agent localization at Google. Now founding AI at Vidysea: **100,000+ institution** global data platform, **Pathlynks** (world's largest career library, **59k+ careers**), and voice-AI counsellor for **1,400+ students** with production hybrid-RAG over millions of records. Open to senior GenAI / AI / ML / Python Engineer roles · NCR or remote · **immediate joiner**."
+      - "AI Engineer whose production AI cuts manual process time by 75-80% and makes work 4x faster: USD 1M a year saved at Google with CrewAI multi-agent automation (80% less localization time) and fraud review cut from 40 to 10 minutes at Paytm. 4 years shipping agentic AI, LLM and data systems at Google (onsite via GlobalLogic), Paytm and Vidysea; Best Employee at Google (Jan 2025) and Paytm (2023). At Vidysea: a multi-LLM career engine for 10,000+ students, a 59K-career semantic library, real-time voice AI counsellors and MCP-connected agent pipelines."
     experience:
-      - company: Vidysea (early-stage startup)
-        position: Generative AI Engineer
+      - company: Vidysea
+        position: Forward Deployed Engineer - AI
         location: Noida, India
         start_date: 2025-08
         end_date: present
         highlights:
-          - "Architected the Vidysea global universities data platform — SeleniumBase UC + BeautifulSoup scraper orchestrating 4 LLM browsers (ChatGPT · Google AI · Grok · Perplexity) over 100+ international portals → 3.5M+ raw records → 5-layer dedup → **100,000+ locked institutions** (universities · colleges · polytechnics · research) across two MongoDB databases, with hybrid Claude Haiku → Sonnet enrichment under v8 schema validation."
-          - "Built **Pathlynks** — world's largest career library (**59k+ careers**) with salary / growth / job-openings filters and AI personalize-recommendations search. Live at pathlynks.vidysea.com."
-          - "Shipped end-to-end **psychometric → AI report pipeline**: 6-test battery + multi-stage Claude pipeline producing a **32+ page** combined career-fit report; adopted by **10+ schools**."
-          - "Built **hybrid-RAG retrieval** for the universities DB: dense embeddings (multilingual-e5-small) + sparse keyword search fused via **Reciprocal Rank Fusion**; **FAISS index memory-mapped from disk** for million-record search at near-zero RAM."
-          - "**Voice-AI counsellor for 1,400+ students**: real-time TTS/STT multi-turn dialogue + persona graph; multi-agent voting + dedup over heterogeneous higher-ed data with Gemini 3 Flash + Claude Haiku 4.5 fallback under strict JSON schema validation."
-          - "Built `ai_os` operating brain — **107 concept pages + 19 shared skills + vectorless-RAG via PageIndex tree** (no embeddings) — now adopted as the Vidysea team's internal dev tool."
-          - "Stack: Python · FastAPI · MongoDB · FAISS · SeleniumBase · BeautifulSoup · Claude · Gemini · AWS EC2/EBS/S3 · Redis · Docker."
+          - "Built a multi-LLM voting engine (5+ LLM agents) that ranks a student's top-10 career paths from psychometrics, grades and counsellor input into a personalised report, serving 10,000+ students across 30+ schools."
+          - "Designed a self-healing library of 59K careers from 200K raw entries using sentence-transformer embedding dedup that catches semantic duplicates fuzzy matching misses; humans approve only taxonomy changes. Live at [pathlynks.vidysea.com](https://pathlynks.vidysea.com/career-library)."
+          - "Engineered real-time voice AI counsellors (WebSockets, Gemini Live audio) and a multi-persona chat platform with long-term memory."
+          - "Built the study-abroad data platform: Claude Code sub-agent extraction across 150-200 sources, deduplicating 100K universities to 55K and 900K programmes to 330K records, with hybrid-RAG search (dense + keyword via Reciprocal Rank Fusion, FAISS)."
+          - "Authored two TypeScript MCP servers (university knowledge base, student profile) and LangGraph pipelines with human-in-the-loop review gates and checkpointed state."
       - company: Google (onsite via GlobalLogic)
-        position: Software Engineer, AI
+        position: Software Engineer (AI Engineering focus)
         location: Gurugram, India
         start_date: 2024-10
         end_date: 2025-08
         highlights:
-          - "Spearheaded AI Agents implementation for Google Content Team using CrewAI + Python + Gemini for language-localization automation — delivered $1M in cost savings; integrated 5+ low-tier languages into Google Search."
-          - "Best Employee Jan 2025 (selected among 18 AI engineers)."
+          - "Delivered USD 1M in annual savings leading CrewAI multi-agent workflows (Python, Gemini, RAG) that automated localization for the Google Content Team, cutting localization time by 80 percent."
+          - "Integrated 5 low-resource languages into Google Search. Best Employee (Jan 2025) among 18 AI engineers."
       - company: Idcube
-        position: Software Engineer, AI/ML
+        position: Software Engineer (AI/ML focus)
         location: Noida, India
         start_date: 2024-04
         end_date: 2024-10
         highlights:
-          - "Founding-engineer role in Idcube's **AI/ML startup-venture unit** (internal innovation lab) — shipped AI/ML-powered Global Data Dashboard (Python · SQL · .NET) delivering real-time decision-making + **20% resource cost reduction**; engineered ChatGPT/LLM-backed chatbots (NLP · LSTM · LLMs) automating FAQs that drove **40% revenue uplift**."
+          - "Built GPT- and LSTM-based support chatbots with retrieval, cutting resolution time by ~5 minutes per ticket and contributing to a 40 percent revenue uplift."
+          - "Led a real-time data dashboard (Python, SQL, .NET) rendering in under 0.5 seconds; cut resource and server costs by 20 percent each."
       - company: Paytm
-        position: Software Engineer, AI Automation
+        position: Engineer (AI Automation focus)
         location: Noida, India
         start_date: 2023-01
         end_date: 2024-03
         highlights:
-          - "AI-automated fraud-analysis pipelines — saved 6 hrs/day per analyst, improved team efficiency 300%; productionized ML scoring on AWS behind real-time payment flows."
-          - "Designed Python/ML data pipelines for Hindustan Petroleum client (60% efficiency uplift). Best Employee 2023 from team of 76."
+          - "Built AI-automated fraud analysis (LLMs, ML classifiers, Selenium) cutting case time from 40 to 10 minutes, saving 6 hours per analyst per day. Best Employee 2023 of 76 engineers."
+          - "Designed ML data pipelines for Hindustan Petroleum, raising reporting automation by 60 percent."
+      - company: Analytics Vidhya
+        position: Data Science Intern
+        location: Remote
+        start_date: 2022-06
+        end_date: 2022-12
+        highlights:
+          - "Owned A/B testing, user-segmentation models and engagement-funnel analysis that lifted conversion by 5 percent."
     projects:
-      - name: Website-Data-Extraction-RAG-Bot
-        date: "2024"
+      - name: "HUNT: autonomous job-application agent platform"
+        date: 2026
         highlights:
-          - "End-to-end GenAI RAG: scrape arbitrary website → chunk → embed → vector store → conversational chatbot grounded on scraped content."
-          - "Stack: Python · LangChain · Jupyter"
-          - "github.com/umesh-sugara/Website-Data-Extraction-Rag-Bot"
-      - name: Text-to-SQL LLM Benchmark
-        date: "2024"
+          - "Multi-agent pipeline (FastAPI, MongoDB, Kuzu, Playwright) that discovers, ranks, tailors and submits applications. An LLM-as-judge critic gates every tailored resume; rate limits, kill switches and human approval guard submission. 96/96 tests passing."
+      - name: "[WhisperFlow](https://github.com/umeshsugara-ai/whisperflow): voice dictation for Windows"
+        date: 2026
         highlights:
-          - "Research benchmarking multiple LLMs on Text-to-SQL across schema complexity, ambiguity, and multi-step reasoning."
-          - "Stack: Python · GPT / Claude / Gemini · Jupyter"
-          - "github.com/umesh-sugara/Text_To_SQL"
+          - "Public Windows installer (v1.0.6): 5 pluggable speech engines plus on-device faster-whisper, hallucination detection, Hinglish output via decoder seeding. 38 unit tests."
+      - name: "ProspectForge: autonomous outbound sales agent"
+        date: 2026
+        highlights:
+          - "LangGraph agent pipeline (hunter, qualifier, site generator, sender, tracker) that finds local businesses without a good website, builds each a live sample site and drafts outreach DMs behind a human-approval gate; used with real prospects."
     skills:
-      - label: Languages
-        details: "Python · SQL · JavaScript · TypeScript"
-      - label: Generative AI / GenAI / LLM / Agentic AI
-        details: "Generative AI · CrewAI · LangGraph · LangChain · Multi-agent orchestration · Agentic AI · RAG (Retrieval-Augmented Generation, vector + hybrid + reranking) · Reciprocal Rank Fusion · Embeddings · Claude SDK · Anthropic · Gemini · OpenAI · GPT · Hugging Face · Prompt engineering · MCP (Model Context Protocol) · Fine-tuning · LoRA · QLoRA"
-      - label: Machine Learning / Deep Learning / NLP
-        details: "Machine Learning · Deep Learning · PyTorch · TensorFlow · CNN · RNN · Transformers · Word2Vec · GloVe · Sentence Transformers · Recommender systems · Fraud-detection ML · Computer Vision · OCR"
-      - label: Backend / APIs / Microservices / Cloud
-        details: "FastAPI · REST API · RESTful API · Microservices · Distributed Systems · AWS (EC2 / EBS / S3) · GCP · Google Cloud · Azure · Docker · Kubernetes · MLOps · CI/CD · MLflow · Airflow · Production deployment"
-      - label: Databases / Vector Stores
-        details: "MongoDB · PostgreSQL · Redis · FAISS · Pinecone · ChromaDB · Weaviate · Vector database"
+      - label: Agentic AI and LLMs
+        details: "LangGraph, CrewAI, LangChain, Multi-agent orchestration, Model Context Protocol (MCP), RAG, Hybrid RAG, Vectorless RAG, LLM-as-judge evaluation, Prompt engineering, Anthropic SDK (tool use), Gemini, OpenAI, Claude Code, n8n"
+      - label: ML and NLP
+        details: "PyTorch, Transformers, Hugging Face, Sentence Transformers, Embeddings, LoRA/QLoRA fine-tuning, Deep Learning, LSTM, Entity resolution"
+      - label: Backend and Data
+        details: "Python, FastAPI, Flask, Django, WebSockets, REST APIs, ETL pipelines, Playwright, SeleniumBase, SQL, JavaScript, TypeScript, Node.js"
+      - label: Cloud and Databases
+        details: "AWS (Bedrock, Lambda, S3, EC2, DynamoDB), GCP, Docker, MongoDB, MySQL, Redis, FAISS, Vector databases"
     education:
       - institution: Deen Dayal Upadhyaya College, University of Delhi
-        area: Computer Science (Honors)
+        area: "Computer Science (Honors), CGPA 8.6/10"
         degree: B.Sc.
         start_date: 2019-08
         end_date: 2022-06
-        highlights:
-          - "CGPA 8.6"
-      - institution: Jawahar Navodaya Vidyalaya
-        area: PCM
+      - institution: Jawahar Navodaya Vidyalaya, Champawat
+        area: "PCM, 91.2 percent"
         degree: 12th
-        date: "2018-03"
-        highlights:
-          - "91.2%"
+        start_date: 2016-04
+        end_date: 2018-03
 
 design:
   theme: classic
   page:
     size: us-letter
-    top_margin: 1.5cm
-    bottom_margin: 1.5cm
-    left_margin: 1.5cm
-    right_margin: 1.5cm
-  sections:
-    show_time_spans_in: []
+    top_margin: 1.0cm
+    bottom_margin: 1.0cm
+    left_margin: 1.3cm
+    right_margin: 1.3cm
+    show_footer: false
+    show_top_note: false
+  typography:
+    line_spacing: 0.42em
+    font_size:
+      body: 9.5pt
+      name: 22pt
+      headline: 10pt
+      connections: 9pt
+      section_titles: 1.25em
   header:
+    space_below_name: 0.25cm
+    space_below_headline: 0.25cm
+    space_below_connections: 0.3cm
     connections:
       phone_number_format: international
+  section_titles:
+    space_above: 0.3cm
+    space_below: 0.15cm
+  sections:
+    show_time_spans_in: []
+    space_between_regular_entries: 0.55em
+  entries:
+    date_and_location_width: 3.4cm

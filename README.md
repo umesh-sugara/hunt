@@ -19,10 +19,11 @@ docker compose up --build
 
 ### Run tests
 
-Run the full backend test suite in Docker against your live MongoDB (uses an isolated `hunt_test` database):
+Run database-backed tests only against a fresh disposable database whose name ends in `_test`. The test fixture **drops that database before and after each test**. Generate a unique name and verify it does not already exist; never point tests at production or a shared test database. Run from `backend/` so fixture paths resolve correctly.
 
 ```bash
-docker compose run --rm -e MONGODB_DB_NAME=hunt_test backend pytest -v
+# Replace the example with a freshly generated, absence-checked UUID name.
+docker compose run --rm -e MONGODB_DB_NAME=hunt_REPLACE_WITH_VERIFIED_UNUSED_UUID_test backend pytest -v
 ```
 
 ### Smoke test the auth flow
@@ -62,6 +63,37 @@ See `docs/superpowers/specs/` for the platform design and `docs/superpowers/plan
 
 ## Status
 
+### Current operational evidence — 2026-10-01
+
+This checkout includes the platform code and personal job-search material. The tagged milestones and test totals below are historical build evidence; they do not prove today's complete live workflow.
+
+- Configured Mongo was reachable during the October 1 read-only audit. Inventory snapshot: 62 jobs, 4 tailored artifacts, 0 application records, 0 packet reviews, 0 connected email accounts and 0 daily runs.
+- Manual September ledger records 12 submitted applications, 8 messages and 3 invites. None of the 12 submitted identifiers exactly matches the saved job external IDs/URLs; reconciliation remains pending. Preserve historical evidence and prevent duplicate applications.
+- The personal job-hunt Gmail account is absent in the configured backend. Existing persona/cookies belong to another backend identity; owner confirmation is pending before reassignment. LinkedIn/Indeed auth cookies are present and unexpired; Naukri auth is expired. Live account/login state is unverified.
+- Google access (2026-10-04): a read-only token for the personal Gmail (`credentials/gmail-token-personal.json`, gitignored) holds `gmail.readonly`, `drive.readonly`, `documents.readonly`, `spreadsheets.readonly` and `presentations.readonly`. It was verified with Gmail `getProfile` = umeshratansinghsugara@gmail.com. The backend's own `/email/connect` flow still requests `gmail.readonly` only and has not been run against it. The OAuth app is in Testing mode, so the refresh token expires after 7 days.
+- Exact packet review/PDF identity, duplicate admission, bounded browser handoff, explicit shortlist and daily preparation scheduling/recovery have targeted checks. Final scheduler checks: 30 pure tests and 3 isolated Mongo tests passed; provider paths were mocked. The isolated browser previously proved an idle worker was running, not personal daily execution.
+- Greenhouse, Lever, Ashby and Workday adapters have controlled Chromium tests, anonymous sessions and mandatory human final submission. Workday wizard acceptance passed 40 targeted checks; the latest complete platform regression passed 127 with 12 skips. Real authenticated employer layouts, uploads and confirmations remain unverified. Current daily worker prepares review packets; the personal discover → shortlist → tailor → review → apply → track loop is not proven operational.
+
+Remaining before the personal workflow can be called operational:
+
+| Requirement | Current evidence / next required proof |
+|---|---|
+| Personal identity and portal sessions | Confirm the existing backend profile owner; verify portal login identities and refresh expired Naukri auth. |
+| Target-company policy | OpenAI, Google and Microsoft are blocked before preparation by the global blacklist. User policy decision pending; blocks remain. |
+| Daily end-to-end run | One continuous isolated API/Mongo/Chromium flow passed: discovery → explicit shortlist → tailoring/review → exact PDF upload → human fixture submission → linked receipt/replay. External transports/model outputs mocked. Real personal daily execution remains unproven; current worker prepares review packets. |
+| Hosted ATS / Workday | Latest platform regression: 127 passed, 12 skips. Workday controlled wizard, exact PDF, history/date mapping, human checkpoints and adversarial navigation passed; authenticated live compatibility and employer confirmation remain pending. |
+| Gmail tracking | Ambiguous replies stay unlinked; unsubmitted jobs excluded and conditional status updates verified. Application receipts now require explicit posting evidence and preserve job status without creating interviews: 35 pure checks and one isolated Mongo eight-message/replay case passed. Model classification quality and real Gmail sync remain unverified. |
+| Interview preparation | Six coaching checks passed with mocked LLMs. Isolated browser verified the linked interview opens its coach page and an unlinked interview has no coach link. Real question quality and full coaching session remain pending. |
+| History and follow-ups | Reconcile twelve manual submissions with backend records; preserve provenance and resume caveats. Follow-up draft exists but replies and sends require review. |
+| Profile and repository | LinkedIn draft matches v18 metrics; published profiles remain unverified. Preserve/review dirty changes before a scoped commit. |
+| Full regression | Corrected pre-receipt/pre-continuous-E2E baseline finished: 467 passed, 12 skipped. Later receipt checks: 35 passed; isolated receipt sync and continuous API/Mongo/Chromium workflow each passed. Latest platform regression including Workday: 127 passed, 12 skipped. This is not a latest-worktree whole-suite claim. |
+| Progress heartbeat | Existing tracker reconnected to this current HUNT chat after its old target could not be read. ACTIVE configuration and target were read back; actual scheduled wake delivery remains unverified. |
+| Later scope | Portfolio evaluation project, billing, UI polish and Slack/Calendar/Linear integrations remain. |
+
+Detailed commands, limitations and historical caveats: [progress evidence](docs/superpowers/apply-progress-2026-05-31.md). Outbound actions retain the platform/batch approval rules in `CLAUDE.md`.
+
+### Historical milestones
+
 | Sub-project | Status | Notes |
 |---|---|---|
 | **SP-1A** Foundation + Auth | ✅ Tagged `sp1a-foundation-and-auth` | Sign-up, log-in, sessions; 26/26 tests green |
@@ -78,7 +110,7 @@ See `docs/superpowers/specs/` for the platform design and `docs/superpowers/plan
 | **SP-11** Corsair MCP layer | 📋 Plan written, deferred | One MCP client, three new integrations: Slack, Calendar, Linear |
 | **SP-12** Multi-platform + Tier-routed submit | ✅ Tagged `sp12-multiplatform-submit` | 5 T1 platforms (Naukri/Indeed/Wellfound/Foundit/LinkedIn), tier router, top-50 blacklist, per-platform rate limiter (atomic Mongo), IST-aware active-hours scheduler, dual kill-switch (file + Mongo), banned-phrase style guard, daily orchestrator with humanlike delays, `/submit` UI with rate-limit/kill-switch/blacklist controls. Selectors marked `TODO(SP-12-DOM)` need live verification via `scripts/refresh_cookies.py` before production use. |
 | **SP-12.1** Form-fill default + auto-submit opt-in | ✅ Tagged `sp12.1-form-fill-mode` | `SUBMIT_MODE` env switches between `form_fill_only` (default, ToS-safe — fills form, highlights Submit button, stops) and `auto_submit` (opt-in, ToS-violating). RunSummary surfaces `prepared` vs `submitted` counts; orchestrator emits `submit_ready` events in form-fill mode. |
-| **SP-13** T2 form-fill + T3 warm-DM | 📋 To plan | Workday / Greenhouse / Lever / Ashby / YC WaaS + linkedin-mcp recruiter extract + DM drafts |
+| **SP-13** T2 form-fill + T3 warm-DM | Partial | Greenhouse / Lever / Ashby adapters under controlled verification; Workday / YC WaaS and live employer flows pending; concise DM drafts prepared |
 
 ## Consider: calibrated decision models (2026-09-26)
 `backend/src/hunt/jobs/legitimacy.py:23` (`score_legitimacy`, public job posts → hosted Jev OK) and `backend/src/hunt/email/classifier.py:57` (`classify`, the inbox = PII → self-hosted LAYA only) are fixed-option decisions.

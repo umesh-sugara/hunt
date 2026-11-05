@@ -67,7 +67,7 @@ docker-compose.override.yml
 .handoffs/
 backend/.handoffs/
 .goal/
-qa/.delivery/
+**/qa/.delivery/
 HANDOFF_*.md
 CLAUDE.md
 AGENTS.md
@@ -84,3 +84,6 @@ AGENTS.md
 credentials/
 client_secret_*.json
 
+
+# Built from the one-time Vidysea mailbox read: local only
+brainstorms/2026-09-28-switch-or-stay-decision.md

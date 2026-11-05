@@ -1,0 +1,17 @@
+{
+  "unit": "portfolio",
+  "date": "2026-09-28",
+  "surface": "portfolio artifact page (served locally at http://127.0.0.1:8766/portfolio.html, same file published to claude.ai artifact JnGY55KmVKdvsYGpKqJ42j)",
+  "browser": "Playwright MCP Chrome, 1366x800 and 390x844",
+  "interactions": [
+    {"action": "click #copy-email", "result": "no error; 'Copied' label auto-hides after 1.8s so first probe was too late; second probe hung on a clipboard-read permission prompt (test harness issue, not page). INCONCLUSIVE, re-check on live artifact"},
+    {"action": "click nav 'Experience'", "result": "PASS - #experience scrolled to 59px from top (under sticky bar)"},
+    {"action": "fetch resume PDF link", "result": "PASS - 200 application/pdf"},
+    {"action": "check horizontal scroll", "result": "PASS - none at 1366 and 390"},
+    {"action": "font load", "result": "PASS - Bricolage Grotesque loaded"},
+    {"action": "link inventory", "result": "12 links: 2 anchors, 3 resume, 2 mailto, LinkedIn x2, GitHub, WhisperFlow repo, Pathlynks"}
+  ],
+  "console_errors": 0,
+  "console_note": "only a favicon.ico 404 in the server log",
+  "verdict": "PASS with one inconclusive item (copy button)"
+}

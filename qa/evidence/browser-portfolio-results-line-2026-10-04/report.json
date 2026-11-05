@@ -1,0 +1,16 @@
+{
+  "unit": "portfolio-results-line",
+  "date": "2026-10-04",
+  "surface": "D:/hunt/portfolio/index.html (served at http://127.0.0.1:8765 via python http.server)",
+  "browser": "Playwright (Chromium)",
+  "console": {"errors": 1, "warnings": 0, "error_detail": "404 favicon.ico (pre-existing; no favicon in folder; unrelated to edit)"},
+  "checks": [
+    {"check": "hero .lede leads with 75-80% / 4x / USD 1M / Paytm 40->10 min", "result": "PASS"},
+    {"check": ".ledger shows 4 items: 75-80%, $1M/yr, 4x, 10,000+", "result": "PASS"},
+    {"check": "all 6 in-page anchors resolve to existing ids", "result": "PASS"},
+    {"check": "clicked nav links (#systems, #hunt, #experience, #resume, #top) scroll target to viewport top", "result": "PASS", "note": "#experience needed >700ms for smooth scroll; passes at 2.5s"},
+    {"check": "desktop: no horizontal overflow", "result": "PASS"},
+    {"check": "390px mobile: scrollWidth 375 <= viewport; ledger renders 2x2 grid", "result": "PASS", "note": "an OL extends past viewport inside a clipped container; pre-existing, page does not scroll horizontally"}
+  ],
+  "verdict": "PASS"
+}
