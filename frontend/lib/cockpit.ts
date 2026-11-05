@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "./api";
+import { api, API_BASE } from "./api";
 
 export type AgentEvent = {
   id: string;
@@ -25,7 +25,6 @@ export function useEventStream(): AgentEvent[] {
   const [events, setEvents] = useState<AgentEvent[]>([]);
 
   useEffect(() => {
-    const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8005";
     const es = new EventSource(`${API_BASE}/cockpit/stream`, { withCredentials: true });
     es.onmessage = (msg) => {
       try {

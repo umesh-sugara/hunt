@@ -1,9 +1,10 @@
 "use client";
 
 import { useRouter } from "next/navigation";
+import { API_BASE } from "../../../lib/api";
 import { useEffect, useState } from "react";
 import { useMe } from "../../../lib/auth";
-import { useIngestUrl, useJobs, useTriggerHunt, type Job } from "../../../lib/jobs";
+import { useIngestUrl, useJobs, useTriggerHunt, useShortlistJob, type Job } from "../../../lib/jobs";
 import { useTailorJob, type TailoredArtifact } from "../../../lib/apply";
 
 export default function JobsPage() {
@@ -69,7 +70,7 @@ export default function JobsPage() {
       </section>
 
       <section>
-        <h2 className="text-sm uppercase tracking-[0.2em] text-muted mb-4">Shortlist</h2>
+        <h2 className="text-sm uppercase tracking-[0.2em] text-muted mb-4">Jobs</h2>
         {jobsLoading && <p className="text-muted">Loading…</p>}
         {!jobsLoading && (!jobs || jobs.length === 0) && (
           <p className="text-muted">No jobs yet. Click Hunt to discover some.</p>
@@ -87,8 +88,8 @@ export default function JobsPage() {
 function JobCard({ job }: { job: Job }) {
   const [artifact, setArtifact] = useState<TailoredArtifact | null>(null);
   const tailor = useTailorJob();
+  const shortlist = useShortlistJob();
   const router = useRouter();
-  const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8005";
 
   return (
     <article className="border-b border-rule pb-6">
@@ -107,6 +108,16 @@ function JobCard({ job }: { job: Job }) {
       <p className="mt-3 text-sm line-clamp-3">{job.description.slice(0, 280)}{job.description.length > 280 ? "…" : ""}</p>
 
       <div className="mt-4 flex items-center gap-3">
+        <span className="text-xs uppercase tracking-wider text-muted">{job.status}</span>
+        {job.status === "discovered" && (
+          <button
+            onClick={() => shortlist.mutate(job.id)}
+            disabled={shortlist.isPending}
+            className="border border-ink px-4 py-2 text-sm disabled:opacity-40"
+          >
+            {shortlist.isPending ? "Shortlisting…" : "Shortlist"}
+          </button>
+        )}
         <button
           onClick={async () => {
             try {
@@ -137,6 +148,7 @@ function JobCard({ job }: { job: Job }) {
           </span>
         )}
       </div>
+      {shortlist.isError && <p className="text-accent text-sm mt-2">{(shortlist.error as Error).message}</p>}
 
       {artifact && (
         <div className="mt-4 border border-rule p-4 space-y-4 text-sm">

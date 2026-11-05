@@ -52,3 +52,11 @@ export function useIngestUrl() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["jobs"] }),
   });
 }
+
+export function useShortlistJob() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api<Job>(`/jobs/${id}/shortlist`, { method: "POST" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["jobs"] }),
+  });
+}

@@ -1,7 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "./api";
+import { api, API_BASE } from "./api";
 
 export type Skill = { name: string; category?: string | null; years?: number | null };
 export type Experience = {
@@ -66,8 +66,7 @@ export function useIngestResume() {
     mutationFn: async (file: File) => {
       const fd = new FormData();
       fd.append("file", file);
-      const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8005";
-      const res = await fetch(`${API_BASE}/persona/ingest/resume`, {
+        const res = await fetch(`${API_BASE}/persona/ingest/resume`, {
         method: "POST",
         body: fd,
         credentials: "include",

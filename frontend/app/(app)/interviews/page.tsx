@@ -1,6 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { useEffect } from "react";
 import { useMe } from "../../../lib/auth";
 import { useInterviews } from "../../../lib/email";
@@ -34,6 +35,13 @@ export default function InterviewsPage() {
             <p className="text-sm mt-1">
               {i.scheduled_at ? new Date(i.scheduled_at).toLocaleString() : "Time TBD"} · {i.format ?? "format unknown"}
             </p>
+            {i.job_id ? (
+              <Link href={`/coach/${encodeURIComponent(i.job_id)}`} className="block text-sm underline mt-2">
+                Prepare for interview
+              </Link>
+            ) : (
+              <p className="text-sm text-muted mt-2">This interview is not linked to a saved job. Match the role before starting preparation.</p>
+            )}
             {i.link && <a href={i.link} target="_blank" className="text-sm underline mt-2 inline-block">Join link</a>}
           </article>
         ))}
