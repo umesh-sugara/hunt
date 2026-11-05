@@ -2,12 +2,18 @@
 .env
 .env.local
 .env.*.local
+.env.*
+!.env.example
 *.key
 *.pem
 
 # ── Data ──────────────────────────────────────
 data/
 !data/.gitkeep
+
+# Generated resumes / render outputs (personal data, rebuilt per application)
+backend/outputs/
+Profile.pdf
 
 # ── Superpowers brainstorm artifacts ──────────
 .superpowers/
@@ -56,3 +62,25 @@ logs/
 
 # ── Docker Compose overrides (local-only) ─────
 docker-compose.override.yml
+
+# Local-only session state + scratch (may carry private context; never pushed)
+.handoffs/
+backend/.handoffs/
+.goal/
+qa/.delivery/
+HANDOFF_*.md
+CLAUDE.md
+AGENTS.md
+/*.png
+/scratch*.yml
+/optum1.yml
+/gs.json
+/list.md
+
+# Playwright MCP scratch (snapshots, console logs, temp scripts)
+.playwright-mcp/
+
+# Personal Google OAuth client (umeshratansinghsugara@gmail.com) - never commit
+credentials/
+client_secret_*.json
+
