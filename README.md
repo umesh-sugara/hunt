@@ -15,6 +15,41 @@ docker compose up --build
 - Backend: <http://localhost:8005> (FastAPI; OpenAPI docs at `/docs`)
 - Frontend: <http://localhost:3000> (Next.js)
 
+## Run on a server (always-on auto-apply)
+
+The repo is private (`umesh-sugara/hunt`). Secrets, cookies, the ledger and generated resumes are
+gitignored, so they are copied to the server by hand, never through git.
+
+```bash
+git clone git@github.com:umesh-sugara/hunt.git && cd hunt
+cp .env.example .env            # then paste the real values from the laptop .env
+```
+
+Set these in the server `.env` on top of the usual `MONGODB_URI`, `AUTH_SECRET` and LLM keys:
+
+```bash
+DAILY_WORKER_ENABLED=true       # start the background worker
+SUBMIT_MODE=auto_submit         # press Submit (default form_fill_only never does)
+DAILY_PER_SOURCE_LIMIT=2000     # jobs taken per source per run (ATS boards return thousands)
+LEVEL_GATE_ENABLED=false        # above-level roles are ranked lower, not held for a person
+```
+
+Copy the logged-in browser state from the laptop (it is not in git): `data/cookies/` (refresh it first with
+`backend/scripts/refresh_cookies.py`), `data/resume/` and `data/outreach/screening-answers-umesh.json`.
+A new server IP can trigger a login check on LinkedIn or Naukri; those jobs are parked as `pending-*`
+for the daily blocker list.
+
+Start it so it restarts on crash and reboot:
+
+```bash
+docker compose up -d --build    # restart policy keeps backend + frontend running
+docker compose logs -f backend  # watch discovery / submit cycles
+```
+
+In the app, Submit -> schedule: enable the daily run, pick sources (Greenhouse, Ashby and Lever boards are
+on by default) and raise the prepare limit. Per-platform daily caps (`submit/safety/rate_limiter.py`)
+still protect the accounts (LinkedIn Easy Apply 25/day).
+
 ## Development
 
 ### Run tests

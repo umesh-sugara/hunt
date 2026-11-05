@@ -4,6 +4,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     env_file: .env
+    restart: unless-stopped
     environment:
       MONGODB_URI: ${MONGODB_URI}
       MONGODB_DB_NAME: ${MONGODB_DB_NAME}
@@ -27,5 +28,6 @@ services:
       - ./frontend/lib:/app/lib
       - ./frontend/components:/app/components
       - ./frontend/styles:/app/styles
+    restart: unless-stopped
     depends_on:
       - backend
