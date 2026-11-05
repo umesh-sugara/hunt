@@ -112,6 +112,7 @@ async def execute_daily_run(user, run):
     from hunt.config import get_settings
     from hunt.jobs.models import Job
     from hunt.jobs.orchestrator import hunt
+    from hunt.jobs.sources.ats_boards import AshbyBoardSource, GreenhouseBoardSource, LeverBoardSource
     from hunt.jobs.sources.remotive import RemotiveSource
     from hunt.jobs.sources.linkedin_public import LinkedinPublicSource
     from hunt.submit.orchestrator import run_daily_submits
@@ -147,10 +148,12 @@ async def execute_daily_run(user, run):
             selected = await Job.find({'user_id':str(user.id),'status':'shortlisted'}).sort(-Job.rank_score).limit(user.settings.daily_prepare_limit).to_list()
             ids = [str(job.id) for job in selected]
             await stage('discovery')
-            sources = [RemotiveSource() if name=='remotive' else LinkedinPublicSource() for name in user.settings.daily_sources]
+            factories = {'remotive':RemotiveSource,'linkedin':LinkedinPublicSource,'greenhouse':GreenhouseBoardSource,
+                'lever':LeverBoardSource,'ashby':AshbyBoardSource}
+            sources = [factories[name]() for name in user.settings.daily_sources if name in factories]
             outcomes = {}
             jobs = await hunt(user_id=str(user.id),sources=sources,query=user.settings.daily_query,
-                per_source_limit=10,guard=guard,source_outcomes=outcomes)
+                per_source_limit=get_settings().daily_per_source_limit,guard=guard,source_outcomes=outcomes)
             summary['discovered'] = len(jobs)
             summary['source_failures'] = sum(value=='failed' for value in outcomes.values())
             await stage('preparation')

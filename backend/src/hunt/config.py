@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     level_gate_enabled: bool = Field(False, alias="LEVEL_GATE_ENABLED")
     daily_worker_enabled: bool = Field(False, alias="DAILY_WORKER_ENABLED")
     daily_poll_seconds: int = Field(30, ge=5, le=300, alias="DAILY_POLL_SECONDS")
+    # Jobs taken from each source per discovery run (ATS boards return thousands).
+    daily_per_source_limit: int = Field(2000, ge=1, alias="DAILY_PER_SOURCE_LIMIT")
 
     stripe_secret_key: str = Field("", alias="STRIPE_SECRET_KEY")
     stripe_price_id: str = Field("", alias="STRIPE_PRICE_ID")

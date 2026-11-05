@@ -401,7 +401,7 @@ function DailySchedulePanel() {
   const [minute,setMinute]=useState(0);
   const [query,setQuery]=useState("");
   const [limit,setLimit]=useState(3);
-  const [sources,setSources]=useState<("remotive"|"linkedin")[]>(["remotive"]);
+  const [sources,setSources]=useState<("remotive"|"linkedin"|"greenhouse"|"lever"|"ashby")[]>(["greenhouse","ashby","lever","remotive","linkedin"]);
   const [email,setEmail]=useState(false);
   const hydrated=useRef(false);
   useEffect(()=>{
@@ -423,7 +423,7 @@ function DailySchedulePanel() {
       <label>Minute <input aria-label="Schedule minute IST" type="number" min={0} max={59} value={minute} onChange={e=>setMinute(Number(e.target.value))} className="w-16 border border-rule" /></label>
     </div>
     <label className="block">Search query <input aria-label="Daily search query" maxLength={200} value={query} onChange={e=>setQuery(e.target.value)} className="border-b border-rule w-full" /></label>
-    {(["remotive","linkedin"] as const).map(source=><label key={source} className="block"><input type="checkbox" checked={sources.includes(source)} onChange={e=>setSources(e.target.checked?[...sources,source]:sources.filter(value=>value!==source))} /> {source}</label>)}
+    {(["greenhouse","ashby","lever","remotive","linkedin"] as const).map(source=><label key={source} className="block"><input type="checkbox" checked={sources.includes(source)} onChange={e=>setSources(e.target.checked?[...sources,source]:sources.filter(value=>value!==source))} /> {source}</label>)}
     <label className="block">Packet limit <input aria-label="Daily packet limit" type="number" min={1} max={20} value={limit} onChange={e=>setLimit(Number(e.target.value))} className="w-16 border border-rule" /></label>
     <label className="block"><input type="checkbox" checked={email} onChange={e=>setEmail(e.target.checked)} /> Sync connected email</label>
     <button disabled={save.isPending||!schedule.data} className="border border-ink px-4 py-2 disabled:opacity-40" onClick={()=>save.mutate({daily_enabled:enabled,daily_hour_ist:hour,daily_minute_ist:minute,daily_query:query||null,daily_sources:sources,daily_prepare_limit:limit,daily_email_sync:email},{onSuccess:data=>setQuery(data.daily_query??"")})}>{save.isPending?"Saving…":"Save schedule"}</button>

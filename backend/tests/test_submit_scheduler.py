@@ -169,7 +169,7 @@ async def test_daily_execution_without_db(monkeypatch,scenario):
     if scenario=='heartbeat_lost': monkeypatch.setattr(asyncio,'sleep',fast_sleep)
     async def user_get(identity): return user
     monkeypatch.setattr(User,'get',user_get)
-    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True))
+    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True,daily_per_source_limit=2000))
     async def update(run,fields,**kwargs):
         writes.append(dict(fields))
         return not ((scenario=='lease_lost' and fields.get('phase')=='preparation') or (scenario=='heartbeat_lost' and heartbeat_ready and not fields))
@@ -384,7 +384,7 @@ async def test_daily_preprovider_recovery_without_db(monkeypatch,scenario):
         return SimpleNamespace(modified_count=int(scenario!='race'))
     async def get_run(identity):return SimpleNamespace(token=writes[-1]['token'],schedule_revision=2)
     monkeypatch.setattr(User,'get',get_user)
-    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True))
+    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True,daily_per_source_limit=2000))
     monkeypatch.setattr(DailyRun,'find_one',find)
     monkeypatch.setattr(DailyRun,'get_motor_collection',lambda:SimpleNamespace(update_one=update))
     monkeypatch.setattr(DailyRun,'get',get_run)

@@ -14,8 +14,9 @@ class UserSettings(BaseModel):
     daily_hour_ist: int = Field(10, ge=0, le=23)
     daily_minute_ist: int = Field(0, ge=0, le=59)
     daily_query: str | None = None
-    daily_sources: list[Literal["remotive", "linkedin"]] = Field(default_factory=lambda: ["remotive"])
-    daily_prepare_limit: int = Field(3, ge=1, le=20)
+    daily_sources: list[Literal["remotive", "linkedin", "greenhouse", "lever", "ashby"]] = Field(
+        default_factory=lambda: ["greenhouse", "ashby", "lever", "remotive", "linkedin"])
+    daily_prepare_limit: int = Field(3, ge=1, le=500)
     daily_email_sync: bool = False
     daily_revision: int = Field(0, ge=0)
 

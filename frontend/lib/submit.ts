@@ -237,7 +237,7 @@ export type DailySchedule = {
   daily_hour_ist: number;
   daily_minute_ist: number;
   daily_query: string | null;
-  daily_sources: ("remotive" | "linkedin")[];
+  daily_sources: ("remotive" | "linkedin" | "greenhouse" | "lever" | "ashby")[];
   daily_prepare_limit: number;
   daily_email_sync: boolean;
   daily_revision: number;
