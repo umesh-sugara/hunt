@@ -9,7 +9,7 @@ from typing import Callable
 SPEND_CAP_INR = 1000      # Umesh's cap, 2026-11-06
 ZERO_REVENUE_DAYS = 60
 MILESTONES = [(1000, "M3 (₹1,000 reached; next scale)"), (100, "M2 (₹100 reached; next ₹1,000)"),
-              (1, "M1 (₹1 reached; next ₹100)"), (0, "M0 (₹0 so far; next ₹1)")]
+              (1, "M1 (₹1 reached; next ₹100)"), (float("-inf"), "M0 (₹0 so far; next ₹1)")]
 
 
 def _now() -> str:
@@ -28,10 +28,19 @@ class Ledger:
     def events(self) -> list[dict]:
         if not self.path.exists():
             return []
-        return [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        out = []
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:  # an interrupted append; skip it rather than stop every later run
+                continue
+        return out
 
     def seen_ids(self) -> set[str]:
         return {e["lead_id"] for e in self.events() if e["type"] == "lead" and "lead_id" in e}
+
+    def lead_ids_on(self, day: str) -> set[str]:
+        return {e["lead_id"] for e in self.events() if e["type"] == "lead" and e.get("day") == day}
 
     def summary(self, today: str | None = None) -> dict:
         ev = self.events()

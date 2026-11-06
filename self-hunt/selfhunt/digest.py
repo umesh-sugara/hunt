@@ -9,8 +9,20 @@ from selfhunt.models import Ranked
 ISSUE_REPO = "umesh-sugara/hunt"  # never umeshsugara-ai (Vidysea-linked)
 
 
+_ZWSP = "\u200b"
+
+
 def _cell(text: str) -> str:
-    return (text or "").replace("|", "\\|").replace("\n", " ").strip()
+    """Feed text is untrusted: keep it on one line, keep it from breaking the table or link markup,
+    and stop @mentions and #refs from notifying people or cross-linking issues on GitHub."""
+    text = " ".join((text or "").split())[:300]
+    for ch in "\\|[]()":
+        text = text.replace(ch, "\\" + ch)
+    return text.replace("@", "@" + _ZWSP).replace("#", "#" + _ZWSP)
+
+
+def _url(url: str) -> str:
+    return url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
 
 
 def _budget(r: Ranked) -> str:
@@ -32,13 +44,13 @@ def render(day: str, ranked: list[Ranked], sources: dict[str, object], *, partia
         for i, r in enumerate(ranked, 1):
             who = f" — {_cell(r.lead.company)}" if r.lead.company else ""
             lines.append(
-                f"| {i} | {r.score} | [{_cell(r.lead.title)}]({r.lead.url}){who} | {r.lead.source} | "
+                f"| {i} | {r.score} | [{_cell(r.lead.title)}]({_url(r.lead.url)}){who} | {r.lead.source} | "
                 f"{_budget(r)} | {_cell(', '.join(r.why)) or '—'} | {_cell(', '.join(r.red_flags)) or '—'} |"
             )
         lines += ["", "Tick the ones to send (you send them yourself on the platform):", ""]
         lines += [f"- [ ] #{i} `{r.lead.id}` {_cell(r.lead.title)}" for i, r in enumerate(ranked, 1)]
         lines.append("")
-    status = " · ".join(f"{name}: {value}" for name, value in sources.items())
+    status = " · ".join(f"{name}: {' '.join(str(value).split())[:200]}" for name, value in sources.items())
     lines += [f"Sources: {status}", "", "_Option A: nothing was sent. Every send is yours._", ""]
     return "\n".join(lines)
 

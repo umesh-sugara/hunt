@@ -16,13 +16,16 @@ def fetch(http_get: Callable[[str], str]) -> list[Lead]:
     root = ET.fromstring(text)
     leads = []
     for item in root.iter("item"):
+        link = (item.findtext("link") or "").strip()
+        if not link:  # no URL means no stable id; every such item would collapse into one
+            continue
         raw_title = (item.findtext("title") or "").strip()
         company, sep, role = raw_title.partition(": ")
         if not sep:
             company, role = "", raw_title
         leads.append(Lead.make(
             source="wwr",
-            url=(item.findtext("link") or "").strip(),
+            url=link,
             title=role,
             company=company,
             description=clean_html(item.findtext("description")),

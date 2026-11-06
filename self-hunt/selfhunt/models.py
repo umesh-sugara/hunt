@@ -6,27 +6,32 @@ import html
 import re
 from dataclasses import dataclass, field
 
+_AMOUNT = r"(\d[\d,]*(?:\.\d+)?)\s*([kmb])?\b"
 _BUDGET = re.compile(
-    r"\$\s?(\d[\d,]*(?:\.\d+)?)\s*([kK]\b)?\s*(/\s*h(?:ou)?r\b|/\s*hour\b|per\s+hour\b|an\s+hour\b|hourly\b)?",
+    rf"\$\s?{_AMOUNT}(?:\s*(?:-|\u2013|to)\s*\$?\s?{_AMOUNT})?"
+    r"\s*(/\s*h(?:ou)?r?\b|per\s+hour\b|an\s+hour\b|hourly\b)?",
     re.IGNORECASE,
 )
+_SCALE = {"k": 1_000, "m": 1_000_000, "b": 1_000_000_000}
 
 
 SALARY_MIN_USD = 20_000
 
 
 def parse_budget(text: str) -> tuple[int | None, str | None]:
-    """First dollar amount in the text, as (USD, "hourly"|"fixed"|"salary"); (None, None) when absent.
+    """First dollar budget in the text, as (USD, "hourly"|"fixed"|"salary"); (None, None) when absent.
+    A range takes its upper figure; $NM/$NB amounts are funding, not budgets, and are skipped.
     A non-hourly amount of SALARY_MIN_USD or more is an annual salary, not a gig budget."""
-    m = _BUDGET.search(text or "")
-    if not m:
-        return None, None
-    amount = float(m.group(1).replace(",", ""))
-    if m.group(2):
-        amount *= 1000
-    if m.group(3):
-        return int(amount), "hourly"
-    return int(amount), ("salary" if amount >= SALARY_MIN_USD else "fixed")
+    for m in _BUDGET.finditer(text or ""):
+        low, low_scale, high, high_scale, hourly = m.groups()
+        if (low_scale or "").lower() in ("m", "b"):
+            continue
+        raw, scale = (high, high_scale or low_scale) if high else (low, low_scale)
+        amount = float(raw.replace(",", "")) * _SCALE.get((scale or "").lower(), 1)
+        if hourly:
+            return int(amount), "hourly"
+        return int(amount), ("salary" if amount >= SALARY_MIN_USD else "fixed")
+    return None, None
 
 
 def clean_html(raw: str | None) -> str:

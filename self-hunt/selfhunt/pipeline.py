@@ -42,20 +42,24 @@ def run_daily(root: Path, day: str, *, http_get: Callable[[str], str] = net.http
         except Exception as exc:  # one dead feed never stops the run; the digest names it
             status[name] = f"FAILED ({exc})"
 
-    kept, dropped = filters.apply(fetched, seen_ids=led.seen_ids())
+    # A rerun of the same day (crash, flaky feed, failed gh) rebuilds that day's digest instead of
+    # treating its own leads as seen and overwriting the file with "No new leads today".
+    today_ids = led.lead_ids_on(day)
+    kept, dropped = filters.apply(fetched, seen_ids=led.seen_ids() - today_ids)
     budget = rank.TokenBudget(token_cap)
     try:
         ranked, partial = rank.rank(kept, top_n=top_n, budget=budget, tokens_per_lead=tokens_per_lead), False
     except rank.BudgetExceeded as exc:
         ranked, partial = exc.partial, True
 
-    for r in ranked:
-        led.append("lead", lead_id=r.lead.id, source=r.lead.source, title=r.lead.title,
-                   url=r.lead.url, score=r.score, day=day)
     md = digest.render(day, ranked, status, partial=partial)
     out = root / "digests" / f"{day}.md"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(md, encoding="utf-8")
+    out.write_text(md, encoding="utf-8")  # digest first: a crash here leaves no lead marked seen but unshown
+    for r in ranked:
+        if r.lead.id not in today_ids:
+            led.append("lead", lead_id=r.lead.id, source=r.lead.source, title=r.lead.title,
+                       url=r.lead.url, score=r.score, day=day)
 
     trace = {
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "day": day, "sources": status,

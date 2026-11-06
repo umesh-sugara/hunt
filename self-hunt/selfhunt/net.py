@@ -26,8 +26,22 @@ def check(url: str) -> None:
         raise NotAllowed(f"refused: {url}")
 
 
+MAX_BYTES = 8 * 1024 * 1024  # the WWR feed is ~2.4 MB
+
+
+class AllowlistRedirect(urllib.request.HTTPRedirectHandler):
+    """Every redirect hop is checked too, so an allowlisted host cannot bounce a GET elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(AllowlistRedirect)
+
+
 def http_get(url: str, timeout: float = 20.0) -> str:
     check(url)
     req = urllib.request.Request(url, method="GET", headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - scheme/host checked above
-        return resp.read().decode("utf-8", errors="replace")
+    with _OPENER.open(req, timeout=timeout) as resp:  # noqa: S310 - scheme/host checked above
+        return resp.read(MAX_BYTES).decode("utf-8", errors="replace")

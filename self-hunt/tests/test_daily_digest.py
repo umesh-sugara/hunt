@@ -65,6 +65,22 @@ def test_c1_second_daily_run_does_not_report_leads_already_in_the_ledger(tmp_pat
     assert first.leads and second.leads == []
 
 
+def test_c1_rerunning_the_same_day_keeps_that_days_digest_and_leads(tmp_path):
+    first = run_daily(tmp_path, "2026-11-06", http_get=_fixture_get)
+    again = run_daily(tmp_path, "2026-11-06", http_get=_fixture_get)
+    assert [r.lead.id for r in again.leads] == [r.lead.id for r in first.leads] and first.leads
+    assert (tmp_path / "digests" / "2026-11-06.md").read_text(encoding="utf-8") == again.markdown
+    assert "No new leads today" not in again.markdown
+    events = [json.loads(l) for l in (tmp_path / "data" / "ledger.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(events) == len(first.leads)  # no duplicate lead events from the rerun
+
+
+def test_c1_wwr_items_without_a_link_are_skipped():
+    xml = ("<rss><channel><item><title>A: Contract n8n</title><link></link></item>"
+           "<item><title>B: Contract RAG</title><link>https://weworkremotely.com/x</link></item></channel></rss>")
+    assert [l.company for l in wwr.fetch(lambda url: xml)] == ["B"]
+
+
 # C2 — deterministic filters
 
 def test_c2_filters_drop_edtech_low_budget_fulltime_and_seen():
@@ -88,8 +104,15 @@ def test_c2_filters_drop_edtech_low_budget_fulltime_and_seen():
     ("$30 per hour", 30, "hourly"),
     ("no budget given", None, None),
     ("$180k base", 180000, "salary"),
-    ("$171,500 - $200,000", 171500, "salary"),
+    ("$171,500 - $200,000", 200000, "salary"),  # ranges take the upper figure (review 2026-11-06)
     ("$110K", 110000, "salary"),
+    # review 2026-11-06: ranges take the upper figure, /h is hourly, funding amounts are not budgets
+    ("$50-$80/hr", 80, "hourly"),
+    ("$50-80/hr", 80, "hourly"),
+    ("$40 - $60 per hour", 60, "hourly"),
+    ("$50/h", 50, "hourly"),
+    ("raised $20M", None, None),
+    ("$1.5M funding; $60/hr", 60, "hourly"),
 ])
 def test_c2_budget_parser_reads_what_posters_actually_write(text, amount, kind):
     assert filters.parse_budget(text) == (amount, kind)
@@ -207,6 +230,26 @@ def test_c5_summary_cli_prints_rupee_on_a_cp1252_windows_console(tmp_path, monke
     assert "₹0" in buf.getvalue().decode("utf-8")
 
 
+def test_c5_corrupt_ledger_line_is_skipped_and_refunds_do_not_crash_summary(tmp_path):
+    path = tmp_path / "l.jsonl"
+    led = ledger.Ledger(path, clock=lambda: "2026-11-06T07:00:00+05:30")
+    led.append("lead", lead_id="a")
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('{"ts": "2026-11-06T07:01:00+05:30", "type": "le')  # interrupted append
+    led.append("revenue", amount_inr=-50)
+    assert led.seen_ids() == {"a"}
+    assert led.summary(today="2026-11-06")["milestone"].startswith("M0")
+
+
+def test_c4_digest_neutralises_mentions_refs_and_link_breakers_from_feed_text():
+    lead = Lead.make(source="hn", url="https://news.ycombinator.com/item?id=1 (x)",
+                     title="@alice fixes #12 [n8n](evil)", company="@corp", description="n8n")
+    md = digest.render("2026-11-06", rank.rank([lead]), {"hn": "FAILED (boom\nline2)"}, partial=False)
+    assert "@alice" not in md and "@corp" not in md and "#12" not in md
+    assert "(evil)" not in md.replace("\\(evil\\)", "") and "id=1%20%28x%29" in md
+    assert "boom line2" in md
+
+
 # C6 — trace + token cap
 
 def test_c6_each_run_appends_one_trace_line_with_source_counts(tmp_path):
@@ -231,6 +274,16 @@ def test_c7_http_get_refuses_hosts_outside_the_allowlist():
         net.http_get("https://www.upwork.com/nx/search/jobs")
     with pytest.raises(net.NotAllowed):
         net.http_get("http://hn.algolia.com/api/v1/search")  # plain http is refused too
+
+
+def test_c7_redirects_are_checked_against_the_allowlist_too():
+    import urllib.request
+    handler = net.AllowlistRedirect()
+    req = urllib.request.Request("https://remoteok.com/api")
+    with pytest.raises(net.NotAllowed):
+        handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/api")
+    with pytest.raises(net.NotAllowed):
+        handler.redirect_request(req, None, 301, "Moved", {}, "http://remoteok.com/api")
 
 
 def test_c7_no_module_outside_net_opens_connections_and_none_posts():
