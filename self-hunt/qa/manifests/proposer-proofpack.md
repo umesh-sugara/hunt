@@ -103,4 +103,4 @@ All six cycle-0 falsifications ran in a scratch copy of the committed tree under
 ## Live browser evidence
 Not UI-touching (CLI and markdown only).
 
-Status: ready-for-check
+Status: passed (checker PASS cycle 1 at 8bbc7f2, qa/verdicts/proposer-proofpack.md a21bf65; re-review Approve)
