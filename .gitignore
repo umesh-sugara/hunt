@@ -87,3 +87,5 @@ client_secret_*.json
 
 # Built from the one-time Vidysea mailbox read: local only
 brainstorms/2026-09-28-switch-or-stay-decision.md
+
+HANDOFF.md
