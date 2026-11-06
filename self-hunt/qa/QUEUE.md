@@ -16,5 +16,6 @@ Not buildable until `qa/gates/plan-approved.md` has its three Answered lines.
 - P7 (low, re-review u2, unit-1 code): a lone surrogate in a feed title raises UnicodeEncodeError in `Ledger.append`, aborting the run every day; sanitise at `Lead.make`.
 - P8 (low, re-review u2): bidi controls (U+202E) in a lead title pass into the quoted draft; strip category-Cf in `_title`.
 - P9 (low, checker u2 cycle 0+1): no test drives a near-150-word produced draft end to end (C2 cap held indirectly); tidy the joined line in `summary()` near ledger.py:82.
+- P10 (low, checker proofpack-drop-vidysea): F12 "4 years of experience" cites summary L24, whose span includes the Vidysea tenure; non-Vidysea dated roles add up to about 3 years, and the C2 guard does not cover L24. Reword F12 without the number, or drop it.
 - P4 (medium): `--open-issue` shells out to `gh`; a claude.ai cloud routine may have no `gh` logged in as umesh-sugara (its GitHub access is the connector). Probe on the first manual routine run; fallback is the Task Scheduler path.
 - P2 (low, cosmetic): digest `_cell` does not escape backticks or `*`/`_`; an unmatched backtick in a title can swallow the checklist code span (digest.py:21).

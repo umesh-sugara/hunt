@@ -38,4 +38,4 @@ Pre-check[C2]: c594b61 python -m pytest -q tests/test_proposer.py -k test_c1_no_
 Pre-check[C3]: c594b61 python -m pytest -q tests/test_proposer.py tests/test_daily_digest.py -> 87 passed in 0.69s blobs=tests/test_proposer.py:2e97622,skills/proof-pack/SKILL.md:43158db
 Metrics: start=2026-11-06T09:20:00+05:30 end=2026-11-06T09:45:00+05:30 wall_min=unavailable agent_min=unavailable blocked_min=0 suite_runs=0 repeat_runs=0 mutations=1 cycle=0 resumes=0 tokens=unavailable policy=proportional-verification/2026-10-19.17 check_s=0 mutants=0 defects_unit=0 defects_6c=0 builder_min=unavailable check_min=unavailable
 
-**Status:** ready-for-check
+**Status:** passed (checker PASS cycle 0 at 389c993, qa/verdicts/proofpack-drop-vidysea.md)
