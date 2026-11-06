@@ -47,20 +47,23 @@ def score(lead: Lead) -> Ranked:
     return Ranked(lead, max(0, min(100, raw)), why, flags)
 
 
-def _top(scored: list[Ranked], top_n: int) -> list[Ranked]:
-    return sorted(scored, key=lambda r: -r.score)[:top_n]
+MIN_SCORE = 10  # at least one proof-pack match; score-0 posts are noise in the digest
+
+
+def _top(scored: list[Ranked], top_n: int, min_score: int) -> list[Ranked]:
+    return sorted((r for r in scored if r.score >= min_score), key=lambda r: -r.score)[:top_n]
 
 
 def rank(leads: list[Lead], *, top_n: int = 10, budget: TokenBudget | None = None,
-         tokens_per_lead: int = 0) -> list[Ranked]:
-    """Score every lead (charging the budget first), highest first, top N. On BudgetExceeded the
-    leads scored so far travel on the exception as `.partial`."""
+         tokens_per_lead: int = 0, min_score: int = MIN_SCORE) -> list[Ranked]:
+    """Score every lead (charging the budget first), highest first, top N at or above min_score.
+    On BudgetExceeded the leads scored so far travel on the exception as `.partial`."""
     out: list[Ranked] = []
     for lead in leads:
         if budget is not None:
             try:
                 budget.charge(tokens_per_lead)
             except BudgetExceeded as exc:
-                raise BudgetExceeded(str(exc), _top(out, top_n)) from None
+                raise BudgetExceeded(str(exc), _top(out, top_n, min_score)) from None
         out.append(score(lead))
-    return _top(out, top_n)
+    return _top(out, top_n, min_score)

@@ -17,9 +17,9 @@ BLOCKED = {
     "adult": r"adult content|nsfw",
 }
 _BLOCKED_RE = {name: re.compile(rf"\b(?:{pat})\b", re.IGNORECASE) for name, pat in BLOCKED.items()}
-# Board and ATS posts are mostly full-time; keep only ones that say they are gigs.
+# Most posts on every source are full-time; keep only ones whose title, type or tags say gig.
+# The body is not read: full-time posts often mention "contractors" in passing (live run 2026-11-06).
 _GIG_SIGNAL = re.compile(r"\b(contract(?:or)?|freelance(?:r)?|part[- ]time|fixed[- ]price|gig)\b", re.IGNORECASE)
-GIG_SOURCES = {"hn"}  # the HN thread is freelance by definition
 
 
 @dataclass(frozen=True)
@@ -35,10 +35,10 @@ def _reason(lead: Lead, seen_ids: set[str]) -> str | None:
     for name, rx in _BLOCKED_RE.items():
         if rx.search(text):
             return f"blocked:{name}"
-    if lead.source not in GIG_SOURCES:
-        signal = " ".join([lead.title, lead.job_type, " ".join(lead.tags), lead.description])
-        if not _GIG_SIGNAL.search(signal):
-            return "not-a-gig"
+    if not _GIG_SIGNAL.search(" ".join([lead.title, lead.job_type, " ".join(lead.tags)])):
+        return "not-a-gig"
+    if lead.budget_kind == "salary":
+        return "salary-not-gig"
     if lead.budget_usd is not None:
         floor = HOURLY_FLOOR_USD if lead.budget_kind == "hourly" else FIXED_FLOOR_USD
         if lead.budget_usd < floor:

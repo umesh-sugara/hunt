@@ -7,20 +7,26 @@ import re
 from dataclasses import dataclass, field
 
 _BUDGET = re.compile(
-    r"\$\s?(\d[\d,]*(?:\.\d+)?)\s*(k\b)?\s*(/\s*h(?:ou)?r\b|/\s*hour\b|per\s+hour\b|an\s+hour\b|hourly\b)?",
+    r"\$\s?(\d[\d,]*(?:\.\d+)?)\s*([kK]\b)?\s*(/\s*h(?:ou)?r\b|/\s*hour\b|per\s+hour\b|an\s+hour\b|hourly\b)?",
     re.IGNORECASE,
 )
 
 
+SALARY_MIN_USD = 20_000
+
+
 def parse_budget(text: str) -> tuple[int | None, str | None]:
-    """First dollar amount in the text, as (USD, "hourly"|"fixed"); (None, None) when absent."""
+    """First dollar amount in the text, as (USD, "hourly"|"fixed"|"salary"); (None, None) when absent.
+    A non-hourly amount of SALARY_MIN_USD or more is an annual salary, not a gig budget."""
     m = _BUDGET.search(text or "")
     if not m:
         return None, None
     amount = float(m.group(1).replace(",", ""))
     if m.group(2):
         amount *= 1000
-    return int(amount), ("hourly" if m.group(3) else "fixed")
+    if m.group(3):
+        return int(amount), "hourly"
+    return int(amount), ("salary" if amount >= SALARY_MIN_USD else "fixed")
 
 
 def clean_html(raw: str | None) -> str:

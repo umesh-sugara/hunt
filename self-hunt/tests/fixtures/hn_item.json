@@ -1,6 +1,7 @@
-{"id": 45800001, "title": "Ask HN: Freelancer? Seeking freelancer? (November 2026)", "children": [
- {"id": 45800101, "author": "acme_ops", "created_at": "2026-11-02T10:00:00Z", "text": "SEEKING FREELANCER | Remote | Budget $1,500 fixed<p>Our n8n workflows that sync Stripe to HubSpot keep failing. Need someone to fix and document them. Python a plus.<p>Email jobs@acme.example"},
- {"id": 45800102, "author": "devjane", "created_at": "2026-11-02T11:00:00Z", "text": "SEEKING WORK | Berlin | React, Node<p>Available for contracts."},
- {"id": 45800103, "author": "learnco", "created_at": "2026-11-02T12:00:00Z", "text": "SEEKING FREELANCER | Remote | $40/hr<p>EdTech startup needs an LLM tutor chatbot for K-12 students."},
- {"id": 45800104, "author": "tinybiz", "created_at": "2026-11-02T13:00:00Z", "text": "SEEKING FREELANCER | Remote | $50 fixed<p>Scrape a directory into a spreadsheet."}
+{"id": 45800002, "title": "Ask HN: Who is hiring? (November 2026)", "children": [
+ {"id": 45800101, "author": "acme_ops", "created_at": "2026-11-02T16:00:00Z", "text": "Acme Ops | n8n automation (Contract) | REMOTE | Budget $1,500 fixed<p>Our n8n workflows that sync Stripe to HubSpot keep failing. Need someone to fix and document them. Python a plus.<p>Email jobs@acme.example"},
+ {"id": 45800102, "author": "devjane", "created_at": "2026-11-02T16:10:00Z", "text": "SEEKING WORK | Berlin | React, Node<p>Available for contracts."},
+ {"id": 45800103, "author": "learnco", "created_at": "2026-11-02T16:20:00Z", "text": "LearnCo | LLM tutor chatbot | Remote | Contract | $40/hr<p>EdTech startup needs an LLM tutor chatbot for K-12 students."},
+ {"id": 45800104, "author": "tinybiz", "created_at": "2026-11-02T16:30:00Z", "text": "TinyBiz | Part-time scraper | Remote | $50 fixed<p>Scrape a directory into a spreadsheet."},
+ {"id": 45800105, "author": "bigcorp", "created_at": "2026-11-02T16:40:00Z", "text": "BigCorp | Senior Backend Engineer | NYC | Full-time | $180k<p>Python and Airflow. We also use contractors for overflow work."}
 ]}

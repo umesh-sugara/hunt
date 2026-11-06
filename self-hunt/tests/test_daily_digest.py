@@ -35,11 +35,13 @@ def _fixture_get(url: str) -> str:
 
 # C1 — sources parse into typed Leads with stable ids; seen leads are not reported again
 
-def test_c1_hn_keeps_only_seeking_freelancer_comments_from_the_monthly_thread():
+def test_c1_hn_reads_the_newest_who_is_hiring_thread_and_skips_seeking_work():
+    # The freelancer thread ended in Oct 2025 (live probe 2026-11-06); the hiring thread is current.
     leads = hn.fetch(_fixture_get)
-    assert [l.source for l in leads] == ["hn"] * 3  # the SEEKING WORK comment is dropped
+    assert [l.source for l in leads] == ["hn"] * 4  # the SEEKING WORK comment is dropped
     first = leads[0]
     assert "n8n" in first.description and first.url.endswith("item?id=45800101")
+    assert first.company == "Acme Ops" and first.title.startswith("Acme Ops | n8n automation")
     assert first.budget_usd == 1500 and first.budget_kind == "fixed"
 
 
@@ -75,6 +77,8 @@ def test_c2_filters_drop_edtech_low_budget_fulltime_and_seen():
     assert any(r == "blocked:edtech" for r in reasons.values())  # the K-12 tutor bot post
     assert any(r == "budget-below-floor" for r in reasons.values())  # the $50 scrape
     assert "Senior Backend Engineer" not in titles and "Full Stack Engineer" not in titles
+    # "contractors" in a full-time post's body is not a gig signal; only title/type/tags count
+    assert not any("BigCorp" in l.title for l in kept)
     assert "Contract Python Data Engineer" in titles and "Freelance AI Chatbot" in titles
 
 
@@ -83,17 +87,26 @@ def test_c2_filters_drop_edtech_low_budget_fulltime_and_seen():
     ("$40/hr", 40, "hourly"),
     ("$30 per hour", 30, "hourly"),
     ("no budget given", None, None),
+    ("$180k base", 180000, "salary"),
+    ("$171,500 - $200,000", 171500, "salary"),
+    ("$110K", 110000, "salary"),
 ])
 def test_c2_budget_parser_reads_what_posters_actually_write(text, amount, kind):
     assert filters.parse_budget(text) == (amount, kind)
 
 
 def test_c2_hourly_floor_is_25_and_fixed_floor_is_100():
-    hourly = Lead.make(source="hn", url="u1", title="t", description="contract $20/hr python")
-    fixed = Lead.make(source="hn", url="u2", title="t", description="freelance $99 fixed")
-    ok = Lead.make(source="hn", url="u3", title="t", description="freelance $25/hr python")
+    hourly = Lead.make(source="hn", url="u1", title="Contract dev", description="$20/hr python")
+    fixed = Lead.make(source="hn", url="u2", title="Freelance dev", description="$99 fixed")
+    ok = Lead.make(source="hn", url="u3", title="Freelance dev", description="$25/hr python")
     kept, _ = filters.apply([hourly, fixed, ok], seen_ids=set())
     assert [l.id for l in kept] == [ok.id]
+
+
+def test_c2_salaried_contract_posts_are_dropped_as_salary():
+    lead = Lead.make(source="wwr", url="u9", title="Contract ML Engineer", description="$150,000 per year")
+    _, dropped = filters.apply([lead], seen_ids=set())
+    assert [d.reason for d in dropped] == ["salary-not-gig"]
 
 
 # C3 — ranking
@@ -108,8 +121,15 @@ def test_c3_rank_scores_0_to_100_with_why_and_red_flags_top_n_highest_first():
     assert [r.lead.url for r in ranked] == ["a", "c"]
     assert all(0 <= r.score <= 100 for r in rank.rank(leads, top_n=10))
     assert "n8n" in ranked[0].why
-    flagged = {r.lead.url: r for r in rank.rank(leads, top_n=10)}["b"]
+    flagged = {r.lead.url: r for r in rank.rank(leads, top_n=10, min_score=0)}["b"]
     assert "unpaid" in flagged.red_flags
+
+
+def test_c3_leads_with_no_proof_pack_match_are_not_reported():
+    # Live run 2026-11-06: score-0 posts (designers, iOS) filled 4 of 10 digest rows.
+    leads = [Lead.make(source="wwr", url="d", title="Freelance Designer", description="Figma brand work"),
+             Lead.make(source="wwr", url="e", title="Contract ETL", description="python airflow etl")]
+    assert [r.lead.url for r in rank.rank(leads)] == ["e"]
 
 
 # C4 — digest file, issue body, zero-lead / source-down text, repo guard
@@ -184,7 +204,7 @@ def test_c6_each_run_appends_one_trace_line_with_source_counts(tmp_path):
     lines = (tmp_path / "data" / "trace.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     t = json.loads(lines[0])
-    assert t["sources"]["hn"] == 3 and t["partial"] is False and "tokens" in t and "cost_inr" in t
+    assert t["sources"]["hn"] == 4 and t["partial"] is False and "tokens" in t and "cost_inr" in t
 
 
 def test_c6_token_cap_stops_ranking_and_marks_partial(tmp_path):
