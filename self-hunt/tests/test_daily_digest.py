@@ -1,0 +1,213 @@
+"""Unit ledger-scout-digest: contract qa/contracts/daily-digest.md, criteria C1-C7.
+
+Every test runs offline on recorded payloads in tests/fixtures; the scenario that reaches each
+case is named in the test name or docstring.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from selfhunt import digest, filters, ledger, net, rank
+from selfhunt.models import Lead
+from selfhunt.pipeline import run_daily
+from selfhunt.sources import hn, remoteok, wwr
+
+FIX = Path(__file__).parent / "fixtures"
+PKG = Path(__file__).resolve().parents[1] / "selfhunt"
+
+
+def _fixture_get(url: str) -> str:
+    """Stands in for net.http_get: maps each allowlisted feed URL to its recorded payload."""
+    if "search_by_date" in url:
+        return (FIX / "hn_search.json").read_text(encoding="utf-8")
+    if "/api/v1/items/" in url:
+        return (FIX / "hn_item.json").read_text(encoding="utf-8")
+    if "remoteok.com" in url:
+        return (FIX / "remoteok.json").read_text(encoding="utf-8")
+    if "weworkremotely.com" in url:
+        return (FIX / "wwr.xml").read_text(encoding="utf-8")
+    raise AssertionError(f"unexpected url {url}")
+
+
+# C1 — sources parse into typed Leads with stable ids; seen leads are not reported again
+
+def test_c1_hn_keeps_only_seeking_freelancer_comments_from_the_monthly_thread():
+    leads = hn.fetch(_fixture_get)
+    assert [l.source for l in leads] == ["hn"] * 3  # the SEEKING WORK comment is dropped
+    first = leads[0]
+    assert "n8n" in first.description and first.url.endswith("item?id=45800101")
+    assert first.budget_usd == 1500 and first.budget_kind == "fixed"
+
+
+def test_c1_remoteok_skips_the_legal_notice_row_and_wwr_parses_rss_items():
+    ro = remoteok.fetch(_fixture_get)
+    assert [l.title for l in ro] == ["Contract Python Data Engineer (ETL, Airflow)", "Senior Backend Engineer"]
+    ww = wwr.fetch(_fixture_get)
+    assert ww[0].company == "BotWorks" and ww[0].job_type == "Contract"
+    assert "LangGraph" in ww[0].description and "<p>" not in ww[0].description
+
+
+def test_c1_lead_id_is_stable_for_the_same_source_and_url():
+    a = Lead.make(source="hn", url="https://x/1", title="t")
+    b = Lead.make(source="hn", url="https://x/1", title="other title")
+    assert a.id == b.id and len(a.id) == 12
+
+
+def test_c1_second_daily_run_does_not_report_leads_already_in_the_ledger(tmp_path):
+    first = run_daily(tmp_path, "2026-11-06", http_get=_fixture_get)
+    second = run_daily(tmp_path, "2026-11-07", http_get=_fixture_get)
+    assert first.leads and second.leads == []
+
+
+# C2 — deterministic filters
+
+def test_c2_filters_drop_edtech_low_budget_fulltime_and_seen():
+    leads = hn.fetch(_fixture_get) + remoteok.fetch(_fixture_get) + wwr.fetch(_fixture_get)
+    seen = {leads[0].id}
+    kept, dropped = filters.apply(leads, seen_ids=seen)
+    titles = " | ".join(l.title for l in kept)
+    reasons = {d.lead.id: d.reason for d in dropped}
+    assert reasons[leads[0].id] == "seen"
+    assert any(r == "blocked:edtech" for r in reasons.values())  # the K-12 tutor bot post
+    assert any(r == "budget-below-floor" for r in reasons.values())  # the $50 scrape
+    assert "Senior Backend Engineer" not in titles and "Full Stack Engineer" not in titles
+    assert "Contract Python Data Engineer" in titles and "Freelance AI Chatbot" in titles
+
+
+@pytest.mark.parametrize("text,amount,kind", [
+    ("Budget $1,500 fixed", 1500, "fixed"),
+    ("$40/hr", 40, "hourly"),
+    ("$30 per hour", 30, "hourly"),
+    ("no budget given", None, None),
+])
+def test_c2_budget_parser_reads_what_posters_actually_write(text, amount, kind):
+    assert filters.parse_budget(text) == (amount, kind)
+
+
+def test_c2_hourly_floor_is_25_and_fixed_floor_is_100():
+    hourly = Lead.make(source="hn", url="u1", title="t", description="contract $20/hr python")
+    fixed = Lead.make(source="hn", url="u2", title="t", description="freelance $99 fixed")
+    ok = Lead.make(source="hn", url="u3", title="t", description="freelance $25/hr python")
+    kept, _ = filters.apply([hourly, fixed, ok], seen_ids=set())
+    assert [l.id for l in kept] == [ok.id]
+
+
+# C3 — ranking
+
+def test_c3_rank_scores_0_to_100_with_why_and_red_flags_top_n_highest_first():
+    leads = [
+        Lead.make(source="hn", url="a", title="Fix n8n workflow", description="python n8n automation, RAG chatbot, apify scraping"),
+        Lead.make(source="hn", url="b", title="Logo design", description="need a logo, unpaid test task first"),
+        Lead.make(source="hn", url="c", title="ETL", description="data pipeline in python"),
+    ]
+    ranked = rank.rank(leads, top_n=2)
+    assert [r.lead.url for r in ranked] == ["a", "c"]
+    assert all(0 <= r.score <= 100 for r in rank.rank(leads, top_n=10))
+    assert "n8n" in ranked[0].why
+    flagged = {r.lead.url: r for r in rank.rank(leads, top_n=10)}["b"]
+    assert "unpaid" in flagged.red_flags
+
+
+# C4 — digest file, issue body, zero-lead / source-down text, repo guard
+
+def test_c4_digest_is_written_and_names_failed_sources_and_zero_leads(tmp_path):
+    def broken_get(url: str) -> str:
+        if "remoteok.com" in url:
+            raise OSError("503 Service Unavailable")
+        return _fixture_get(url)
+
+    res = run_daily(tmp_path, "2026-11-06", http_get=broken_get)
+    text = (tmp_path / "digests" / "2026-11-06.md").read_text(encoding="utf-8")
+    assert text == res.markdown
+    assert "remoteok: FAILED (503 Service Unavailable)" in text
+    empty = digest.render("2026-11-07", [], {"hn": 0, "wwr": 0}, partial=False)
+    assert "No new leads today" in empty
+
+
+def test_c4_digest_golden_layout():
+    lead = Lead.make(source="hn", url="https://news.ycombinator.com/item?id=1", title="Fix n8n workflow",
+                     company="acme", description="n8n python", budget_usd=1500, budget_kind="fixed")
+    md = digest.render("2026-11-06", rank.rank([lead], top_n=10), {"hn": 1}, partial=False)
+    assert md.splitlines()[0] == "# Self Hunt digest 2026-11-06"
+    assert "| 1 | " in md and "[Fix n8n workflow](https://news.ycombinator.com/item?id=1)" in md
+    assert "$1500 fixed" in md
+    assert "Sources: hn: 1" in md
+
+
+def test_c4_open_issue_refuses_any_repo_but_umesh_sugara_hunt(monkeypatch):
+    calls = []
+    monkeypatch.setattr(digest.subprocess, "run", lambda *a, **k: calls.append(a))
+    with pytest.raises(ValueError):
+        digest.open_issue("umeshsugara-ai/hunt", "t", "body")
+    assert calls == []
+    digest.open_issue("umesh-sugara/hunt", "t", "body")
+    assert calls and "umesh-sugara/hunt" in calls[0][0]
+
+
+# C5 — ledger + summary
+
+def test_c5_ledger_is_append_only_and_summary_reports_milestone(tmp_path):
+    led = ledger.Ledger(tmp_path / "ledger.jsonl")
+    led.append("lead", lead_id="x1")
+    led.append("cost", amount_inr=200, note="connects")
+    before = (tmp_path / "ledger.jsonl").read_text(encoding="utf-8")
+    led.append("revenue", amount_inr=150, lead_id="x1")
+    after = (tmp_path / "ledger.jsonl").read_text(encoding="utf-8")
+    assert after.startswith(before)
+    s = led.summary(today="2026-11-06")
+    assert (s["leads"], s["spend_inr"], s["revenue_inr"]) == (1, 200, 150)
+    assert s["milestone"] == "M2 (₹100 reached; next ₹1,000)" and s["kill_switch"] is False
+
+
+@pytest.mark.parametrize("events,today,fired", [
+    ([("cost", {"amount_inr": 1000})], "2026-11-06", True),        # cap spent, no revenue
+    ([("cost", {"amount_inr": 999})], "2026-11-06", False),
+    ([("lead", {"lead_id": "a"})], "2027-01-05", True),             # 60 days, no revenue
+    ([("lead", {"lead_id": "a"}), ("revenue", {"amount_inr": 1})], "2027-01-05", False),
+])
+def test_c5_kill_switch_fires_on_cap_or_60_days_without_revenue(tmp_path, events, today, fired):
+    led = ledger.Ledger(tmp_path / "l.jsonl", clock=lambda: "2026-11-06T07:00:00+05:30")
+    for kind, fields in events:
+        led.append(kind, **fields)
+    assert led.summary(today=today)["kill_switch"] is fired
+
+
+# C6 — trace + token cap
+
+def test_c6_each_run_appends_one_trace_line_with_source_counts(tmp_path):
+    run_daily(tmp_path, "2026-11-06", http_get=_fixture_get)
+    run_daily(tmp_path, "2026-11-07", http_get=_fixture_get)
+    lines = (tmp_path / "data" / "trace.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    t = json.loads(lines[0])
+    assert t["sources"]["hn"] == 3 and t["partial"] is False and "tokens" in t and "cost_inr" in t
+
+
+def test_c6_token_cap_stops_ranking_and_marks_partial(tmp_path):
+    res = run_daily(tmp_path, "2026-11-06", http_get=_fixture_get, token_cap=0, tokens_per_lead=1)
+    assert res.partial is True and res.leads == []
+    assert "Partial run" in res.markdown
+
+
+# C7 — GET to allowlisted hosts only; no send/login/submit code
+
+def test_c7_http_get_refuses_hosts_outside_the_allowlist():
+    with pytest.raises(net.NotAllowed):
+        net.http_get("https://www.upwork.com/nx/search/jobs")
+    with pytest.raises(net.NotAllowed):
+        net.http_get("http://hn.algolia.com/api/v1/search")  # plain http is refused too
+
+
+def test_c7_no_module_outside_net_opens_connections_and_none_posts():
+    offenders = []
+    for py in PKG.rglob("*.py"):
+        src = py.read_text(encoding="utf-8")
+        if py.name != "net.py" and re.search(r"\b(urllib|http\.client|requests|httpx|socket)\b", src):
+            offenders.append(py.name)
+        if re.search(r"method\s*=\s*['\"](POST|PUT|PATCH|DELETE)|\.post\(|smtplib", src):
+            offenders.append(py.name + ":write")
+    assert offenders == []

@@ -1,0 +1,5 @@
+[
+ {"legal": "API Terms of Service: please link back to Remote OK"},
+ {"id": "301", "company": "DataCo", "position": "Contract Python Data Engineer (ETL, Airflow)", "tags": ["python", "etl", "contract"], "description": "6-week contract building ETL pipelines and a RAG search over docs.", "url": "https://remoteok.com/remote-jobs/301", "salary_min": 60000, "salary_max": 90000, "date": "2026-11-03T08:00:00+00:00"},
+ {"id": "302", "company": "BigCorp", "position": "Senior Backend Engineer", "tags": ["go", "backend"], "description": "Full-time role on our payments team.", "url": "https://remoteok.com/remote-jobs/302", "salary_min": 150000, "salary_max": 180000, "date": "2026-11-03T09:00:00+00:00"}
+]
