@@ -108,12 +108,17 @@ async def retire_expired_runs(user_id: str, *, now: datetime | None = None) -> i
 
 
 async def auto_shortlist(user_id: str, limit: int) -> int:
-    """Continuous auto-submit: promote the best-ranked new jobs so no human shortlisting is needed."""
+    """Continuous auto-submit: top the shortlist up to `limit` with the best-ranked new jobs, so no human
+    shortlisting is needed and an idle cycle never grows the queue."""
     from hunt.jobs.models import Job
-    picks = await Job.find({"user_id": user_id, "status": "discovered"}).sort(-Job.rank_score).limit(limit).to_list()
+    collection = Job.get_motor_collection()
+    room = limit - await collection.count_documents({"user_id": user_id, "status": "shortlisted"})
+    if room <= 0:
+        return 0
+    picks = await Job.find({"user_id": user_id, "status": "discovered"}).sort(-Job.rank_score).limit(room).to_list()
     if not picks:
         return 0
-    result = await Job.get_motor_collection().update_many(
+    result = await collection.update_many(
         {"_id": {"$in": [job.id for job in picks]}, "user_id": user_id, "status": "discovered"},
         {"$set": {"status": "shortlisted"}},
     )

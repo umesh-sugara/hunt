@@ -180,12 +180,13 @@ async def _flagged_job_ids(user_id: str) -> list:
 
 
 async def _attempted_job_ids(user_id: str) -> list:
-    """Jobs whose history already blocks a new attempt (held claim or possibly submitted).
-    Excluding them up front keeps them from eating the candidate window and tailoring cost."""
+    """Jobs whose history already blocks a new attempt (held claim, possibly submitted, blacklisted or
+    already failed). Excluding them up front keeps them from eating the candidate window every cycle."""
     from beanie import PydanticObjectId
     raw = await Application.get_motor_collection().distinct("job_id", {
         "user_id": user_id,
-        "$or": [{"active_claim": True}, {"submission_certainty": {"$ne": "not_submitted"}}],
+        "$or": [{"active_claim": True}, {"submission_certainty": {"$ne": "not_submitted"}},
+                {"status": {"$in": ["blacklisted", "failed"]}}],
     })
     ids = []
     for value in raw:

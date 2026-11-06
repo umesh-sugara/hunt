@@ -499,13 +499,18 @@ async def test_retire_and_auto_shortlist_queries_without_db(monkeypatch):
     class Find:
         def sort(self,*a):return self
         def limit(self,n):
-            assert n==50;return self
+            assert n==20;return self
         async def to_list(self):return picks
     def find(condition):
         seen.append(condition);return Find()
     monkeypatch.setattr(Job,'find',find)
-    monkeypatch.setattr(Job,'get_motor_collection',lambda:SimpleNamespace(update_many=update_many))
+    async def count_documents(condition):
+        assert condition=={'user_id':'u1','status':'shortlisted'};return counts.pop(0)
+    counts=[30,50]
+    monkeypatch.setattr(Job,'get_motor_collection',lambda:SimpleNamespace(update_many=update_many,count_documents=count_documents))
     assert await scheduler.auto_shortlist('u1',50)==2
     assert seen[1]=={'user_id':'u1','status':'discovered'}
     assert seen[2][0]=={'_id':{'$in':['a','b']},'user_id':'u1','status':'discovered'}
     assert seen[2][1]=={'$set':{'status':'shortlisted'}}
+    assert await scheduler.auto_shortlist('u1',50)==0   # full shortlist: nothing promoted
+    assert len(seen)==3
