@@ -1,0 +1,12 @@
+{
+  "name": "coding",
+  "audience": "internal-tool",
+  "data_class": "synthetic",
+  "verify": { "kind": "shell", "cmd": "python -m pytest -q" },
+  "artifact": { "kind": "code", "baseline": "git" },
+  "isolation": { "reserve": [], "done": "tests-green" },
+  "personas": [
+    { "id": "umesh-operator", "lens": "single operator, 15-30 min/day, reads digest on phone via GitHub email" }
+  ],
+  "parallel": { "lanes": { "code": { "max": 2 }, "search": { "max": 1 } } }
+}

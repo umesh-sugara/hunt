@@ -1,0 +1,1 @@
+<!-- One entry per line: <ISO date> · <source> · PATTERN: what generalises · EVIDENCE: where it showed · APPLIES NEXT: where else — not a diary line, not "fixed X". The checker folds patterns into contract criteria; a line with no PATTERN gets folded into nothing. -->
