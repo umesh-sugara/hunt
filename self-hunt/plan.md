@@ -112,14 +112,28 @@ Tools:
 
 **No** browser automation against Upwork, Fiverr or LinkedIn: their terms ban it. Any login happens in Umesh's own browser.
 
-### Runtime and compute
+### Runtime and compute (decided 2026-11-06)
 
-- **Server:** Umesh's server, `git pull` this branch, docker compose (HUNT already has a compose file with a restart policy).
-- **LLM:**
-  - An **Anthropic API key with a hard monthly cap** for the unattended loop.
-  - The Pro/Max subscriptions only for interactive building, since the consumer terms restrict unattended automated use (research.md §6).
-  - Codex/ChatGPT terms are unverified. Don't depend on them until checked.
-- **Tracing:** Langfuse (self-hosted) or a JSONL trace. Every run logs tokens and cost against the ledger.
+Umesh's inputs:
+- **Budget:** ₹0 if possible; at most about ₹1,000 total initial investment. More than that is treated as a red flag.
+- **Models:** any AI API key Umesh provides, local Ollama, or other models, chosen per task.
+- **Hosting:** build and validate on this PC first. Then either run on Umesh's 24/7 **Windows server**, or use **Claude Code cloud scheduled tasks** so nothing needs a machine.
+
+Cloud scheduled tasks were checked in the official docs on 2026-11-06:
+
+| Fact | Detail | Source |
+|---|---|---|
+| Available on Pro | Pro, Max, Ultra, Team and Enterprise; created at claude.ai/code/routines or with `/schedule` | https://code.claude.com/docs/en/routines |
+| Runs with the PC off | "Requires machine on: No". Each run starts from a fresh clone of the GitHub repo, with no local files | https://code.claude.com/docs/en/scheduled-tasks |
+| Usage | Draws the same subscription usage as interactive sessions (5-hour and weekly limits), plus a daily cap on routine runs per account and 100 scheduled runs/hour | routines page |
+| Network | Default environment is "Trusted": an allowlist of package registries, GitHub and cloud SDKs. It can be set to Full or a custom allowlist. Network secrets (API keys) are stored outside the sandbox on Pro/Max | https://code.claude.com/docs/en/cloud-environments |
+
+Resulting design: **hybrid, ₹0 infrastructure**.
+- **Daily cloud routine (light):** scout + rank + draft. It reads public feeds, writes the day's digest and drafts to the repo, and opens a GitHub issue. GitHub's own notification email then reaches the personal Gmail, so no mail server or API key is needed. State lives in the repo, since each run is a fresh clone.
+- **Windows server or this PC (heavy or private):** delivery builds, the Ollama ranking fallback when subscription limits run out, and anything that needs local files.
+- **Terms:** a scheduled task is a feature Anthropic explicitly offers, so this sits within "explicitly permitted" use. Heavy 24/7 token burn on Pro would still hit usage limits, so the routine stays small: once or twice a day.
+- **Accounts:** the GitHub connection on claude.ai must be the `umesh-sugara` account, never `umeshsugara-ai`.
+- **Tracing:** a JSONL trace committed with the ledger. Every run logs tokens and cost.
 
 ## 3. Milestones
 
@@ -163,7 +177,7 @@ Only after milestone 3 holds for 2 consecutive months:
 - Consider a small team or subcontractor (the $126k/month Upwork agency in research.md §3.1 had a paid team).
 - Consider a multi-agent split only if the ledger shows the single builder is the bottleneck.
 
-**Global kill switch:** if total spend (API + tools + Connects) exceeds ₹5,000 with ₹0 revenue after 60 days, stop everything and review.
+**Global kill switch:** if total spend (API + tools + Connects) reaches ₹1,000 (Umesh's cap, 2026-11-06) with ₹0 revenue, or 60 days pass with ₹0 revenue, stop everything and review. Within the cap: the Apify Creator plan (~₹90/mo) fits; a cold-email domain and inboxes don't, and they aren't needed under option A.
 
 ## 4. Steps only a human can do
 
