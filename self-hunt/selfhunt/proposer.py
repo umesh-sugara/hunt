@@ -57,6 +57,11 @@ def _title(raw: str) -> str:
     return " ".join(words[:TITLE_WORDS])
 
 
+def _assemble(title: str, fact_texts: list[str]) -> str:
+    """The one place a draft's text is built: template + quoted title + cited facts verbatim."""
+    return " ".join([f"{HEAD}{_title(title)}{MID}", *fact_texts, TAIL])
+
+
 def _relevance(fact, why: set[str]) -> int:
     return sum(weight for kw, weight in fact.keywords if kw in why)
 
@@ -78,7 +83,7 @@ def compose(ranked: Ranked, pack: ProofPack) -> Draft | None:
         words += len(fact.text.split())
     if not used:
         return None
-    return Draft(ranked.lead.id, " ".join([head, *parts, TAIL]), tuple(used))
+    return Draft(ranked.lead.id, _assemble(ranked.lead.title, parts), tuple(used))
 
 
 def check(draft: Draft, ranked: Ranked, pack: ProofPack) -> list[str]:
@@ -93,14 +98,20 @@ def check(draft: Draft, ranked: Ranked, pack: ProofPack) -> list[str]:
     n_words = len(draft.text.split())
     if n_words > MAX_WORDS:
         problems.append(f"{n_words} words, over the {MAX_WORDS} limit")
-    allowed = " ".join([HEAD, MID, TAIL, ranked.lead.title, ranked.lead.company, ranked.lead.description,
-                        *(f.text for f in facts if f)])
+    # Allowed terms: the fixed template, the title words the draft quotes, and the cited facts.
+    # Lead description and company are untrusted feed text the draft never quotes: not allowed.
+    title = ranked.lead.title or ""
+    quoted = f"{HEAD}{_title(title)}{MID}" in draft.text
+    allowed = " ".join([HEAD, MID, TAIL, _title(title) if quoted else "", *(f.text for f in facts if f)])
     ok_nums, ok_words = _numbers(allowed), _words(allowed)
     for num in sorted(_numbers(draft.text) - ok_nums):
         problems.append(f"unsupported number {num}")
     capitalised = {_norm(p) for p in _parts(draft.text) if p[0].isupper()}
     for term in sorted(capitalised - ok_words):
         problems.append(f"unsupported term {term}")
+    if draft.fact_ids and all(facts):  # template integrity: no word outside template + title + cited facts
+        if draft.text != _assemble(title, [f.text for f in facts]):
+            problems.append("text differs from the template plus quoted title plus cited facts")
     return problems
 
 

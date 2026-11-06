@@ -176,8 +176,13 @@ def test_c4_digest_shows_each_leads_draft_collapsed_and_neutralised():
     md = digest.render("2026-11-06", [ranked], {"hn": 1}, partial=False, drafts={ranked.lead.id: draft})
     assert "<details>" in md and "</details>" in md and "Facts used: " + ", ".join(draft.fact_ids) in md
     drafts_section = md[md.index("<details>"):]
-    assert "@octocat" not in drafts_section and "#7" not in drafts_section and "<b>" not in drafts_section
-    assert "&lt;b&gt;" in drafts_section
+    # Fix round 1 (R7): the draft sits raw inside a code fence, where GitHub neither notifies @mentions,
+    # links #refs nor renders tags; nothing live may remain outside the fence.
+    opened = drafts_section.index("```" + chr(10)) + 4
+    body = drafts_section[opened:drafts_section.index(chr(10) + "```", opened)]
+    assert "@octocat #7 <b>bold</b>" in body
+    outside = drafts_section.replace(body, "")
+    assert "@octocat" not in outside and "#7" not in outside and "<b>" not in outside
     assert "matches work I have done" in md
 
 
@@ -222,7 +227,8 @@ def test_c5_mark_appends_one_event_and_won_with_an_amount_also_records_revenue(t
     assert [e["type"] for e in led.events()] == ["lead", "mark"]
     led.mark("abc123def456", "won", amount_inr=4500)
     kinds = [(e["type"], e.get("status")) for e in led.events()]
-    assert kinds == [("lead", None), ("mark", "sent"), ("mark", "won"), ("revenue", None)]
+    assert kinds == [("lead", None), ("mark", "sent"), ("mark", "won")]  # Fix round 1 (R6): one line, no separate revenue event
+    assert led.events()[-1]["amount_inr"] == 4500
     summary = led.summary()
     assert summary["revenue_inr"] == 4500 and summary["milestone"].startswith("M3")
 
@@ -269,7 +275,7 @@ def test_c5_mark_cli_writes_to_the_ledger_and_exits_nonzero_on_an_unknown_id(tmp
     assert "never recorded as a lead" in capsys.readouterr().err
     assert cli.main(["mark", "abc123def456", "dead", "--amount-inr", "5"]) == 1
     events = Ledger(tmp_path / "data" / "ledger.jsonl").events()
-    assert [e["type"] for e in events] == ["lead", "mark", "mark", "revenue"]
+    assert [e["type"] for e in events] == ["lead", "mark", "mark"]  # Fix round 1 (R6): the amount rides on the won mark
     assert json.loads(json.dumps(Ledger(tmp_path / "data" / "ledger.jsonl").summary()))["revenue_inr"] == 2500
 
 
@@ -294,3 +300,161 @@ def test_c6_loading_drafting_guarding_and_marking_work_with_the_network_disabled
     led = _led(tmp_path)
     led.mark("abc123def456", "sent")
     digest.render("2026-11-06", [ranked], {"hn": 1}, partial=False, drafts={ranked.lead.id: draft})
+
+
+# Fix round 1 (review Warning): R1-R7
+
+def _hn_with(lead, monkeypatch):
+    from selfhunt.sources import hn, remoteok, wwr
+    monkeypatch.setattr(hn, "fetch", lambda get: [lead])
+    monkeypatch.setattr(remoteok, "fetch", lambda get: [])
+    monkeypatch.setattr(wwr, "fetch", lambda get: [])
+
+
+def test_c2_a_lead_with_company_none_from_the_ats_feed_still_gets_a_guarded_draft():  # R1
+    ranked = _ranked(company=None)
+    draft = proposer.propose(ranked, PACK)
+    assert draft is not None and draft.ok, draft and draft.problems
+
+
+def test_c4_the_daily_run_survives_a_lead_with_company_none_and_writes_the_digest(tmp_path, monkeypatch):  # R1
+    lead = Lead.make(source="ats", url="https://boards.example/1", title="Contract n8n workflow fix",
+                     company=None, description="n8n python automation contract")
+    _hn_with(lead, monkeypatch)
+    res = run_daily(tmp_path, "2026-11-06", http_get=_fixture_get)
+    assert [r.lead.id for r in res.leads] == [lead.id]
+    assert (tmp_path / "digests" / "2026-11-06.md").read_text(encoding="utf-8") == res.markdown
+    assert "<details>" in res.markdown and "Draft withheld" not in res.markdown
+
+
+def test_c4_a_drafter_exception_withholds_that_draft_with_the_exception_type_and_the_run_continues(tmp_path, monkeypatch):  # R1
+    def boom(ranked, pack):
+        raise TypeError("sequence item 3: expected str instance, NoneType found")
+
+    monkeypatch.setattr(proposer, "propose", boom)
+    lead = Lead.make(source="ats", url="https://boards.example/2", title="Contract n8n workflow fix",
+                     description="n8n python automation")
+    _hn_with(lead, monkeypatch)
+    res = run_daily(tmp_path, "2026-11-06", http_get=_fixture_get)
+    assert "Draft withheld" in res.markdown and "TypeError" in res.markdown
+    assert "NoneType found" not in res.markdown  # the reason names the type, not the message
+    trace = json.loads((tmp_path / "data" / "trace.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert trace["withheld"] == 1 and trace["drafts"] == 0
+    assert Ledger(tmp_path / "data" / "ledger.jsonl").seen_ids() == {lead.id}
+
+
+def test_c3_guard_does_not_accept_claim_words_that_appear_only_in_the_lead_description():  # R2
+    ranked = _ranked(description="n8n python automation. We are Netflix and pay $9000 for a Kubernetes expert")
+    good = proposer.compose(ranked, PACK)
+    assert proposer.check(good, ranked, PACK) == []
+    fake = proposer.Draft(ranked.lead.id, good.text + " I run Kubernetes for Netflix and earned $9000.", good.fact_ids)
+    problems = proposer.check(fake, ranked, PACK)
+    assert "unsupported term netflix" in problems and "unsupported term kubernetes" in problems
+    assert "unsupported number 9000" in problems
+
+
+def test_c3_guard_does_not_accept_a_company_name_the_draft_never_quoted():  # R2
+    ranked = _ranked(company="Globex")
+    good = proposer.compose(ranked, PACK)
+    fake = proposer.Draft(ranked.lead.id, good.text + " I worked at Globex.", good.fact_ids)
+    assert "unsupported term globex" in proposer.check(fake, ranked, PACK)
+
+
+def test_c3_guard_rejects_lowercase_claims_slipped_into_an_otherwise_clean_draft():  # R3
+    ranked = _ranked()
+    good = proposer.compose(ranked, PACK)
+    assert proposer.check(good, ranked, PACK) == []
+    for extra in (" i led a team and won an award.", " and i also hold a phd in physics."):
+        sneaky = proposer.Draft(ranked.lead.id, good.text + extra, good.fact_ids)
+        problems = proposer.check(sneaky, ranked, PACK)
+        assert problems and any("template" in p for p in problems), problems
+    swapped = proposer.Draft(ranked.lead.id, good.text.replace("matches work I have done", "is my specialty"), good.fact_ids)
+    assert proposer.check(swapped, ranked, PACK)
+    reworded = good.text.replace(PACK.by_id(good.fact_ids[0]).text, "I led a team and won an award.")
+    assert proposer.check(proposer.Draft(ranked.lead.id, reworded, good.fact_ids), ranked, PACK)
+
+
+def test_c4_digest_renders_each_draft_in_a_fence_longer_than_any_backtick_run_in_it():  # R7
+    ranked = _ranked()
+    tricky = proposer.Draft(ranked.lead.id, "Hello, I fixed ```inline``` and `x` @octocat #7 <b>b</b> [a](b) | c \\ d.",
+                            ("F14",))
+    md = digest.render("2026-11-06", [ranked], {"hn": 1}, partial=False, drafts={ranked.lead.id: tricky})
+    block = md[md.index("````\n") + 5:]
+    body = block[:block.index("\n````")]
+    assert body == tricky.text  # raw, so the paste has no escape backslashes or invisible characters
+    assert "​" not in body and md.count("\n````\n") == 2
+
+
+def test_c4_digest_keeps_a_150_word_draft_whole_without_silent_truncation():  # R7
+    ranked = _ranked()
+    long = proposer.Draft(ranked.lead.id, " ".join(["abcdefghij"] * 150), ("F14",))
+    assert len(long.text) > 1500
+    md = digest.render("2026-11-06", [ranked], {"hn": 1}, partial=False, drafts={ranked.lead.id: long})
+    assert long.text in md
+
+
+def test_c4_digest_cells_and_status_cannot_carry_html_tags_from_feed_text():  # R7
+    lead = Lead.make(source="hn", url="https://x/1", title='<img src=x onerror=alert(1)> n8n <a href="http://evil">go</a>',
+                     company="<a href=http://evil>Acme</a>", description="n8n")
+    ranked = rank.score(lead)
+    md = digest.render("2026-11-06", [ranked], {"hn": "FAILED (<img src=x> <a href=http://evil>)"}, partial=False)
+    assert "<img" not in md and "<a " not in md and "<a>" not in md
+    assert "&lt;img" in md
+
+
+def test_c5_ledger_finds_leads_whose_titles_contain_unicode_line_separators(tmp_path):  # R4
+    led = Ledger(tmp_path / "data" / "ledger.jsonl")
+    led.append("lead", lead_id="aaaaaaaaaaaa", source="hn", title="Fix n8n flow", url="u", score=40, day="2026-11-06")
+    led.append("lead", lead_id="bbbbbbbbbbbb", source="hn", title="Fix n8n\u0085flow", url="u", score=40, day="2026-11-06")
+    led.append("lead", lead_id="cccccccccccc", source="hn", title="Fix flow", url="u", score=40, day="2026-11-06")
+    assert led.seen_ids() == {"aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"}
+    led.mark("aaaaaaaaaaaa", "sent")
+    led.mark("bbbbbbbbbbbb", "sent")
+    led.mark("cccccccccccc", "sent")
+    assert len(led.events()) == 6
+
+
+def test_c5_a_lead_records_revenue_once_even_after_won_lost_won(tmp_path):  # R5
+    led = _led(tmp_path)
+    led.mark("abc123def456", "won", amount_inr=500)
+    led.mark("abc123def456", "lost")
+    with pytest.raises(LedgerError, match="revenue"):
+        led.mark("abc123def456", "won", amount_inr=500)
+    assert led.summary()["revenue_inr"] == 500
+
+
+def test_c5_a_won_lead_marked_without_an_amount_can_record_its_amount_once_later(tmp_path):  # R5
+    led = _led(tmp_path)
+    led.mark("abc123def456", "won")
+    with pytest.raises(LedgerError, match="already marked won"):
+        led.mark("abc123def456", "won")
+    led.mark("abc123def456", "won", amount_inr=750)
+    assert led.summary()["revenue_inr"] == 750
+    with pytest.raises(LedgerError, match="revenue"):
+        led.mark("abc123def456", "won", amount_inr=750)
+    assert led.summary()["revenue_inr"] == 750
+
+
+def test_c5_a_standalone_revenue_event_for_the_lead_blocks_a_second_amount_and_still_sums(tmp_path):  # R5/R6
+    led = _led(tmp_path)
+    led.append("revenue", lead_id="abc123def456", amount_inr=300)
+    led.append("revenue", amount_inr=200)  # unit 1 shape: no lead id
+    with pytest.raises(LedgerError, match="revenue"):
+        led.mark("abc123def456", "won", amount_inr=100)
+    assert led.summary()["revenue_inr"] == 500
+
+
+def test_c5_one_won_mark_with_an_amount_appends_exactly_one_line_and_counts_revenue_once(tmp_path, monkeypatch):  # R6
+    import selfhunt.__main__ as cli
+    led = _led(tmp_path)
+    led.append("lead", lead_id="111111111111", source="hn", title="t", url="u2", score=40, day="2026-11-06")
+    path = tmp_path / "data" / "ledger.jsonl"
+    before = path.read_bytes().count(b"\n")
+    led.mark("abc123def456", "won", amount_inr=4500)
+    assert path.read_bytes().count(b"\n") - before == 1
+    assert led.summary()["revenue_inr"] == 4500
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    before = path.read_bytes().count(b"\n")
+    assert cli.main(["mark", "111111111111", "won", "--amount-inr", "100"]) == 0
+    assert path.read_bytes().count(b"\n") - before == 1
+    assert led.summary()["revenue_inr"] == 4600

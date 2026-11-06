@@ -39,7 +39,9 @@ class Ledger:
         if not self.path.exists():
             return []
         out = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
+        # split on the newline character only: str.splitlines() also breaks on U+2028/U+2029/U+0085,
+        # which json.dumps(ensure_ascii=False) writes raw
+        for line in self.path.read_text(encoding="utf-8").split(chr(10)):
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:  # an interrupted append; skip it rather than stop every later run
@@ -49,19 +51,24 @@ class Ledger:
         return out
 
     def mark(self, lead_id: str, status: str, amount_inr: int | None = None) -> None:
-        """Record sent/won/lost/dead for a lead. `won` with an amount also records revenue (C5)."""
+        """Record sent/won/lost/dead for a lead. `won` with an amount carries the revenue on that one mark line (C5)."""
         if status not in MARK_STATUSES:
             raise LedgerError(f"status must be one of {', '.join(MARK_STATUSES)}, not {status!r}")
         if lead_id not in self.seen_ids():
             raise LedgerError(f"lead id {lead_id} was never recorded as a lead")
         if amount_inr is not None and (status != "won" or amount_inr <= 0):
             raise LedgerError("amount applies only to won, and must be above 0")
-        latest = [e.get("status") for e in self.events() if e["type"] == "mark" and e.get("lead_id") == lead_id]
-        if latest and latest[-1] == status:
+        events = self.events()
+        has_revenue = any(e.get("lead_id") == lead_id and (e["type"] == "revenue" or (e["type"] == "mark" and e.get("amount_inr")))
+                          for e in events)
+        if amount_inr is not None and has_revenue:
+            raise LedgerError(f"lead {lead_id} already has revenue recorded; a lead records revenue once")
+        latest = [e.get("status") for e in events if e["type"] == "mark" and e.get("lead_id") == lead_id]
+        # a lead marked won without an amount may add its amount once (checked above), so won -> won is open then
+        if latest and latest[-1] == status and not (status == "won" and amount_inr):
             raise LedgerError(f"lead {lead_id} is already marked {status}")
+        # one append: the amount rides on the won mark and summary() counts it from there, exactly once
         self.append("mark", lead_id=lead_id, status=status, **({"amount_inr": amount_inr} if amount_inr else {}))
-        if status == "won" and amount_inr:
-            self.append("revenue", lead_id=lead_id, amount_inr=amount_inr)
 
     def seen_ids(self) -> set[str]:
         return {e["lead_id"] for e in self.events() if e["type"] == "lead" and "lead_id" in e}
@@ -72,7 +79,7 @@ class Ledger:
     def summary(self, today: str | None = None) -> dict:
         ev = self.events()
         spend = sum(e.get("amount_inr", 0) for e in ev if e["type"] == "cost")
-        revenue = sum(e.get("amount_inr", 0) for e in ev if e["type"] == "revenue")
+        revenue = sum(e.get("amount_inr", 0) for e in ev if e["type"] == "revenue")             + sum(e.get("amount_inr", 0) for e in ev if e["type"] == "mark" and e.get("status") == "won")
         today_d = date.fromisoformat(today) if today else date.today()
         first = min((date.fromisoformat(e["ts"][:10]) for e in ev), default=today_d)
         days = (today_d - first).days

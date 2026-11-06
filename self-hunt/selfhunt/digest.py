@@ -2,6 +2,7 @@
 email carries it to Umesh's personal Gmail. Nothing here sends to a platform or a person."""
 from __future__ import annotations
 
+import re
 import subprocess
 
 from selfhunt.models import Ranked
@@ -16,7 +17,7 @@ _ZWSP = "\u200b"
 def _cell(text: str, limit: int = 300) -> str:
     """Feed text is untrusted: keep it on one line, keep it from breaking the table or link markup,
     and stop @mentions and #refs from notifying people or cross-linking issues on GitHub."""
-    text = " ".join((text or "").split())[:limit]
+    text = _html_safe(" ".join((text or "").split())[:limit])  # no <a>/<img> from feed text
     for ch in "\\|[]()":
         text = text.replace(ch, "\\" + ch)
     return text.replace("@", "@" + _ZWSP).replace("#", "#" + _ZWSP)
@@ -32,7 +33,7 @@ def _url(url: str) -> str | None:
 
 
 def _status(value: object) -> str:
-    text = " ".join(str(value).split())[:200]
+    text = _html_safe(" ".join(str(value).split())[:200])
     return text.replace("@", "@" + _ZWSP).replace("#", "#" + _ZWSP)
 
 
@@ -52,6 +53,11 @@ def _html_safe(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _fence(text: str) -> str:
+    """A backtick fence longer than any backtick run inside the text, so the text cannot close it."""
+    return "`" * max(3, max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+
+
 def _drafts(ranked: list[Ranked], drafts: dict[str, Draft]) -> list[str]:
     """One collapsed block per lead. A draft that failed the guard is withheld with its reason (C4)."""
     lines = ["Drafts (they cite proof-pack facts only; edit before you send):", ""]
@@ -60,9 +66,10 @@ def _drafts(ranked: list[Ranked], drafts: dict[str, Draft]) -> list[str]:
         if draft is None:
             continue
         if draft.ok:
-            body = [_html_safe(_cell(draft.text, 1500)), "", f"Facts used: {', '.join(draft.fact_ids)}"]
+            fence = _fence(draft.text)  # a code block: pasted raw, so no escape backslashes or invisible characters
+            body = [fence, draft.text, fence, "", f"Facts used: {', '.join(draft.fact_ids)}"]
         else:
-            why = _html_safe(_cell("; ".join(draft.problems), 400))
+            why = _cell("; ".join(draft.problems), 400)
             body = [f"Draft withheld: failed the proof-pack guard ({why})."]
         lines += [f"<details><summary>Draft {i} · <code>{r.lead.id}</code></summary>", "", *body, "", "</details>", ""]
     return lines if len(lines) > 2 else []

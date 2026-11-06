@@ -15,6 +15,14 @@ from selfhunt.sources import SourceSkipped, ats, hn, remoteok, wwr
 DEFAULT_TOKEN_CAP = 200_000
 
 
+def _draft(ranked: Ranked, pack: proofpack.ProofPack) -> proposer.Draft | None:
+    """One lead's draft; any drafter exception becomes a withheld draft instead of killing the run."""
+    try:
+        return proposer.propose(ranked, pack)
+    except Exception as exc:
+        return proposer.Draft(ranked.lead.id, "", (), (f"drafter raised {type(exc).__name__}",))
+
+
 @dataclass
 class Result:
     leads: list[Ranked]
@@ -53,7 +61,7 @@ def run_daily(root: Path, day: str, *, http_get: Callable[[str], str] = net.http
         ranked, partial = exc.partial, True
 
     pack = proofpack.default_pack()
-    drafts = {r.lead.id: d for r in ranked if (d := proposer.propose(r, pack)) is not None}
+    drafts = {r.lead.id: d for r in ranked if (d := _draft(r, pack)) is not None}
     md = digest.render(day, ranked, status, partial=partial, drafts=drafts)
     out = root / "digests" / f"{day}.md"
     out.parent.mkdir(parents=True, exist_ok=True)
