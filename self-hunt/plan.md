@@ -21,7 +21,7 @@ Autonomy grows only where the terms allow it and the numbers prove it.
 | B. Partial autonomy, after a dated rule | Send cold email **only** from a separate domain, under the compliance rules in research.md §4, under daily caps, with a kill switch. Platform messages stay manual | Domain or reputation burn; legal exposure if rules slip |
 | C. Full autonomy | Agent also bids and messages on platforms | **Breaks Upwork, Fiverr and LinkedIn terms**, so the account gets banned. Not offered |
 
-Until Umesh records a new dated rule, the plan runs **Option A**.
+**Decided 2026-11-06 by Umesh: Option A.** The agent finds, ranks, drafts, builds and tests; Umesh sends every outward message himself. Option B needs a new dated decision.
 
 ## 2. Architecture, using the 4-layer agentic standard
 
