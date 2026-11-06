@@ -119,9 +119,9 @@ def test_c2_draft_is_at_most_150_words_and_lists_the_fact_ids_it_used():
 
 def test_c2_draft_is_deterministic_and_uses_the_facts_that_match_the_lead():
     a, b = proposer.compose(_ranked(), PACK), proposer.compose(_ranked(), PACK)
-    assert a == b and "F14" in a.fact_ids  # the n8n skill line
+    assert a == b and "F9" in a.fact_ids  # the n8n skill line
     graph = proposer.compose(_ranked("LangGraph agent build", "langgraph human-in-the-loop agent"), PACK)
-    assert "F5" in graph.fact_ids or "F13" in graph.fact_ids
+    assert "F8" in graph.fact_ids  # ProspectForge LangGraph line
     assert graph.fact_ids != a.fact_ids
 
 
@@ -188,7 +188,7 @@ def test_c4_digest_shows_each_leads_draft_collapsed_and_neutralised():
 
 def test_c4_a_draft_that_fails_the_guard_is_withheld_with_the_reason_and_never_shown():
     ranked = _ranked()
-    bad = proposer.Draft(ranked.lead.id, "I saved $5M at Netflix.", ("F6",),
+    bad = proposer.Draft(ranked.lead.id, "I saved $5M at Netflix.", ("F1",),
                          ("unsupported term netflix", "unsupported number 5m"))
     md = digest.render("2026-11-06", [ranked], {"hn": 1}, partial=False, drafts={ranked.lead.id: bad})
     assert "Draft withheld" in md and "unsupported term netflix" in md
@@ -377,7 +377,7 @@ def test_c3_guard_rejects_lowercase_claims_slipped_into_an_otherwise_clean_draft
 def test_c4_digest_renders_each_draft_in_a_fence_longer_than_any_backtick_run_in_it():  # R7
     ranked = _ranked()
     tricky = proposer.Draft(ranked.lead.id, "Hello, I fixed ```inline``` and `x` @octocat #7 <b>b</b> [a](b) | c \\ d.",
-                            ("F14",))
+                            ("F9",))
     md = digest.render("2026-11-06", [ranked], {"hn": 1}, partial=False, drafts={ranked.lead.id: tricky})
     block = md[md.index("````\n") + 5:]
     body = block[:block.index("\n````")]
@@ -387,7 +387,7 @@ def test_c4_digest_renders_each_draft_in_a_fence_longer_than_any_backtick_run_in
 
 def test_c4_digest_keeps_a_150_word_draft_whole_without_silent_truncation():  # R7
     ranked = _ranked()
-    long = proposer.Draft(ranked.lead.id, " ".join(["abcdefghij"] * 150), ("F14",))
+    long = proposer.Draft(ranked.lead.id, " ".join(["abcdefghij"] * 150), ("F9",))
     assert len(long.text) > 1500
     md = digest.render("2026-11-06", [ranked], {"hn": 1}, partial=False, drafts={ranked.lead.id: long})
     assert long.text in md

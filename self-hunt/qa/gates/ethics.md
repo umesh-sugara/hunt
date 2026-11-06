@@ -11,7 +11,7 @@ Rule of thumb from Umesh: nothing illegal, nobody harmed, help and support the c
 
 ## E2 Honesty in claims
 - Every claim about Umesh's experience comes from the proof pack (`skills/proof-pack/SKILL.md`) and passes the claim guard (`selfhunt/proposer.py`). No invented clients, numbers, reviews or portfolio items.
-- No Vidysea code, data, client names or internal numbers in any deliverable or sample. Proof-pack facts F1–F5 that derive from Vidysea stay pending Umesh's keep/cut decision.
+- No Vidysea code, data, client names or internal numbers in any deliverable or sample. The proof pack holds no Vidysea facts (removed 2026-11-06, Umesh: hunt is fully separate from Vidysea).
 - AI assistance is disclosed in one line in every proposal and statement of work, for example: "I build with AI coding tools and personally review and test every deliverable." Umesh is accountable for the final work.
 - No guarantees of outcomes the work cannot control (revenue, rankings).
 
