@@ -1,6 +1,6 @@
 # Intent — Self Hunt
 
-**Originator:** Umesh (via the hunt session) · **Date:** 2026-11-06 · **Status:** draft (awaiting approval; gate questions in `qa/gates/plan-questions.md`)
+**Originator:** Umesh (via the hunt session) · **Date:** 2026-11-06 · **Status:** approved 2026-11-06
 
 ## Problem
 Umesh wants side income from paid online work without spending his evenings hunting for it. In his words: an always-on agentic AI freelancer that "finds paid online work, does it and earns money", moving ₹1 → ₹100 → ₹1,000 → scale, towards the ai-income north star of ₹2L/month.

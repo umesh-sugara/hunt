@@ -1,6 +1,6 @@
 # Plan — Self Hunt (build plan)
 
-**Spec:** docs/spec.md (draft 2026-11-06) · **Status:** draft
+**Spec:** docs/spec.md (approved 2026-11-06) · **Status:** approved 2026-11-06
 The strategy (milestones, experiments, risks) is in `../plan.md`. This file is the build order only.
 
 ## Units (in order)

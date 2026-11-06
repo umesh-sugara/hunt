@@ -1,6 +1,6 @@
 # Spec — Self Hunt
 
-**Intent:** docs/intent.md (draft 2026-11-06) · **Status:** draft
+**Intent:** docs/intent.md (approved 2026-11-06) · **Status:** approved 2026-11-06
 **Audience:** internal-tool (one operator). There are no app screens; the "screens" are a GitHub issue, markdown files in the repo, and the platforms' own UIs, which Umesh drives by hand.
 
 ## Requirements

@@ -14,3 +14,5 @@ Opened: 2026-11-06 · Blocks: every unit in docs/plan.md · Answer format: "acce
 | Q8 | Full interactive grill (15–25 questions, one at a time) before approval, or accept this batch? | Accept this batch; a grill can be run later with `/grill "self hunt"`. |
 
 Then approve the three plan docs (docs/intent.md, docs/spec.md, docs/plan.md); approvals are recorded in `qa/gates/plan-approved.md`.
+
+Answered: 2026-11-06 — Q1–Q8 all recommended defaults — Umesh in chat ("Accept all defaults")
