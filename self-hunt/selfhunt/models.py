@@ -6,13 +6,14 @@ import html
 import re
 from dataclasses import dataclass, field
 
-_AMOUNT = r"(\d[\d,]*(?:\.\d+)?)\s*([kmb])?\b"
+_AMOUNT = r"(\d[\d,]*(?:\.\d+)?)\s*(million|billion|[kmb])?\b"
 _BUDGET = re.compile(
     rf"\$\s?{_AMOUNT}(?:\s*(?:-|\u2013|to)\s*\$?\s?{_AMOUNT})?"
     r"\s*(/\s*h(?:ou)?r?\b|per\s+hour\b|an\s+hour\b|hourly\b)?",
     re.IGNORECASE,
 )
-_SCALE = {"k": 1_000, "m": 1_000_000, "b": 1_000_000_000}
+_SCALE = {"k": 1_000, "m": 1_000_000, "b": 1_000_000_000, "million": 1_000_000, "billion": 1_000_000_000}
+_FUNDING = {"m", "b", "million", "billion"}
 
 
 SALARY_MIN_USD = 20_000
@@ -24,7 +25,7 @@ def parse_budget(text: str) -> tuple[int | None, str | None]:
     A non-hourly amount of SALARY_MIN_USD or more is an annual salary, not a gig budget."""
     for m in _BUDGET.finditer(text or ""):
         low, low_scale, high, high_scale, hourly = m.groups()
-        if (low_scale or "").lower() in ("m", "b"):
+        if {(low_scale or "").lower(), (high_scale or "").lower()} & _FUNDING:
             continue
         raw, scale = (high, high_scale or low_scale) if high else (low, low_scale)
         amount = float(raw.replace(",", "")) * _SCALE.get((scale or "").lower(), 1)

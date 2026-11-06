@@ -21,8 +21,23 @@ def _cell(text: str) -> str:
     return text.replace("@", "@" + _ZWSP).replace("#", "#" + _ZWSP)
 
 
-def _url(url: str) -> str:
-    return url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+def _url(url: str) -> str | None:
+    """Percent-encode everything that could break the link or the table row; None for non-web schemes."""
+    if not url.lower().startswith(("https://", "http://")):
+        return None
+    safe = set(":/?&=%#~.-_+,;!*'@$")  # only net.py may name the network library (C7 scan)
+    return "".join(ch if (ch.isascii() and ch.isalnum()) or ch in safe
+                   else "".join(f"%{b:02X}" for b in ch.encode("utf-8")) for ch in url)
+
+
+def _status(value: object) -> str:
+    text = " ".join(str(value).split())[:200]
+    return text.replace("@", "@" + _ZWSP).replace("#", "#" + _ZWSP)
+
+
+def _link(r: Ranked) -> str:
+    url = _url(r.lead.url)
+    return f"[{_cell(r.lead.title)}]({url})" if url else _cell(r.lead.title)
 
 
 def _budget(r: Ranked) -> str:
@@ -44,13 +59,13 @@ def render(day: str, ranked: list[Ranked], sources: dict[str, object], *, partia
         for i, r in enumerate(ranked, 1):
             who = f" — {_cell(r.lead.company)}" if r.lead.company else ""
             lines.append(
-                f"| {i} | {r.score} | [{_cell(r.lead.title)}]({_url(r.lead.url)}){who} | {r.lead.source} | "
+                f"| {i} | {r.score} | {_link(r)}{who} | {r.lead.source} | "
                 f"{_budget(r)} | {_cell(', '.join(r.why)) or '—'} | {_cell(', '.join(r.red_flags)) or '—'} |"
             )
         lines += ["", "Tick the ones to send (you send them yourself on the platform):", ""]
-        lines += [f"- [ ] #{i} `{r.lead.id}` {_cell(r.lead.title)}" for i, r in enumerate(ranked, 1)]
+        lines += [f"- [ ] {i}. `{r.lead.id}` {_cell(r.lead.title)}" for i, r in enumerate(ranked, 1)]
         lines.append("")
-    status = " · ".join(f"{name}: {' '.join(str(value).split())[:200]}" for name, value in sources.items())
+    status = " · ".join(f"{name}: {_status(value)}" for name, value in sources.items())
     lines += [f"Sources: {status}", "", "_Option A: nothing was sent. Every send is yours._", ""]
     return "\n".join(lines)
 

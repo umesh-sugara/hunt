@@ -22,7 +22,10 @@ class Ledger:
 
     def append(self, kind: str, **fields) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        glued = self.path.exists() and self.path.stat().st_size and not self.path.read_bytes().endswith(b"\n")
         with self.path.open("a", encoding="utf-8") as fh:  # append mode only: history is never rewritten
+            if glued:  # the previous append was interrupted mid-line
+                fh.write("\n")
             fh.write(json.dumps({"ts": self.clock(), "type": kind, **fields}, ensure_ascii=False) + "\n")
 
     def events(self) -> list[dict]:
@@ -31,9 +34,11 @@ class Ledger:
         out = []
         for line in self.path.read_text(encoding="utf-8").splitlines():
             try:
-                out.append(json.loads(line))
+                event = json.loads(line)
             except json.JSONDecodeError:  # an interrupted append; skip it rather than stop every later run
                 continue
+            if isinstance(event, dict) and "type" in event:
+                out.append(event)
         return out
 
     def seen_ids(self) -> set[str]:

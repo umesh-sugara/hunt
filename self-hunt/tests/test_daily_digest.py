@@ -113,6 +113,8 @@ def test_c2_filters_drop_edtech_low_budget_fulltime_and_seen():
     ("$50/h", 50, "hourly"),
     ("raised $20M", None, None),
     ("$1.5M funding; $60/hr", 60, "hourly"),
+    ("$5 million raised", None, None),
+    ("$5-10M round", None, None),
 ])
 def test_c2_budget_parser_reads_what_posters_actually_write(text, amount, kind):
     assert filters.parse_budget(text) == (amount, kind)
@@ -248,6 +250,25 @@ def test_c4_digest_neutralises_mentions_refs_and_link_breakers_from_feed_text():
     assert "@alice" not in md and "@corp" not in md and "#12" not in md
     assert "(evil)" not in md.replace("\\(evil\\)", "") and "id=1%20%28x%29" in md
     assert "boom line2" in md
+
+
+def test_c4_urls_status_and_checklist_cannot_inject_rows_mentions_or_issue_refs():
+    # re-review 2026-11-06: F1 url with | and newline, F2 status line mentions, F3 literal #1 checklist refs
+    bad = Lead.make(source="remoteok", url="https://x.com/a|b\n| fake | row |", title="Contract n8n", description="n8n")
+    js = Lead.make(source="remoteok", url="javascript:alert(1)", title="Contract RAG", description="rag")
+    md = digest.render("2026-11-06", rank.rank([bad, js]), {"hn": "FAILED (@octocat #3)"}, partial=False)
+    assert "| fake | row |" not in md and "%7C" in md
+    assert "](javascript" not in md
+    assert "@octocat" not in md and "#3" not in md
+    assert "- [ ] #1" not in md
+
+
+def test_c5_append_after_an_interrupted_line_and_non_dict_lines_lose_nothing(tmp_path):
+    path = tmp_path / "l.jsonl"
+    path.write_text('123\n{"ts": "2026-11-06T07:00:00+05:30", "type": "le', encoding="utf-8")
+    led = ledger.Ledger(path, clock=lambda: "2026-11-06T07:01:00+05:30")
+    led.append("lead", lead_id="b")
+    assert led.seen_ids() == {"b"}
 
 
 # C6 — trace + token cap
