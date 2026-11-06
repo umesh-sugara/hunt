@@ -1,4 +1,6 @@
-"""The only module that opens connections: HTTPS GET to an allowlist of public feeds (C7)."""
+"""The only module that opens connections: HTTPS GET to an allowlist of public feeds (C7).
+One stated exception: the opt-in `--with-ats` source (sources/ats.py) reuses HUNT's board readers,
+which fetch with HUNT's own GET-only client; it is off by default and never runs in tests."""
 from __future__ import annotations
 
 import urllib.request
