@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from selfhunt import digest
-from selfhunt.ledger import Ledger
+from selfhunt.ledger import MARK_STATUSES, Ledger, LedgerError
 from selfhunt.pipeline import run_daily
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -27,7 +27,20 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--with-ats", action="store_true", help="also read HUNT's ATS boards (needs the backend)")
     d.add_argument("--open-issue", action="store_true", help=f"open the digest as an issue in {digest.ISSUE_REPO}")
     sub.add_parser("summary", help="milestone, spend, revenue and kill-switch state")
+    m = sub.add_parser("mark", help="record that you sent a draft, or how the lead ended")
+    m.add_argument("lead_id")
+    m.add_argument("status", choices=MARK_STATUSES)
+    m.add_argument("--amount-inr", type=int, help="with `won`: the amount received, recorded as revenue")
     args = p.parse_args(argv)
+
+    if args.cmd == "mark":
+        try:
+            Ledger(ROOT / "data" / "ledger.jsonl").mark(args.lead_id, args.status, args.amount_inr)
+        except LedgerError as exc:
+            print(f"selfhunt mark: {exc}", file=sys.stderr)
+            return 1
+        print(f"marked {args.lead_id} {args.status}")
+        return 0
 
     if args.cmd == "daily":
         res = run_daily(ROOT, args.date, top_n=args.top, with_ats=args.with_ats)

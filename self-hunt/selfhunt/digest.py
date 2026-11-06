@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 
 from selfhunt.models import Ranked
+from selfhunt.proposer import Draft
 
 ISSUE_REPO = "umesh-sugara/hunt"  # never umeshsugara-ai (Vidysea-linked)
 
@@ -12,10 +13,10 @@ ISSUE_REPO = "umesh-sugara/hunt"  # never umeshsugara-ai (Vidysea-linked)
 _ZWSP = "\u200b"
 
 
-def _cell(text: str) -> str:
+def _cell(text: str, limit: int = 300) -> str:
     """Feed text is untrusted: keep it on one line, keep it from breaking the table or link markup,
     and stop @mentions and #refs from notifying people or cross-linking issues on GitHub."""
-    text = " ".join((text or "").split())[:300]
+    text = " ".join((text or "").split())[:limit]
     for ch in "\\|[]()":
         text = text.replace(ch, "\\" + ch)
     return text.replace("@", "@" + _ZWSP).replace("#", "#" + _ZWSP)
@@ -47,7 +48,28 @@ def _budget(r: Ranked) -> str:
     return f"${lead.budget_usd}/h" if lead.budget_kind == "hourly" else f"${lead.budget_usd} fixed"
 
 
-def render(day: str, ranked: list[Ranked], sources: dict[str, object], *, partial: bool) -> str:
+def _html_safe(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _drafts(ranked: list[Ranked], drafts: dict[str, Draft]) -> list[str]:
+    """One collapsed block per lead. A draft that failed the guard is withheld with its reason (C4)."""
+    lines = ["Drafts (they cite proof-pack facts only; edit before you send):", ""]
+    for i, r in enumerate(ranked, 1):
+        draft = drafts.get(r.lead.id)
+        if draft is None:
+            continue
+        if draft.ok:
+            body = [_html_safe(_cell(draft.text, 1500)), "", f"Facts used: {', '.join(draft.fact_ids)}"]
+        else:
+            why = _html_safe(_cell("; ".join(draft.problems), 400))
+            body = [f"Draft withheld: failed the proof-pack guard ({why})."]
+        lines += [f"<details><summary>Draft {i} · <code>{r.lead.id}</code></summary>", "", *body, "", "</details>", ""]
+    return lines if len(lines) > 2 else []
+
+
+def render(day: str, ranked: list[Ranked], sources: dict[str, object], *, partial: bool,
+           drafts: dict[str, Draft] | None = None) -> str:
     lines = [f"# Self Hunt digest {day}", ""]
     if partial:
         lines += ["> **Partial run:** the token cap was reached; only the leads scored before it are listed.", ""]
@@ -65,6 +87,7 @@ def render(day: str, ranked: list[Ranked], sources: dict[str, object], *, partia
         lines += ["", "Tick the ones to send (you send them yourself on the platform):", ""]
         lines += [f"- [ ] {i}. `{r.lead.id}` {_cell(r.lead.title)}" for i, r in enumerate(ranked, 1)]
         lines.append("")
+        lines += _drafts(ranked, drafts or {})
     status = " · ".join(f"{name}: {_status(value)}" for name, value in sources.items())
     lines += [f"Sources: {status}", "", "_Option A: nothing was sent. Every send is yours._", ""]
     return "\n".join(lines)

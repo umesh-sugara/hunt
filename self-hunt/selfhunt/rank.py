@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import re
 
+from selfhunt import proofpack
 from selfhunt.models import Lead, Ranked
 
-# Skills Umesh can truthfully claim (master resume / portfolio); weights are fit, not seniority.
-PROOF_PACK = {
-    "n8n": 20, "zapier": 20, "make.com": 15, "apify": 20, "llm": 15, "rag": 15, "langgraph": 15,
-    "chatbot": 15, "scraping": 15, "scraper": 15, "scrape": 15, "etl": 15, "data pipeline": 15,
-    "langchain": 10, "agent": 10, "automation": 10, "workflow": 10, "python": 10, "playwright": 10,
-    "airflow": 10, "fastapi": 10, "mongodb": 10, "openai": 10, "claude": 10, "pipeline": 5, "ai": 5,
-}
+# Skills Umesh can truthfully claim: read from skills/proof-pack/SKILL.md, each keyword backed by a
+# cited resume line; weights are fit, not seniority.
+PROOF_PACK = proofpack.default_pack().keywords
 RED_FLAGS = {
     "unpaid": r"\bunpaid\b", "test task": r"\btest task\b", "equity only": r"\bequity\b",
     "free trial work": r"\bfree trial\b", "rush": r"\b(asap|urgent)\b",
 }
-_KW = {k: re.compile(rf"(?<![\w.]){re.escape(k)}(?![\w])", re.IGNORECASE) for k in PROOF_PACK}
+
+
+def _patterns(keywords: dict[str, int]) -> dict[str, re.Pattern]:
+    return {k: re.compile(rf"(?<![\w.]){re.escape(k)}(?![\w])", re.IGNORECASE) for k in keywords}
+
+
+_KW = _patterns(PROOF_PACK)
 _FLAGS = {k: re.compile(p, re.IGNORECASE) for k, p in RED_FLAGS.items()}
 
 
@@ -37,11 +40,12 @@ class TokenBudget:
         self.used += tokens
 
 
-def score(lead: Lead) -> Ranked:
+def score(lead: Lead, pack: proofpack.ProofPack | None = None) -> Ranked:
+    keywords, patterns = (PROOF_PACK, _KW) if pack is None else (pack.keywords, _patterns(pack.keywords))
     text = f"{lead.title}\n{lead.description}\n{' '.join(lead.tags)}"
-    why = [k for k, rx in _KW.items() if rx.search(text)]
+    why = [k for k, rx in patterns.items() if rx.search(text)]
     flags = [k for k, rx in _FLAGS.items() if rx.search(text)]
-    raw = sum(PROOF_PACK[k] for k in why) - 10 * len(flags)
+    raw = sum(keywords[k] for k in why) - 10 * len(flags)
     if lead.budget_usd is None:
         flags.append("no budget stated")  # shown, not penalised: most good HN posts omit it
     return Ranked(lead, max(0, min(100, raw)), why, flags)

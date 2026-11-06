@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from selfhunt import digest, filters, net, rank
+from selfhunt import digest, filters, net, proofpack, proposer, rank
 from selfhunt.ledger import Ledger
 from selfhunt.models import Ranked
 from selfhunt.sources import SourceSkipped, ats, hn, remoteok, wwr
@@ -52,7 +52,9 @@ def run_daily(root: Path, day: str, *, http_get: Callable[[str], str] = net.http
     except rank.BudgetExceeded as exc:
         ranked, partial = exc.partial, True
 
-    md = digest.render(day, ranked, status, partial=partial)
+    pack = proofpack.default_pack()
+    drafts = {r.lead.id: d for r in ranked if (d := proposer.propose(r, pack)) is not None}
+    md = digest.render(day, ranked, status, partial=partial, drafts=drafts)
     out = root / "digests" / f"{day}.md"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(md, encoding="utf-8")  # digest first: a crash here leaves no lead marked seen but unshown
@@ -65,6 +67,7 @@ def run_daily(root: Path, day: str, *, http_get: Callable[[str], str] = net.http
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "day": day, "sources": status,
         "fetched": len(fetched), "kept": len(kept), "dropped": len(dropped), "reported": len(ranked),
         "tokens": budget.used, "cost_inr": 0, "partial": partial,
+        "drafts": sum(d.ok for d in drafts.values()), "withheld": sum(not d.ok for d in drafts.values()),
     }
     (root / "data").mkdir(parents=True, exist_ok=True)  # a zero-lead run has written no ledger line yet
     with (root / "data" / "trace.jsonl").open("a", encoding="utf-8") as fh:

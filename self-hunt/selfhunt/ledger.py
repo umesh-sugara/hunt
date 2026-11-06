@@ -16,6 +16,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+MARK_STATUSES = ("sent", "won", "lost", "dead")
+
+
+class LedgerError(ValueError):
+    """A ledger write the rules refuse (unknown lead, bad status, bad amount, repeated status)."""
+
+
 class Ledger:
     def __init__(self, path: Path, clock: Callable[[], str] = _now):
         self.path, self.clock = Path(path), clock
@@ -40,6 +47,21 @@ class Ledger:
             if isinstance(event, dict) and "type" in event:
                 out.append(event)
         return out
+
+    def mark(self, lead_id: str, status: str, amount_inr: int | None = None) -> None:
+        """Record sent/won/lost/dead for a lead. `won` with an amount also records revenue (C5)."""
+        if status not in MARK_STATUSES:
+            raise LedgerError(f"status must be one of {', '.join(MARK_STATUSES)}, not {status!r}")
+        if lead_id not in self.seen_ids():
+            raise LedgerError(f"lead id {lead_id} was never recorded as a lead")
+        if amount_inr is not None and (status != "won" or amount_inr <= 0):
+            raise LedgerError("amount applies only to won, and must be above 0")
+        latest = [e.get("status") for e in self.events() if e["type"] == "mark" and e.get("lead_id") == lead_id]
+        if latest and latest[-1] == status:
+            raise LedgerError(f"lead {lead_id} is already marked {status}")
+        self.append("mark", lead_id=lead_id, status=status, **({"amount_inr": amount_inr} if amount_inr else {}))
+        if status == "won" and amount_inr:
+            self.append("revenue", lead_id=lead_id, amount_inr=amount_inr)
 
     def seen_ids(self) -> set[str]:
         return {e["lead_id"] for e in self.events() if e["type"] == "lead" and "lead_id" in e}
