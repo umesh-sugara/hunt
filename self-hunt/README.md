@@ -33,7 +33,7 @@ python -m pytest -q tests                # offline tests, no network
 **Windows Task Scheduler fallback** (use if the cloud routine hits usage or network limits). Run once in PowerShell, adjusting the clone path:
 
 ```powershell
-schtasks /Create /SC DAILY /ST 07:00 /TN "SelfHuntDaily" /TR "cmd /c cd /d C:\path	o\hunt\self-hunt && python -m selfhunt daily --open-issue"
+schtasks /Create /SC DAILY /ST 07:00 /TN "SelfHuntDaily" /TR "cmd /c cd /d C:\path\to\hunt\self-hunt && python -m selfhunt daily --open-issue"
 ```
 
 Task Scheduler uses the PC's local time; set it to 07:00 IST or adjust `/ST`. Before the first scheduled run, do one manual `python -m selfhunt daily` to confirm the digest looks right.
