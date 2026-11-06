@@ -169,7 +169,7 @@ async def test_daily_execution_without_db(monkeypatch,scenario):
     if scenario=='heartbeat_lost': monkeypatch.setattr(asyncio,'sleep',fast_sleep)
     async def user_get(identity): return user
     monkeypatch.setattr(User,'get',user_get)
-    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True,daily_per_source_limit=2000))
+    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True,daily_per_source_limit=2000,daily_continuous=False,daily_cycle_timeout_seconds=900))
     async def update(run,fields,**kwargs):
         writes.append(dict(fields))
         return not ((scenario=='lease_lost' and fields.get('phase')=='preparation') or (scenario=='heartbeat_lost' and heartbeat_ready and not fields))
@@ -227,7 +227,7 @@ async def test_daily_worker_disabled_and_fair_without_db(monkeypatch):
     from hunt.submit.safety import scheduler as worker
     from hunt.auth.models import User,UserSettings
     from hunt import config
-    settings=SimpleNamespace(daily_worker_enabled=False,daily_poll_seconds=5)
+    settings=SimpleNamespace(daily_worker_enabled=False,daily_poll_seconds=5,daily_continuous=False)
     monkeypatch.setattr(config,'get_settings',lambda:settings)
     calls=[]
     def find(condition):
@@ -384,7 +384,7 @@ async def test_daily_preprovider_recovery_without_db(monkeypatch,scenario):
         return SimpleNamespace(modified_count=int(scenario!='race'))
     async def get_run(identity):return SimpleNamespace(token=writes[-1]['token'],schedule_revision=2)
     monkeypatch.setattr(User,'get',get_user)
-    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True,daily_per_source_limit=2000))
+    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_worker_enabled=True,daily_per_source_limit=2000,daily_continuous=False,daily_cycle_timeout_seconds=900))
     monkeypatch.setattr(DailyRun,'find_one',find)
     monkeypatch.setattr(DailyRun,'get_motor_collection',lambda:SimpleNamespace(update_one=update))
     monkeypatch.setattr(DailyRun,'get',get_run)
@@ -440,3 +440,72 @@ async def test_daily_recovery_race_real_mongo(app,monkeypatch):
     monkeypatch.setattr(DailyRun,'find_one',original_find)
     await DailyRun.get_motor_collection().update_one({'_id':old.id},{'$set':{'phase':'preparation','lease_expires_at':now-timedelta(seconds=1)}})
     assert await scheduler.recover_daily_run(user,date,now=now) is None
+
+
+
+def test_cycle_key_daily_vs_continuous_without_db():
+    from hunt.submit.safety.scheduler import cycle_key
+    local=datetime(2026,11,6,14,7,tzinfo=timezone.utc)
+    assert cycle_key(local,False)=='2026-11-06'
+    assert cycle_key(local,True)=='2026-11-06T14:07'
+
+
+@pytest.mark.asyncio
+async def test_continuous_worker_retires_expired_and_claims_minute_cycles_without_db(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from hunt.submit.safety import scheduler as worker
+    from hunt.auth.models import User,UserSettings
+    from hunt import config
+    settings=SimpleNamespace(daily_worker_enabled=True,daily_poll_seconds=5,daily_continuous=True)
+    monkeypatch.setattr(config,'get_settings',lambda:settings)
+    class Query:
+        async def to_list(self):
+            # The daily hour is still in the future: continuous mode ignores it.
+            return [SimpleNamespace(id='u1',settings=UserSettings(daily_enabled=True,daily_hour_ist=23,daily_minute_ist=59))]
+    monkeypatch.setattr(User,'find',lambda condition:Query())
+    calls=[]
+    async def retire(user_id,**kwargs):calls.append(('retire',user_id))
+    async def recover(*args,**kwargs):raise AssertionError('continuous mode never replays a cycle')
+    async def claim(owner,key,revision):
+        calls.append(('claim',owner,len(key)))
+        return SimpleNamespace(id='run')
+    stop=asyncio.Event()
+    async def execute(user,run):
+        calls.append(('execute',user.id));stop.set()
+    monkeypatch.setattr(worker,'retire_expired_runs',retire)
+    monkeypatch.setattr(worker,'recover_daily_run',recover)
+    monkeypatch.setattr(worker,'claim_daily_run',claim)
+    monkeypatch.setattr(worker,'execute_daily_run',execute)
+    await worker.daily_worker(stop)
+    assert calls==[('retire','u1'),('claim','u1',len('2026-11-06T14:07')),('execute','u1')]
+
+
+@pytest.mark.asyncio
+async def test_retire_and_auto_shortlist_queries_without_db(monkeypatch):
+    from types import SimpleNamespace
+    from hunt.submit.models import DailyRun
+    from hunt.jobs.models import Job
+    from hunt.submit.safety import scheduler
+    now=datetime(2026,11,6,tzinfo=timezone.utc)
+    seen=[]
+    async def update_many(condition,mutation):
+        seen.append((condition,mutation));return SimpleNamespace(modified_count=2)
+    monkeypatch.setattr(DailyRun,'get_motor_collection',lambda:SimpleNamespace(update_many=update_many))
+    assert await scheduler.retire_expired_runs('u1',now=now)==2
+    assert seen[0][0]=={'user_id':'u1','active':True,'lease_expires_at':{'$lte':now}}
+    assert seen[0][1]['$set']['active'] is False and seen[0][1]['$set']['state']=='interrupted'
+    picks=[SimpleNamespace(id='a'),SimpleNamespace(id='b')]
+    class Find:
+        def sort(self,*a):return self
+        def limit(self,n):
+            assert n==50;return self
+        async def to_list(self):return picks
+    def find(condition):
+        seen.append(condition);return Find()
+    monkeypatch.setattr(Job,'find',find)
+    monkeypatch.setattr(Job,'get_motor_collection',lambda:SimpleNamespace(update_many=update_many))
+    assert await scheduler.auto_shortlist('u1',50)==2
+    assert seen[1]=={'user_id':'u1','status':'discovered'}
+    assert seen[2][0]=={'_id':{'$in':['a','b']},'user_id':'u1','status':'discovered'}
+    assert seen[2][1]=={'$set':{'status':'shortlisted'}}

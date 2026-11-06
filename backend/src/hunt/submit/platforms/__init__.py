@@ -28,8 +28,31 @@ def hosted_ats_platform(url: str) -> str | None:
         return None
 
 
+# Every visible required control is valid/filled and no Ashby required question lacks a control.
+_READY_JS = """el =>
+[...el.querySelectorAll('input,select,textarea')].filter(field => field.getClientRects().length && !field.disabled)
+.every(field => field.checkValidity()) &&
+[...el.querySelectorAll('[aria-required="true"]')]
+.filter(field => field.getClientRects().length && !field.disabled)
+.every(field => field.type==='checkbox' || field.getAttribute('role')==='checkbox'
+    ? field.checked || field.getAttribute('aria-checked')==='true'
+    : !!String(field.value || field.querySelector('input')?.value || '').trim()) &&
+![...el.querySelectorAll('.ashby-application-form-question-title[class*="_required_"]')]
+    .some(label => !label.control)"""
+
+# Free-text questions answered from fixed outward quotes (D:/hunt/CLAUDE.md), never by the LLM.
+_FIXED_ANSWERS = (
+    (re.compile(r'notice', re.I), '30 days'),
+    (re.compile(r'expect\w*.*(ctc|salary|compensation|pay)|(ctc|salary|compensation|pay).*expect', re.I), '35 LPA'),
+    (re.compile(r'current.*(ctc|salary|compensation|pay)', re.I), '22 LPA CTC'),
+)
+# Facts not in the persona or identity/secret fields: leave unanswered so the job is parked.
+_PARK_QUESTION = re.compile(r'phone|mobile|whatsapp|password|passport|aadhaar|\bpan\b|ssn|social security|date of birth|\bdob\b', re.I)
+_EVASIVE_ANSWER = re.compile(r"not available|don't have|do not have|cannot provide|\bn/a\b|not sure", re.I)
+
+
 class HostedATSSubmitter(PlatformSubmitter):
-    """Fill known identity fields and exact PDF; always hand final submit to a human."""
+    """Fill known identity fields and exact PDF; hand final submit to a human unless ATS auto-submit is on."""
     platform_name = 'hosted_ats'
     success_selector = ''
 
@@ -48,6 +71,40 @@ class HostedATSSubmitter(PlatformSubmitter):
         if len(parts) >= 2 and (len(parts) == 2 or parts[2] in ('apply','application','thanks')):
             return tuple(parts[:2])
         return None
+
+    async def _answer_required(self, form, *, job, artifact, persona) -> bool:
+        """Fill required empty free-text questions; False (fill nothing) if any one can't be answered honestly."""
+        questions = await form.evaluate(r"""el => [...el.querySelectorAll('input,textarea')]
+            .filter(f => f.getClientRects().length && !f.disabled && !f.readOnly
+                && ['text','textarea','url','number',''].includes(f.type)
+                && (f.required || f.getAttribute('aria-required')==='true') && !String(f.value||'').trim())
+            .map((f,i) => { f.setAttribute('data-hunt-q', String(i));
+                const label = [...(f.labels||[])].map(x => x.textContent).join(' ') || f.getAttribute('aria-label')
+                    || f.placeholder || '';
+                return label.replace(/\*/g,'').replace(/\s+/g,' ').trim(); })""")
+        if not questions or any(not q or _PARK_QUESTION.search(q) for q in questions):
+            return False
+        answers = {}
+        open_questions = []
+        for q in questions:
+            fixed = next((value for pattern, value in _FIXED_ANSWERS if pattern.search(q)), None)
+            if fixed: answers[q] = fixed
+            else: open_questions.append(q)
+        if open_questions:
+            from hunt.submit.screening_qa import answer_questions, _CANNED_FALLBACK
+            generated = await answer_questions(persona=persona, resume=artifact.resume, jd_title=job.title,
+                jd_company=job.company, jd_description=job.description, questions=open_questions)
+            for q in open_questions:
+                value = (generated.get(q) or '').strip()
+                if not value or value == _CANNED_FALLBACK or _EVASIVE_ANSWER.search(value):
+                    return False
+                answers[q] = value
+        for index, q in enumerate(questions):
+            field = form.locator(f'[data-hunt-q="{index}"]')
+            await field.fill(answers[q])
+            if (await field.input_value()).strip() != answers[q]:
+                return False
+        return True
 
     async def submit(self, *, user_id, job, artifact, page):
         from hunt.auth.models import User
@@ -151,16 +208,12 @@ class HostedATSSubmitter(PlatformSubmitter):
                        (!chosen.form || chosen.form.checkValidity()))
                         window.__hunt_ats_human_submit();
                 }, true)""")
-            ready = await form.evaluate("""el =>
-                [...el.querySelectorAll('input,select,textarea')].filter(field => field.getClientRects().length && !field.disabled)
-                .every(field => field.checkValidity()) &&
-                [...el.querySelectorAll('[aria-required="true"]')]
-                .filter(field => field.getClientRects().length && !field.disabled)
-                .every(field => field.type==='checkbox' || field.getAttribute('role')==='checkbox'
-                    ? field.checked || field.getAttribute('aria-checked')==='true'
-                    : !!String(field.value || field.querySelector('input')?.value || '').trim()) &&
-                ![...el.querySelectorAll('.ashby-application-form-question-title[class*="_required_"]')]
-                    .some(label => !label.control)""") and await terminal.is_enabled()
+            ready = await form.evaluate(_READY_JS) and await terminal.is_enabled()
+            from hunt.submit.models import SubmitMode
+            from hunt.submit.platforms._shared import current_submit_mode
+            auto = get_settings().ats_auto_submit and current_submit_mode() == SubmitMode.AUTO_SUBMIT
+            if auto and not ready and await self._answer_required(form, job=job, artifact=artifact, persona=persona):
+                ready = await form.evaluate(_READY_JS) and await terminal.is_enabled()
             seconds = get_settings().submit_handoff_seconds
             try:
                 await asyncio.wait_for(event_bus.emit(user_id=user_id,
@@ -169,8 +222,14 @@ class HostedATSSubmitter(PlatformSubmitter):
                     payload={'job_id':str(job.id),'platform':self.platform_name,'form_url':page.url,'handoff_seconds':seconds}),timeout=2)
             except Exception:
                 pass
-            # No automated final click, including global AUTO mode and trusted platforms.
+            # Automated final click only with ATS_AUTO_SUBMIT and SUBMIT_MODE=auto_submit; otherwise a human clicks.
             outcome = 'timeout'
+            if auto and ready:
+                if self.posting_identity(page.url) != identity:
+                    return failure('ats_redirect_unsupported')
+                await terminal.click()
+                human_submitted = True
+                seconds = max(seconds, 60)
             if seconds > 0:
                 try:
                     async with asyncio.timeout(seconds):
@@ -191,10 +250,11 @@ class HostedATSSubmitter(PlatformSubmitter):
                     pass
             screenshot = await take_confirmation_screenshot(page,user_id=user_id,job_id=str(job.id),platform=self.platform_name)
             return SubmitResult(status=SubmitStatus.SUBMITTED if outcome=='success' else
-                SubmitStatus.READY_FOR_SUBMIT if ready else SubmitStatus.FAILED,
+                SubmitStatus.READY_FOR_SUBMIT if ready and not auto else SubmitStatus.FAILED,
                 platform=self.platform_name, confirmation_url=page.url,
                 confirmation_screenshot_path=str(screenshot),
-                error=None if outcome=='success' else 'ats_handoff_timeout' if ready else 'ats_required_fields_need_review')
+                error=None if outcome=='success' else 'ats_auto_submit_unconfirmed' if ready and auto
+                    else 'ats_handoff_timeout' if ready else 'ats_required_fields_need_review')
         except Exception as exc:
             return failure(f'ats_browser_error:{type(exc).__name__}')
 

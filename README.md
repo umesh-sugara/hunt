@@ -21,7 +21,7 @@ The repo is private (`umesh-sugara/hunt`). Secrets, cookies, the ledger and gene
 gitignored, so they are copied to the server by hand, never through git.
 
 ```bash
-git clone git@github.com:umesh-sugara/hunt.git && cd hunt
+git clone https://github.com/umesh-sugara/hunt.git && cd hunt
 cp .env.example .env            # then paste the real values from the laptop .env
 ```
 
@@ -29,10 +29,19 @@ Set these in the server `.env` on top of the usual `MONGODB_URI`, `AUTH_SECRET` 
 
 ```bash
 DAILY_WORKER_ENABLED=true       # start the background worker
-SUBMIT_MODE=auto_submit         # press Submit (default form_fill_only never does)
+DAILY_CONTINUOUS=true           # a new cycle every DAILY_POLL_SECONDS, not one run a day
+DAILY_CYCLE_TIMEOUT_SECONDS=3600  # upper bound per cycle; unfinished work carries to the next cycle
+SUBMIT_MODE=auto_submit         # each cycle shortlists the best new jobs and submits them
+ATS_AUTO_SUBMIT=true            # Greenhouse/Lever/Ashby: press the final Submit, answer required free text
+REVIEW_THRESHOLD=0              # no "approve 10 packets first" ramp per platform
 DAILY_PER_SOURCE_LIMIT=2000     # jobs taken per source per run (ATS boards return thousands)
 LEVEL_GATE_ENABLED=false        # above-level roles are ranked lower, not held for a person
 ```
+
+Each cycle: retire any expired cycle, shortlist the top-ranked new jobs, submit them (within the
+per-platform caps and active hours), then discover more. A job is attempted at most once. A form that
+needs a fact HUNT does not have (phone, ID numbers, an unanswerable question) or shows a CAPTCHA/OTP is
+left unsubmitted and recorded as failed/captcha for the blocker list; the cycle moves on.
 
 Copy the logged-in browser state from the laptop (it is not in git): `data/cookies/` (refresh it first with
 `backend/scripts/refresh_cookies.py`), `data/resume/` and `data/outreach/screening-answers-umesh.json`.

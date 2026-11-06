@@ -850,3 +850,64 @@ async def test_workday_six_step_local_browser_without_db(monkeypatch, tmp_path, 
                     await asyncio.gather(task, return_exceptions=True)
         finally:
             await browser.close()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario',['auto_success','auto_question','auto_fixed_quote','auto_phone','auto_unanswerable','flag_off'])
+async def test_hosted_ats_auto_submit_real_local_browser_without_db(monkeypatch,tmp_path,scenario):
+    """ATS_AUTO_SUBMIT + auto_submit: HUNT presses Submit and answers required free text; unknown facts park."""
+    import asyncio
+    from types import SimpleNamespace
+    from playwright.async_api import async_playwright
+    from hunt.submit import platforms, screening_qa
+    from hunt.auth.models import User
+    from hunt.persona.repo import PersonaRepo
+    from hunt.apply import pdf as pdf_module
+    from hunt.config import get_settings
+    from hunt.cockpit.bus import event_bus
+    job=_job();job.user_id='owner';job.id='job';job.source='greenhouse';job.url='https://job-boards.greenhouse.io/acme/jobs/42'
+    artifact=_artifact();artifact.user_id='owner';artifact.job_id='job';artifact.id='artifact'
+    pdf=tmp_path/'artifact.pdf';pdf.write_bytes(b'fixture exact PDF');artifact.pdf_path=str(pdf)
+    monkeypatch.setattr(pdf_module,'resume_pdf_path',lambda *args:pdf)
+    async def owner_get(identity):return SimpleNamespace(email='fixture@test.co')
+    monkeypatch.setattr(User,'get',owner_get)
+    monkeypatch.setattr(PersonaRepo,'fetch',lambda self:SimpleNamespace(full_name='Fixture Applicant'))
+    settings=get_settings();monkeypatch.setattr(settings,'submit_mode','auto_submit');monkeypatch.setattr(settings,'submit_handoff_seconds',0)
+    monkeypatch.setattr(settings,'ats_auto_submit',scenario!='flag_off')
+    asked=[]
+    async def answer(*,questions,**kwargs):
+        asked.extend(questions)
+        return {q:('I am not sure' if scenario=='auto_unanswerable' else 'Your eval tooling matches my agent work.') for q in questions}
+    monkeypatch.setattr(screening_qa,'answer_questions',answer)
+    async def emit(**kwargs):pass
+    monkeypatch.setattr(event_bus,'emit',emit)
+    monkeypatch.setattr(platforms,'take_confirmation_screenshot',AsyncMock(return_value=tmp_path/'proof.png'))
+    extra={'auto_question':'<label>Why Acme? *<textarea name="why" required></textarea></label>',
+           'auto_unanswerable':'<label>Why Acme? *<textarea name="why" required></textarea></label>',
+           'auto_fixed_quote':'<label>Notice period *<input name="q1" required></label>',
+           'auto_phone':'<label>Phone *<input name="phone" required></label>'}.get(scenario,'')
+    success='<div id="application_confirmation">Application received</div>'
+    html=('<form method="post"><label>Name<input name="name" required></label><label>Email<input name="email" type="email" required></label>'
+          '<input type="file" name="resume" required>'+extra+'<button type="submit">Submit</button></form>'
+          '<script>document.querySelector("form").onsubmit=e=>{e.preventDefault();const d=new FormData(e.target);window.posted=d.get("why")||d.get("q1");'
+          'document.querySelector("form").remove();document.body.insertAdjacentHTML("beforeend",'+repr(success)+');};</script>')
+    async with async_playwright() as pw:
+        browser=await pw.chromium.launch(headless=True)
+        try:
+            page=await browser.new_page()
+            async def respond(route):await route.fulfill(body=html,content_type='text/html')
+            await page.route('**/*',respond)
+            result=await asyncio.wait_for(platforms.GreenhouseSubmitter().submit(user_id='owner',job=job,artifact=artifact,page=page),15)
+            if scenario in ('auto_success','auto_question','auto_fixed_quote'):
+                assert result.status==SubmitStatus.SUBMITTED,(result.error,)
+                if scenario=='auto_question':assert await page.evaluate('window.posted')=='Your eval tooling matches my agent work.'
+                if scenario=='auto_fixed_quote':assert await page.evaluate('window.posted')=='30 days' and asked==[]
+            elif scenario=='flag_off':
+                assert result.status==SubmitStatus.READY_FOR_SUBMIT and result.error=='ats_handoff_timeout'
+                assert await page.locator('form').count()==1          # nobody pressed Submit
+            else:
+                assert result.status==SubmitStatus.FAILED and result.error=='ats_required_fields_need_review'
+                assert await page.locator('form').count()==1          # parked, never submitted
+                if scenario=='auto_phone':assert asked==[]            # a phone number is never generated
+        finally:await browser.close()

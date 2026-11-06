@@ -64,14 +64,21 @@ class Settings(BaseSettings):
     # form_fill_only (default, safe) | auto_submit (opt-in, ToS-violating)
     submit_mode: str = Field("form_fill_only", alias="SUBMIT_MODE")
     submit_handoff_seconds: int = Field(300, ge=0, le=900, alias="SUBMIT_HANDOFF_SECONDS")
-    # Approved packets a platform needs before it may submit without review.
-    review_threshold: int = Field(10, alias="REVIEW_THRESHOLD")
+    # Hosted ATS (Greenhouse/Lever/Ashby): with SUBMIT_MODE=auto_submit, also press the final
+    # Submit and answer required free-text questions. Off = hand the final click to a human.
+    ats_auto_submit: bool = Field(False, alias="ATS_AUTO_SUBMIT")
+    # Approved packets a platform needs before it may submit without review (0 = no review ramp).
+    review_threshold: int = Field(10, ge=0, alias="REVIEW_THRESHOLD")
     # Off by default (Umesh 2026-11-06): above-level roles are ranked lower, not sent to a person.
     level_gate_enabled: bool = Field(False, alias="LEVEL_GATE_ENABLED")
     daily_worker_enabled: bool = Field(False, alias="DAILY_WORKER_ENABLED")
     daily_poll_seconds: int = Field(30, ge=5, le=300, alias="DAILY_POLL_SECONDS")
     # Jobs taken from each source per discovery run (ATS boards return thousands).
     daily_per_source_limit: int = Field(2000, ge=1, alias="DAILY_PER_SOURCE_LIMIT")
+    # Continuous mode (Umesh 2026-11-06): a new cycle every DAILY_POLL_SECONDS instead of one run a
+    # day; with SUBMIT_MODE=auto_submit each cycle shortlists and submits, not just prepares.
+    daily_continuous: bool = Field(False, alias="DAILY_CONTINUOUS")
+    daily_cycle_timeout_seconds: int = Field(900, ge=60, alias="DAILY_CYCLE_TIMEOUT_SECONDS")
 
     stripe_secret_key: str = Field("", alias="STRIPE_SECRET_KEY")
     stripe_price_id: str = Field("", alias="STRIPE_PRICE_ID")

@@ -1016,11 +1016,14 @@ async def test_daily_candidate_query_excludes_jobs_already_flagged_for_review(mo
         async def to_list(self): return []
     fake_jobs = SimpleNamespace(user_id="user_id", status="status", rank_score=1, find=lambda *args: Query())
     monkeypatch.setattr(flow, "Job", fake_jobs)
+    attempted_id = PydanticObjectId()
     monkeypatch.setattr(flow, "_flagged_job_ids", AsyncMock(return_value=[flagged_id]))
+    # Jobs already attempted (held claim / possibly submitted) are excluded too, before any tailoring.
+    monkeypatch.setattr(flow, "_attempted_job_ids", AsyncMock(return_value=[attempted_id]))
     monkeypatch.setattr(flow, "is_killed", AsyncMock(return_value=(False, "")))
     monkeypatch.setattr(flow.event_bus, "emit", AsyncMock())
     summary = await flow.run_daily_submits(user_id="u1", target_total_today=2)
-    assert {"_id": {"$nin": [flagged_id]}} in conditions
+    assert {"_id": {"$nin": [flagged_id, attempted_id]}} in conditions
     assert summary.candidates_considered == 0
 
 

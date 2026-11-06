@@ -179,6 +179,23 @@ async def _flagged_job_ids(user_id: str) -> list:
     return ids
 
 
+async def _attempted_job_ids(user_id: str) -> list:
+    """Jobs whose history already blocks a new attempt (held claim or possibly submitted).
+    Excluding them up front keeps them from eating the candidate window and tailoring cost."""
+    from beanie import PydanticObjectId
+    raw = await Application.get_motor_collection().distinct("job_id", {
+        "user_id": user_id,
+        "$or": [{"active_claim": True}, {"submission_certainty": {"$ne": "not_submitted"}}],
+    })
+    ids = []
+    for value in raw:
+        try:
+            ids.append(PydanticObjectId(value))
+        except Exception:
+            continue
+    return ids
+
+
 async def run_daily_submits(
     *,
     user_id: str,
@@ -223,6 +240,8 @@ async def run_daily_submits(
     if admitted_ids is not None:
         query = query.find({"_id": {"$in": admitted_ids}})
     flagged_ids = await _flagged_job_ids(user_id)
+    if not prepare_only:
+        flagged_ids = flagged_ids + await _attempted_job_ids(user_id)
     if flagged_ids:
         query = query.find({"_id": {"$nin": flagged_ids}})
     candidates = (

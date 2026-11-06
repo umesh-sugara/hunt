@@ -89,6 +89,37 @@ async def claim_daily_run(user_id: str, date_ist: str, schedule_revision: int, *
     return run
 
 
+def cycle_key(local: datetime, continuous: bool) -> str:
+    """Admission key: one run per IST day, or (continuous mode) one cycle per IST minute."""
+    return local.strftime("%Y-%m-%dT%H:%M") if continuous else local.date().isoformat()
+
+
+async def retire_expired_runs(user_id: str, *, now: datetime | None = None) -> int:
+    """Continuous mode: close any expired cycle instead of replaying it. The next cycle starts
+    fresh; per-job Application claims already stop a job from being submitted twice."""
+    from hunt.submit.models import DailyRun
+    now = now or datetime.now(timezone.utc)
+    result = await DailyRun.get_motor_collection().update_many(
+        {"user_id": user_id, "active": True, "lease_expires_at": {"$lte": now}},
+        {"$set": {"active": False, "state": "interrupted", "phase": "finished",
+                  "error": "lease_expired", "finished_at": now}},
+    )
+    return result.modified_count
+
+
+async def auto_shortlist(user_id: str, limit: int) -> int:
+    """Continuous auto-submit: promote the best-ranked new jobs so no human shortlisting is needed."""
+    from hunt.jobs.models import Job
+    picks = await Job.find({"user_id": user_id, "status": "discovered"}).sort(-Job.rank_score).limit(limit).to_list()
+    if not picks:
+        return 0
+    result = await Job.get_motor_collection().update_many(
+        {"_id": {"$in": [job.id for job in picks]}, "user_id": user_id, "status": "discovered"},
+        {"$set": {"status": "shortlisted"}},
+    )
+    return result.modified_count
+
+
 async def update_daily_run(run, fields: dict, *, now: datetime | None = None, renew: bool = False) -> bool:
     """Fence phase/completion writes; expired ownership cannot be revived."""
     from hunt.submit.models import DailyRun
@@ -106,7 +137,8 @@ async def update_daily_run(run, fields: dict, *, now: datetime | None = None, re
     return result.matched_count == 1
 
 async def execute_daily_run(user, run):
-    """Run discovery/preparation/tracking; never enter an employer browser."""
+    """Run discovery/preparation/tracking. Only continuous auto-submit cycles (DAILY_CONTINUOUS +
+    SUBMIT_MODE=auto_submit) shortlist and submit; otherwise no employer browser is entered."""
     import asyncio
     from hunt.auth.models import User
     from hunt.config import get_settings
@@ -117,6 +149,10 @@ async def execute_daily_run(user, run):
     from hunt.jobs.sources.linkedin_public import LinkedinPublicSource
     from hunt.submit.orchestrator import run_daily_submits
     from hunt.email.sync import sync_user_email
+    from hunt.submit.models import SubmitMode
+    from hunt.submit.platforms._shared import current_submit_mode
+    settings = get_settings()
+    live = settings.daily_continuous and current_submit_mode() == SubmitMode.AUTO_SUBMIT
     owner_task = asyncio.current_task()
     summary = {}
     async def guard():
@@ -140,13 +176,22 @@ async def execute_daily_run(user, run):
             raise asyncio.CancelledError('daily lease lost')
     heartbeat_task = asyncio.create_task(heartbeat())
     try:
-        async with asyncio.timeout(900):
+        async with asyncio.timeout(settings.daily_cycle_timeout_seconds):
             user = await User.get(user.id)
             if user is None or user.settings.daily_revision != run.schedule_revision:
                 raise asyncio.CancelledError('claimed schedule revision changed')
             await stage('snapshot')
+            if live:
+                summary['shortlisted'] = await auto_shortlist(str(user.id), user.settings.daily_prepare_limit)
             selected = await Job.find({'user_id':str(user.id),'status':'shortlisted'}).sort(-Job.rank_score).limit(user.settings.daily_prepare_limit).to_list()
             ids = [str(job.id) for job in selected]
+            if live:
+                # Submit before discovery so a slow first discovery can never starve submissions.
+                await stage('submission')
+                done = await run_daily_submits(user_id=str(user.id),target_total_today=user.settings.daily_prepare_limit,
+                    admitted_job_ids=ids,guard=guard)
+                summary.update(submitted=done.submitted,prepared=done.prepared,queued_for_review=done.queued_for_review,
+                    failed=done.failed,captcha_paused=sorted(done.captcha_paused or set()))
             await stage('discovery')
             factories = {'remotive':RemotiveSource,'linkedin':LinkedinPublicSource,'greenhouse':GreenhouseBoardSource,
                 'lever':LeverBoardSource,'ashby':AshbyBoardSource}
@@ -156,10 +201,11 @@ async def execute_daily_run(user, run):
                 per_source_limit=get_settings().daily_per_source_limit,guard=guard,source_outcomes=outcomes)
             summary['discovered'] = len(jobs)
             summary['source_failures'] = sum(value=='failed' for value in outcomes.values())
-            await stage('preparation')
-            prepared = await run_daily_submits(user_id=str(user.id),target_total_today=user.settings.daily_prepare_limit,
-                prepare_only=True,admitted_job_ids=ids,guard=guard)
-            summary.update(queued_for_review=prepared.queued_for_review,failed=prepared.failed,submitted=0,prepared=0)
+            if not live:
+                await stage('preparation')
+                prepared = await run_daily_submits(user_id=str(user.id),target_total_today=user.settings.daily_prepare_limit,
+                    prepare_only=True,admitted_job_ids=ids,guard=guard)
+                summary.update(queued_for_review=prepared.queued_for_review,failed=prepared.failed,submitted=0,prepared=0)
             if user.settings.daily_email_sync:
                 await stage('tracking')
                 tracked = await sync_user_email(user_id=str(user.id),max_results=20,guard=guard)
@@ -225,10 +271,16 @@ async def daily_worker(stop):
             users=await User.find({'settings.daily_enabled':True}).to_list()
             for user in users:
                 if stop.is_set(): return
-                if (local.hour,local.minute)<(user.settings.daily_hour_ist,user.settings.daily_minute_ist): continue
-                run=await recover_daily_run(user,local.date().isoformat(),now=now)
+                continuous=settings.daily_continuous
+                if not continuous and (local.hour,local.minute)<(user.settings.daily_hour_ist,user.settings.daily_minute_ist): continue
+                key=cycle_key(local,continuous)
+                if continuous:
+                    await retire_expired_runs(str(user.id),now=now)
+                    run=None
+                else:
+                    run=await recover_daily_run(user,key,now=now)
                 if run is None:
-                    run=await claim_daily_run(str(user.id),local.date().isoformat(),user.settings.daily_revision)
+                    run=await claim_daily_run(str(user.id),key,user.settings.daily_revision)
                 if run is None: continue
                 try:
                     await asyncio.create_task(execute_daily_run(user,run))
