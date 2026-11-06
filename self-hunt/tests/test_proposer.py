@@ -69,6 +69,22 @@ def test_c1_every_fact_is_traceable_to_the_cited_resume_lines():
             f"{f.id}: terms not on cited lines: {({c for c in fact_caps if c != 'i'}) - cited_words}"
 
 
+def test_c1_pack_holds_no_vidysea_work():
+    """Umesh 2026-11-06: hunt is separate from Vidysea, so a proposal never quotes his Vidysea work."""
+    facts = " ".join(f"{f.text} {' '.join(kw for kw, _ in f.keywords)}" for f in PACK.facts).lower()
+    for banned in ("vidysea", "pathlynks", "student", "school", "universit", "counsell", "careers library"):
+        assert banned not in facts, banned
+
+
+@pytest.mark.skipif(not RESUME.exists(), reason="Umesh's master resume is not on this machine")
+def test_c1_no_fact_cites_the_vidysea_experience_block():
+    lines = RESUME.read_text(encoding="utf-8").splitlines()
+    start = next(i for i, l in enumerate(lines, 1) if re.match(r"\s*- company: Vidysea", l))
+    end = next(i for i, l in enumerate(lines[start:], start + 1) if re.match(r"\s*- company:", l))
+    for f in PACK.facts:
+        assert f.last_line < start or f.first_line >= end, f"{f.id} cites Vidysea lines {start}-{end - 1}"
+
+
 def test_c1_pack_leaves_out_pay_notice_name_and_contact_fields():
     text = (ROOT / "skills" / "proof-pack" / "SKILL.md").read_text(encoding="utf-8")
     facts = " ".join(f.text for f in PACK.facts)
