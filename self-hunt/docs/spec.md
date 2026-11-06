@@ -14,8 +14,10 @@
 | R6 | Every run writes a trace line (tokens, cost, sources, counts). Hitting the daily token cap halts the run | O3 | must |
 | R7 | `proposer` drafts ≤150 words per top lead, citing only `proof-pack` facts. A draft containing a claim not in the proof pack fails the guard | O2 | must (unit 2) |
 | R8 | Umesh records sent/won/lost with a one-line CLI command (`selfhunt mark <lead-id> sent`), which writes to the ledger | O3 | must (unit 2) |
-| R9 | The Apify actor (1a) is built, tested and documented in this repo. Umesh publishes it | O5 | should (unit 3) |
+| R9 | The Apify actor (1a) is built, tested and documented in this repo. Umesh publishes it | O5 | paused until Phase 1 data (2026-11-06) |
 | R10 | Builder flow for won jobs: isolated repo, tests, `Handover.md` | O4 | later (after milestone 1) |
+| R12 | `docs/offers.md` holds each offer's one-pager, price, channel targets and keep/kill gate; results are read from the ledger | O7 | must (docs) |
+| R13 | The ledger records `contacted` and `replied` events per channel so `summary` shows reply and call rates per offer | O7 | later (after first Phase 1 week) |
 | R11 | No code path sends a message, submits a form, or logs in to any platform. A test asserts there is no outbound HTTP except the allowlisted feeds and the GitHub API | all | must |
 
 ## Navigation flow per user type
@@ -47,7 +49,7 @@
 
 ## Out of scope (this plan)
 - Any automated send, bid, signup or login (option A).
-- Cold email (option B), LinkedIn, Telegram.
+- Automated or bulk cold email, LinkedIn automation, Telegram. Hand-sent B2B cold email by Umesh is in scope under `qa/gates/ethics.md` E5.
 - LangGraph. Milestone 1 uses plain Python + cron/routine; LangGraph is reconsidered when the human-gate interrupts span days.
 - The builder for won jobs (R10), until milestone 1 has a win.
 
