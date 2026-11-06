@@ -196,6 +196,17 @@ def test_c5_kill_switch_fires_on_cap_or_60_days_without_revenue(tmp_path, events
     assert led.summary(today=today)["kill_switch"] is fired
 
 
+def test_c5_summary_cli_prints_rupee_on_a_cp1252_windows_console(tmp_path, monkeypatch, capsys):
+    import io, sys
+    import selfhunt.__main__ as cli
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    buf = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(buf, encoding="cp1252"))
+    assert cli.main(["summary"]) == 0
+    sys.stdout.flush()
+    assert "₹0" in buf.getvalue().decode("utf-8")
+
+
 # C6 — trace + token cap
 
 def test_c6_each_run_appends_one_trace_line_with_source_counts(tmp_path):

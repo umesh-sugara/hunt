@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):  # Windows consoles default to cp1252, which has no ₹ or ·
+        sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(prog="selfhunt")
     sub = p.add_subparsers(dest="cmd", required=True)
     d = sub.add_parser("daily", help="fetch, filter, rank and write today's digest")
