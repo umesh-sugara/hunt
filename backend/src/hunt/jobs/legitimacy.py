@@ -20,14 +20,23 @@ Description: {description}
 """
 
 
+# Pulled from the company's own public ATS board API: the employer published it, no LLM check needed.
+_OFFICIAL_BOARDS = {"greenhouse", "lever", "ashby"}
+
+
 def score_legitimacy(job: RawJob) -> tuple[float, list[str]]:
+    if job.source in _OFFICIAL_BOARDS:
+        return 0.95, ["posted on the company's own ATS board"]
     prompt = _PROMPT.format(
         title=job.title,
         company=job.company,
         url=job.url,
         description=job.description[:4000],
     )
-    data = extract_json_fast(prompt)
+    try:
+        data = extract_json_fast(prompt)
+    except Exception as exc:  # a provider outage must not stop discovery
+        return 0.5, [f"legitimacy check unavailable ({type(exc).__name__})"]
     score = float(data.get("score", 0.0))
     score = max(0.0, min(1.0, score))
     reasons = list(data.get("reasons") or [])

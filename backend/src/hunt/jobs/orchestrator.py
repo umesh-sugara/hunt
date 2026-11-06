@@ -95,10 +95,14 @@ async def hunt(
         if existing:
             continue
 
-        # Score in parallel where possible
-        legitimacy_task = asyncio.to_thread(score_legitimacy, raw)
-        match_task = asyncio.to_thread(score_match, persona, f"{raw.title} {raw.description}")
-        (legit, reasons), match = await asyncio.gather(legitimacy_task, match_task)
+        # Score in parallel where possible; one job that cannot be scored never stops the run
+        try:
+            legitimacy_task = asyncio.to_thread(score_legitimacy, raw)
+            match_task = asyncio.to_thread(score_match, persona, f"{raw.title} {raw.description}")
+            (legit, reasons), match = await asyncio.gather(legitimacy_task, match_task)
+        except Exception as exc:
+            log.warning("job_scoring_failed", source=raw.source, external_id=raw.external_id, error=type(exc).__name__)
+            continue
         if guard: await guard()
 
         if legit < legitimacy_threshold:
