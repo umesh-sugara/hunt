@@ -9,3 +9,5 @@ Not buildable until `qa/gates/plan-approved.md` has its three Answered lines.
 - `apify-actor-1a` · R9 · files: apify/** · schema: no · lanes: code · after: Q5 answer
 
 ## Candidates (human picks)
+- P1 (low, from checker on ledger-scout-digest): `Ledger.summary` raises KeyError('ts') on a hand-edited event with `type` but no `ts` (ledger.py:55); skip such events in summary or require `ts` in events().
+- P2 (low, cosmetic): digest `_cell` does not escape backticks or `*`/`_`; an unmatched backtick in a title can swallow the checklist code span (digest.py:21).
