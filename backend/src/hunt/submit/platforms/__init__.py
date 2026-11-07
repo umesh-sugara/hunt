@@ -193,6 +193,9 @@ class HostedATSSubmitter(PlatformSubmitter):
                 preferred = form.locator('button#btn-submit:visible')
                 if await preferred.count():
                     terminal = preferred
+            elif self.platform_name == 'ashby' and not await terminal.count():
+                # Ashby's form root is a div, so its submit button carries no type attribute
+                terminal = form.locator('button:visible', has_text=re.compile(r'^\s*submit application\s*$', re.I))
             if await terminal.count() != 1:
                 return failure('ats_submit_control_unverified')
             if self.posting_identity(page.url) != identity:

@@ -523,6 +523,8 @@ async def test_hosted_ats_real_local_browser_without_db(monkeypatch,tmp_path,pro
     if scenario=='field_redirect':html=html.replace('window.nameReadback=this.value',"window.nameReadback=this.value;history.replaceState({},'',location.pathname.replace('acme','other'))")
     if scenario=='ashby_div':
         html=html.replace('<form method="post">','<div id="form" role="tabpanel">').replace('</form>','</div>').replace('name="resume"','id="_systemfield_resume"')
+        # real Ashby: the submit button has no type attribute and reads "Submit Application"
+        html=html.replace('<button type="submit"'+disabled+'>Submit</button>','<button class="_button_zyh3g_28"'+disabled+'>Submit Application</button>')
         html+='<script>document.querySelector("button").onclick=()=>{document.querySelector("#form").remove();document.body.insertAdjacentHTML("beforeend",'+repr(success)+');};</script>'
     elif scenario not in ('native_success','native_context_once','native_context_always','native_context_unrelated'):html+='<script>document.querySelector("form").onsubmit=e=>{e.preventDefault();document.querySelector("form").remove();document.body.insertAdjacentHTML("beforeend",'+repr(success)+');};</script>'
     async with async_playwright() as pw:
@@ -571,7 +573,8 @@ async def test_hosted_ats_real_local_browser_without_db(monkeypatch,tmp_path,pro
                     assert await page.locator('input[name="email"]').input_value()=='fixture@test.co'
                     assert await page.evaluate('window.nameReadback')=='Fixture Applicant'
                     assert await page.locator('input[type="file"]').evaluate('el => el.files[0].name')==pdf.name
-                    if scenario in ('human_success','native_success','ashby_div','native_context_once','native_context_always'):await page.click('button[type="submit"]')
+                    if scenario in ('human_success','native_success','native_context_once','native_context_always'):await page.click('button[type="submit"]')
+                    if scenario=='ashby_div':await page.click('button:has-text("Submit Application")')
                     if scenario in ('lever_button_success','lever_button_retained'):await page.click('#btn-submit span')
                     if scenario=='lever_button_synthetic':await page.evaluate('document.querySelector("#btn-submit").click()')
                     if scenario=='stale_success':
