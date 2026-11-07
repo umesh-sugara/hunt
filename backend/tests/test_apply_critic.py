@@ -150,3 +150,46 @@ def test_critic_verdict_clamps_score_and_normalises_verdict():
     low = CriticVerdict(verdict="pass", score=0.79)
     assert low.verdict == "revise" and low.score == 0.79
     assert CriticVerdict(verdict="pass", score=0.80).verdict == "pass"
+
+
+@pytest.mark.asyncio
+async def test_gemini_quota_falls_back_to_anthropic_and_rests(monkeypatch):
+    from types import SimpleNamespace
+    import hunt.llm as llm
+    from hunt.llm import anthropic as claude
+    class ResourceExhausted(Exception):
+        pass
+    gemini_calls, claude_calls = [], []
+    def gemini(system, user, max_tokens, **kw):
+        gemini_calls.append(1); raise ResourceExhausted("429")
+    async def fake_claude(**kw):
+        claude_calls.append(kw); return {"ok": True}
+    monkeypatch.setattr(llm, "_gemini_deep", gemini)
+    monkeypatch.setattr(llm, "_gemini_resting_until", 0.0)
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="k"))
+    monkeypatch.setattr(claude, "extract_json", fake_claude)
+    assert await llm.extract_json(system_prompt="s", user_content="u", temperature=0.1) == {"ok": True}
+    assert await llm.extract_json(system_prompt="s", user_content="u") == {"ok": True}
+    assert len(gemini_calls) == 1 and len(claude_calls) == 2      # Gemini rests after the quota error
+    assert claude_calls[0]["temperature"] == 0.1
+
+
+@pytest.mark.asyncio
+async def test_gemini_bad_request_and_missing_key_do_not_fall_back(monkeypatch):
+    from types import SimpleNamespace
+    import hunt.llm as llm
+    def gemini(system, user, max_tokens, **kw):
+        raise ValueError("bad json")
+    monkeypatch.setattr(llm, "_gemini_deep", gemini)
+    monkeypatch.setattr(llm, "_gemini_resting_until", 0.0)
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="k"))
+    with pytest.raises(ValueError):
+        await llm.extract_json(system_prompt="s", user_content="u")
+    class ResourceExhausted(Exception):
+        pass
+    def exhausted(system, user, max_tokens, **kw):
+        raise ResourceExhausted("429")
+    monkeypatch.setattr(llm, "_gemini_deep", exhausted)
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key=""))
+    with pytest.raises(ResourceExhausted):   # no key: the orchestrator pauses instead
+        await llm.extract_json(system_prompt="s", user_content="u")

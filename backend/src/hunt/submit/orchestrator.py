@@ -182,7 +182,7 @@ async def _flagged_job_ids(user_id: str) -> list:
 
 # LLM provider errors that say "later", never "this job is bad".
 _PROVIDER_LIMIT_ERRORS = {"ResourceExhausted", "ServiceUnavailable", "TooManyRequests", "DeadlineExceeded",
-                          "RateLimitError", "InternalServerError"}
+                          "RateLimitError", "InternalServerError", "OverloadedError", "APIConnectionError"}
 
 # Outcomes a continuous cycle must not retry on its own: they need a person or are final.
 _SETTLED_STATUSES = ["blacklisted", "failed", "blocked_by_critic", "captcha", "needs_human_review",

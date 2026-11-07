@@ -1,9 +1,7 @@
-"""Anthropic SDK wrapper — currently unused.
+"""Anthropic SDK wrapper.
 
-LLM calls default to Gemini via hunt.llm.extract_json. This module is kept for
-optional Anthropic fallback, e.g. higher-quality runs when ANTHROPIC_API_KEY
-is set. To re-enable, route hunt.llm.__init__:extract_json through this module
-based on settings.anthropic_api_key presence.
+Used directly by screening answers, and by hunt.llm.extract_json as the fallback when Gemini is out of
+quota or down (only when ANTHROPIC_API_KEY is set).
 """
 
 import json
@@ -34,13 +32,16 @@ async def extract_json(
     user_content: str,
     cache_system: bool = True,
     max_tokens: int = 4096,
+    temperature: float | None = None,
 ) -> dict[str, Any]:
     """Call Claude with prompt caching on the system prompt and parse JSON output."""
     settings = get_settings()
     client = get_client()
+    extra = {} if temperature is None else {"temperature": temperature}
     msg = await client.messages.create(
         model=settings.anthropic_model,
         max_tokens=max_tokens,
+        **extra,
         system=[{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
         if cache_system
         else system_prompt,
