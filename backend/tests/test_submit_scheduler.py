@@ -504,8 +504,11 @@ async def test_retire_and_auto_shortlist_queries_without_db(monkeypatch):
     def find(condition):
         seen.append(condition);return Find()
     monkeypatch.setattr(Job,'find',find)
+    from hunt.submit import orchestrator
+    async def attempted(user_id):return ['settled']
+    monkeypatch.setattr(orchestrator,'_attempted_job_ids',attempted)
     async def count_documents(condition):
-        assert condition=={'user_id':'u1','status':'shortlisted'};return counts.pop(0)
+        assert condition=={'user_id':'u1','status':'shortlisted','_id':{'$nin':['settled']}};return counts.pop(0)
     counts=[30,50]
     monkeypatch.setattr(Job,'get_motor_collection',lambda:SimpleNamespace(update_many=update_many,count_documents=count_documents))
     assert await scheduler.auto_shortlist('u1',50)==2

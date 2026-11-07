@@ -126,8 +126,10 @@ async def auto_shortlist(user_id: str, limit: int) -> int:
     """Continuous auto-submit: top the shortlist up to `limit` with the best-ranked new jobs, so no human
     shortlisting is needed and an idle cycle never grows the queue."""
     from hunt.jobs.models import Job
+    from hunt.submit.orchestrator import _attempted_job_ids
     collection = Job.get_motor_collection()
-    room = limit - await collection.count_documents({"user_id": user_id, "status": "shortlisted"})
+    settled = await _attempted_job_ids(user_id)   # shortlisted but finished: they must not hold a slot
+    room = limit - await collection.count_documents({"user_id": user_id, "status": "shortlisted", "_id": {"$nin": settled}})
     if room <= 0:
         return 0
     picks = await Job.find({"user_id": user_id, "status": "discovered"}).sort(-Job.rank_score).limit(room).to_list()
@@ -203,7 +205,11 @@ async def execute_daily_run(user, run):
             await stage('snapshot')
             if live:
                 summary['shortlisted'] = await auto_shortlist(str(user.id), user.settings.daily_prepare_limit)
-            selected = await Job.find({'user_id':str(user.id),'status':'shortlisted'}).sort(-Job.rank_score).limit(user.settings.daily_prepare_limit).to_list()
+            query = {'user_id':str(user.id),'status':'shortlisted'}
+            if live:
+                from hunt.submit.orchestrator import _attempted_job_ids
+                query['_id'] = {'$nin': await _attempted_job_ids(str(user.id))}
+            selected = await Job.find(query).sort(-Job.rank_score).limit(user.settings.daily_prepare_limit).to_list()
             ids = [str(job.id) for job in selected]
             if live:
                 # Submit before discovery so a slow first discovery can never starve submissions.

@@ -179,14 +179,19 @@ async def _flagged_job_ids(user_id: str) -> list:
     return ids
 
 
+# Outcomes a continuous cycle must not retry on its own: they need a person or are final.
+_SETTLED_STATUSES = ["blacklisted", "failed", "blocked_by_critic", "captcha", "needs_human_review",
+                     "awaiting_review", "ready_for_submit"]
+
+
 async def _attempted_job_ids(user_id: str) -> list:
-    """Jobs whose history already blocks a new attempt (held claim, possibly submitted, blacklisted or
-    already failed). Excluding them up front keeps them from eating the candidate window every cycle."""
+    """Jobs whose history already blocks a new attempt (held claim, possibly submitted, or a settled
+    outcome). Excluding them up front keeps them from eating the candidate window every cycle."""
     from beanie import PydanticObjectId
     raw = await Application.get_motor_collection().distinct("job_id", {
         "user_id": user_id,
         "$or": [{"active_claim": True}, {"submission_certainty": {"$ne": "not_submitted"}},
-                {"status": {"$in": ["blacklisted", "failed"]}}],
+                {"status": {"$in": _SETTLED_STATUSES}}],
     })
     ids = []
     for value in raw:
@@ -391,6 +396,9 @@ async def run_daily_submits(
         except Exception as exc:  # noqa: BLE001
             summary.failed += 1
             await rate_limiter.release(reservation)
+            if not prepare_only:  # record it, or the next cycle tailors the same job again
+                await _persist_skip(user_id=user_id, job=job, tier=SubmitTier.SKIP, status=SubmitStatus.FAILED,
+                                    skip_reason=f"tailor_failed:{type(exc).__name__}")
             await event_bus.emit(
                 user_id=user_id,
                 kind="submit_failed",

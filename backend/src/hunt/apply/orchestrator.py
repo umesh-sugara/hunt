@@ -261,6 +261,16 @@ def _evidence_warnings(artifact: TailorOutput) -> list[str]:
     return warnings
 
 
+def _normalize_separators(resume) -> None:
+    """The model likes 'Python | SQL' and 'email | phone'; '|' reads as a table column to ATS parsers.
+    Swap it for a middle dot in place, so a formatting habit never fails the ATS gate."""
+    fix = lambda text: re.sub(r"\s*\|\s*", " · ", text) if text else text
+    resume.headline, resume.contact_line, resume.summary = fix(resume.headline), fix(resume.contact_line), fix(resume.summary)
+    for block in resume.blocks:
+        block.body = fix(block.body)
+        block.bullets = [fix(b) for b in block.bullets]
+
+
 async def tailor_with_critic(
     *,
     user_id: str,
@@ -297,6 +307,7 @@ async def tailor_with_critic(
             revision_notes=[*(reviewer_notes or []), *revision_notes] or None,
             jd_profile=jd_profile,
         )
+        _normalize_separators(artifact.resume)
         # Deterministic ATS gate before the critic: cheap, and no LLM call is spent on a resume
         # that already fails the keyword check while a retry is still available.
         failures = _validate_artifact(persona, artifact, company=job.company, jd_description=job.description)
