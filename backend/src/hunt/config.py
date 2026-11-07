@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field("", alias="GEMINI_API_KEY")
     gemini_model_fast: str = Field("gemini-2.0-flash", alias="GEMINI_MODEL_FAST")
     gemini_model_deep: str = Field("gemini-2.0-pro", alias="GEMINI_MODEL_DEEP")
+    # Fallback when Gemini is out of quota or down: a local (or Ollama-cloud) model; "" turns it off.
+    ollama_model: str = Field("qwen3:8b", alias="OLLAMA_MODEL")
+    ollama_url: str = Field("http://localhost:11434", alias="OLLAMA_URL")
 
     google_client_id: str = Field("", alias="GOOGLE_CLIENT_ID")
     google_client_secret: str = Field("", alias="GOOGLE_CLIENT_SECRET")

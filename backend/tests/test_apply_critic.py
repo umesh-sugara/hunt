@@ -166,7 +166,7 @@ async def test_gemini_quota_falls_back_to_anthropic_and_rests(monkeypatch):
         claude_calls.append(kw); return {"ok": True}
     monkeypatch.setattr(llm, "_gemini_deep", gemini)
     monkeypatch.setattr(llm, "_gemini_resting_until", 0.0)
-    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="k"))
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="k", ollama_model=""))
     monkeypatch.setattr(claude, "extract_json", fake_claude)
     assert await llm.extract_json(system_prompt="s", user_content="u", temperature=0.1) == {"ok": True}
     assert await llm.extract_json(system_prompt="s", user_content="u") == {"ok": True}
@@ -182,7 +182,7 @@ async def test_gemini_bad_request_and_missing_key_do_not_fall_back(monkeypatch):
         raise ValueError("bad json")
     monkeypatch.setattr(llm, "_gemini_deep", gemini)
     monkeypatch.setattr(llm, "_gemini_resting_until", 0.0)
-    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="k"))
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="k", ollama_model="qwen3:8b"))
     with pytest.raises(ValueError):
         await llm.extract_json(system_prompt="s", user_content="u")
     class ResourceExhausted(Exception):
@@ -190,6 +190,26 @@ async def test_gemini_bad_request_and_missing_key_do_not_fall_back(monkeypatch):
     def exhausted(system, user, max_tokens, **kw):
         raise ResourceExhausted("429")
     monkeypatch.setattr(llm, "_gemini_deep", exhausted)
-    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key=""))
-    with pytest.raises(ResourceExhausted):   # no key: the orchestrator pauses instead
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="", ollama_model=""))
+    with pytest.raises(ResourceExhausted):   # no fallback configured: the orchestrator pauses instead
         await llm.extract_json(system_prompt="s", user_content="u")
+
+
+
+@pytest.mark.asyncio
+async def test_gemini_quota_falls_back_to_ollama_first(monkeypatch):
+    from types import SimpleNamespace
+    import hunt.llm as llm
+    class ResourceExhausted(Exception):
+        pass
+    def gemini(system, user, max_tokens, **kw):
+        raise ResourceExhausted("429")
+    seen = []
+    async def fake_ollama(system, user, max_tokens, temperature):
+        seen.append((system, user, max_tokens, temperature)); return {"via": "ollama"}
+    monkeypatch.setattr(llm, "_gemini_deep", gemini)
+    monkeypatch.setattr(llm, "_gemini_resting_until", 0.0)
+    monkeypatch.setattr(llm, "_ollama_json", fake_ollama)
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="", ollama_model="qwen3:8b"))
+    assert await llm.extract_json(system_prompt="s", user_content="u", max_tokens=99) == {"via": "ollama"}
+    assert seen == [("s", "u", 99, 0.4)]
