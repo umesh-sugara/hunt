@@ -79,6 +79,7 @@ class Settings(BaseSettings):
     # day; with SUBMIT_MODE=auto_submit each cycle shortlists and submits, not just prepares.
     daily_continuous: bool = Field(False, alias="DAILY_CONTINUOUS")
     daily_cycle_timeout_seconds: int = Field(900, ge=60, alias="DAILY_CYCLE_TIMEOUT_SECONDS")
+    daily_discovery_minutes: int = Field(30, ge=0, alias="DAILY_DISCOVERY_MINUTES")   # continuous: 0 = every cycle
 
     stripe_secret_key: str = Field("", alias="STRIPE_SECRET_KEY")
     stripe_price_id: str = Field("", alias="STRIPE_PRICE_ID")

@@ -45,25 +45,43 @@ async def ensure_resume_pdf(artifact: TailoredArtifact) -> Path:
 
 
 def render_resume_pdf(resume: TailoredResume, out_path: Path) -> int:
-    """Render the resume and return its page count (warns when it runs past one page)."""
+    """Render the resume on one page if possible: shrink type a little, then drop trailing bullets of the
+    longest blocks. Returns the final page count (warns when it still runs past one page)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    for scale in (1.0, 0.93, 0.87):
+        pages = _build_pdf(resume, out_path, scale)
+        if pages == 1:
+            return pages
+    blocks = [list(block.bullets) for block in resume.blocks]
+    while pages > 1:
+        longest = max(range(len(blocks)), key=lambda i: len(blocks[i]), default=None)
+        if longest is None or len(blocks[longest]) <= 2:
+            break
+        blocks[longest].pop()
+        pages = _build_pdf(resume, out_path, 0.87, blocks)
+    if pages > 1:
+        log.warning("resume_pdf_exceeds_one_page", pages=pages, path=str(out_path))
+    return pages
+
+
+def _build_pdf(resume: TailoredResume, out_path: Path, scale: float, bullets: list[list[str]] | None = None) -> int:
     doc = SimpleDocTemplate(
         str(out_path),
         pagesize=LETTER,
-        leftMargin=0.7 * inch,
-        rightMargin=0.7 * inch,
-        topMargin=0.6 * inch,
-        bottomMargin=0.6 * inch,
+        leftMargin=0.7 * inch * scale,
+        rightMargin=0.7 * inch * scale,
+        topMargin=0.6 * inch * scale,
+        bottomMargin=0.6 * inch * scale,
         title=f"{resume.full_name} - Resume",
     )
-
+    k = scale
     styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="Name", parent=styles["Title"], fontName="Times-Roman", fontSize=22, leading=26, spaceAfter=2))
-    styles.add(ParagraphStyle(name="Headline", parent=styles["Normal"], fontName="Times-Italic", fontSize=12, textColor="#555555", spaceAfter=12))
-    styles.add(ParagraphStyle(name="ContactLine", parent=styles["Normal"], fontName="Times-Roman", fontSize=10, textColor="#666666", spaceAfter=14))
-    styles.add(ParagraphStyle(name="Heading", parent=styles["Heading2"], fontName="Times-Bold", fontSize=12, textColor="#222222", spaceBefore=10, spaceAfter=4))
-    styles.add(ParagraphStyle(name="Body", parent=styles["BodyText"], fontName="Times-Roman", fontSize=10.5, leading=14))
-    styles.add(ParagraphStyle(name="ResumeBullet", parent=styles["Body"], leftIndent=14, bulletIndent=4, spaceBefore=2))
+    styles.add(ParagraphStyle(name="Name", parent=styles["Title"], fontName="Times-Roman", fontSize=22 * k, leading=26 * k, spaceAfter=2))
+    styles.add(ParagraphStyle(name="Headline", parent=styles["Normal"], fontName="Times-Italic", fontSize=12 * k, textColor="#555555", spaceAfter=12 * k))
+    styles.add(ParagraphStyle(name="ContactLine", parent=styles["Normal"], fontName="Times-Roman", fontSize=10 * k, textColor="#666666", spaceAfter=14 * k))
+    styles.add(ParagraphStyle(name="Heading", parent=styles["Heading2"], fontName="Times-Bold", fontSize=12 * k, textColor="#222222", spaceBefore=10 * k, spaceAfter=4 * k))
+    styles.add(ParagraphStyle(name="Body", parent=styles["BodyText"], fontName="Times-Roman", fontSize=10.5 * k, leading=14 * k))
+    styles.add(ParagraphStyle(name="ResumeBullet", parent=styles["Body"], leftIndent=14, bulletIndent=4, spaceBefore=2 * k))
 
     story = []
     story.append(Paragraph(resume.full_name, styles["Name"]))
@@ -75,17 +93,14 @@ def render_resume_pdf(resume: TailoredResume, out_path: Path) -> int:
     if resume.summary:
         story.append(Paragraph("Summary", styles["Heading"]))
         story.append(Paragraph(resume.summary, styles["Body"]))
-        story.append(Spacer(1, 4))
+        story.append(Spacer(1, 4 * k))
 
-    for block in resume.blocks:
+    for index, block in enumerate(resume.blocks):
         story.append(Paragraph(block.heading, styles["Heading"]))
         if block.body:
             story.append(Paragraph(block.body, styles["Body"]))
-        for b in block.bullets:
+        for b in (bullets[index] if bullets is not None else block.bullets):
             story.append(Paragraph(f"• {b}", styles["ResumeBullet"]))
 
     doc.build(story)
-    pages = doc.page
-    if pages > 1:
-        log.warning("resume_pdf_exceeds_one_page", pages=pages, path=str(out_path))
-    return pages
+    return doc.page

@@ -178,6 +178,10 @@ class HostedATSSubmitter(PlatformSubmitter):
             if self.posting_identity(page.url) != identity:
                 return failure('ats_redirect_unsupported')
             upload = form.locator('input[type="file"][name="resume"], input[type="file"]#resume, input[type="file"]#_systemfield_resume, input[type="file"][name="resumeFile"], input[type="file"][aria-label="Resume"]')
+            try:  # Ashby renders the resume field after the form shell; give it time before judging
+                await upload.first.wait_for(state='attached',timeout=10000)
+            except Exception:
+                pass
             if await upload.count() != 1:
                 return failure('ats_resume_control_unverified')
             await upload.set_input_files(str(pdf))

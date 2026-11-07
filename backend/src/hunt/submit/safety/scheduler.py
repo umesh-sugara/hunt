@@ -107,6 +107,21 @@ async def retire_expired_runs(user_id: str, *, now: datetime | None = None) -> i
     return result.modified_count
 
 
+_last_discovery: dict[str, datetime] = {}
+
+
+def discovery_due(user_id: str, now: datetime | None = None) -> bool:
+    """Continuous cycles run every minute; re-reading every job board that often is waste, so discovery
+    runs at most once per DAILY_DISCOVERY_MINUTES per user (process-local; a restart discovers at once)."""
+    from hunt.config import get_settings
+    settings = get_settings()
+    if not settings.daily_continuous or settings.daily_discovery_minutes == 0:
+        return True
+    now = now or datetime.now(timezone.utc)
+    last = _last_discovery.get(user_id)
+    return last is None or now - last >= timedelta(minutes=settings.daily_discovery_minutes)
+
+
 async def auto_shortlist(user_id: str, limit: int) -> int:
     """Continuous auto-submit: top the shortlist up to `limit` with the best-ranked new jobs, so no human
     shortlisting is needed and an idle cycle never grows the queue."""
@@ -197,15 +212,17 @@ async def execute_daily_run(user, run):
                     admitted_job_ids=ids,guard=guard)
                 summary.update(submitted=done.submitted,prepared=done.prepared,queued_for_review=done.queued_for_review,
                     failed=done.failed,captcha_paused=sorted(done.captcha_paused or set()))
-            await stage('discovery')
-            factories = {'remotive':RemotiveSource,'linkedin':LinkedinPublicSource,'greenhouse':GreenhouseBoardSource,
-                'lever':LeverBoardSource,'ashby':AshbyBoardSource}
-            sources = [factories[name]() for name in user.settings.daily_sources if name in factories]
-            outcomes = {}
-            jobs = await hunt(user_id=str(user.id),sources=sources,query=user.settings.daily_query,
-                per_source_limit=get_settings().daily_per_source_limit,guard=guard,source_outcomes=outcomes)
-            summary['discovered'] = len(jobs)
-            summary['source_failures'] = sum(value=='failed' for value in outcomes.values())
+            if discovery_due(str(user.id)):
+                await stage('discovery')
+                factories = {'remotive':RemotiveSource,'linkedin':LinkedinPublicSource,'greenhouse':GreenhouseBoardSource,
+                    'lever':LeverBoardSource,'ashby':AshbyBoardSource}
+                sources = [factories[name]() for name in user.settings.daily_sources if name in factories]
+                outcomes = {}
+                jobs = await hunt(user_id=str(user.id),sources=sources,query=user.settings.daily_query,
+                    per_source_limit=get_settings().daily_per_source_limit,guard=guard,source_outcomes=outcomes)
+                _last_discovery[str(user.id)] = datetime.now(timezone.utc)
+                summary['discovered'] = len(jobs)
+                summary['source_failures'] = sum(value=='failed' for value in outcomes.values())
             if not live:
                 await stage('preparation')
                 prepared = await run_daily_submits(user_id=str(user.id),target_total_today=user.settings.daily_prepare_limit,

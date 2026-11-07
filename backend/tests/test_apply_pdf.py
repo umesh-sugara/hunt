@@ -53,3 +53,17 @@ async def test_packet_pdfs_are_separate_immutable_and_ignore_legacy(tmp_path, mo
     first.id = None
     with pytest.raises(ValueError, match="persisted_artifact_required"):
         await ensure_resume_pdf(first)
+
+
+def test_long_resume_is_fitted_to_one_page(tmp_path):
+    from pypdf import PdfReader
+    bullet = "Built and operated a production retrieval pipeline serving thousands of daily users with evals and tracing"
+    resume = TailoredResume(
+        full_name="Alice Example", headline="AI Engineer", contact_line="alice@example.com",
+        summary="Engineer with Python, LLM and data pipeline experience. " * 4,
+        blocks=[ResumeBlock(heading=f"Role {i}", bullets=[bullet] * 9) for i in range(4)],
+    )
+    out = tmp_path / "long.pdf"
+    assert render_resume_pdf(resume, out) == 1
+    assert len(PdfReader(str(out)).pages) == 1
+    assert len(resume.blocks[0].bullets) == 9   # the caller's resume is never mutated

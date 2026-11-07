@@ -245,7 +245,7 @@ def test_render_resume_pdf_returns_page_count_and_warns_when_long(tmp_path):
     short = TailoredResume(full_name="A", headline="h", summary="s", blocks=[ResumeBlock(heading="Skills", bullets=["Python"])])
     assert pdf.render_resume_pdf(short, tmp_path / "s.pdf") == 1
     long = TailoredResume(full_name="A", headline="h", summary="s",
-        blocks=[ResumeBlock(heading="Experience", bullets=[f"Bullet number {i} " * 6 for i in range(120)])])
+        blocks=[ResumeBlock(heading=f"Role {j}", bullets=[f"Bullet number {i} " * 6 for i in range(2)]) for j in range(40)])
     with patch.object(pdf, "log") as log:
         assert pdf.render_resume_pdf(long, tmp_path / "l.pdf") >= 2
     assert log.warning.called

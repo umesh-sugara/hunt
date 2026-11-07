@@ -514,3 +514,19 @@ async def test_retire_and_auto_shortlist_queries_without_db(monkeypatch):
     assert seen[2][1]=={'$set':{'status':'shortlisted'}}
     assert await scheduler.auto_shortlist('u1',50)==0   # full shortlist: nothing promoted
     assert len(seen)==3
+
+
+def test_continuous_discovery_runs_at_most_once_per_interval(monkeypatch):
+    from types import SimpleNamespace
+    from hunt import config
+    from hunt.submit.safety import scheduler
+    now=datetime(2026,11,7,6,0,tzinfo=timezone.utc)
+    monkeypatch.setattr(scheduler,'_last_discovery',{})
+    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_continuous=True,daily_discovery_minutes=30))
+    assert scheduler.discovery_due('u1',now)
+    scheduler._last_discovery['u1']=now
+    assert not scheduler.discovery_due('u1',now+timedelta(minutes=29))
+    assert scheduler.discovery_due('u1',now+timedelta(minutes=30))
+    assert scheduler.discovery_due('u2',now)
+    monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_continuous=False,daily_discovery_minutes=30))
+    assert scheduler.discovery_due('u1',now+timedelta(minutes=1))   # daily mode always discovers
