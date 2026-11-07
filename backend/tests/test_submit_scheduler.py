@@ -61,6 +61,14 @@ def test_naukri_late_night():
     assert ok is False
 
 
+@pytest.mark.parametrize('platform', ['greenhouse', 'lever', 'ashby'])
+@pytest.mark.parametrize('hour', [0, 3, 22, 23])
+def test_hosted_ats_boards_are_24_7(platform, hour):
+    # Company-hosted ATS forms carry no account of Umesh's, so there is no ban risk off-hours.
+    ok, _ = is_active(platform, _utc_from_ist(2026, 5, 11, hour, 30))
+    assert ok is True
+
+
 def test_wellfound_is_24_7():
     # 3 AM IST → 21:30 UTC previous day
     ok, _ = is_active("wellfound", _utc_from_ist(2026, 5, 11, 3, 0))

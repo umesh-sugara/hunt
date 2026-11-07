@@ -24,9 +24,11 @@ _IST_TZ = timezone(_IST_OFFSET, name="IST")
 # Each entry: (start_time, end_time, tz)
 ACTIVE_HOURS: dict[str, list[tuple[time, time, timezone]]] = {
     "workday": [(time(8, 0), time(22, 0), _IST_TZ)],
-    "greenhouse": [(time(8, 0), time(22, 0), _IST_TZ)],
-    "lever": [(time(8, 0), time(22, 0), _IST_TZ)],
-    "ashby": [(time(8, 0), time(22, 0), _IST_TZ)],
+    # Company-hosted ATS forms: no account of the user's to protect, and global employers read them in
+    # their own daytime, so they run 24/7 (Umesh, 2026-11-07). Daily caps still apply.
+    "greenhouse": [(time(0, 0), time(23, 59, 59, 999999), timezone.utc)],
+    "lever": [(time(0, 0), time(23, 59, 59, 999999), timezone.utc)],
+    "ashby": [(time(0, 0), time(23, 59, 59, 999999), timezone.utc)],
     "linkedin_easy_apply": [
         (time(9, 0), time(11, 0), _IST_TZ),
         (time(14, 0), time(16, 0), _IST_TZ),
