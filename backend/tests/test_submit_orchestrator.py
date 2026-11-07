@@ -1044,3 +1044,35 @@ async def test_flagged_job_ids_reads_needs_human_review_rows(monkeypatch):
     monkeypatch.setattr(flow, "Application", fake_app)
     out = await flow._flagged_job_ids("u1")
     assert out == ids and len(seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_provider_quota_pauses_without_failing_jobs(app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch):
+    await _make_job("u1", "naukri", "AlphaCo", "x1")
+    await _make_job("u1", "naukri", "BetaCo", "x2")
+    calls = []
+
+    class ResourceExhausted(Exception):
+        pass
+
+    async def quota_tailor(*, user_id: str, job_id: str):
+        calls.append(job_id)
+        raise ResourceExhausted("429 quota")
+
+    monkeypatch.setattr("hunt.submit.orchestrator.tailor_with_critic", quota_tailor)
+    summary = await run_daily_submits(user_id="u1", target_total_today=5)
+    assert len(calls) == 1 and summary.provider_limited     # stopped at the first quota error
+    assert await Application.find(Application.user_id == "u1").to_list() == []   # both jobs stay queued
+
+
+@pytest.mark.asyncio
+async def test_tailor_bug_is_recorded_so_it_is_not_retried(app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch):
+    await _make_job("u1", "naukri", "AlphaCo", "x1")
+
+    async def broken_tailor(*, user_id: str, job_id: str):
+        raise ValueError("bad model output")
+
+    monkeypatch.setattr("hunt.submit.orchestrator.tailor_with_critic", broken_tailor)
+    await run_daily_submits(user_id="u1", target_total_today=5)
+    apps = await Application.find(Application.user_id == "u1").to_list()
+    assert len(apps) == 1 and apps[0].status == "failed" and apps[0].skip_reason == "tailor_failed:ValueError"

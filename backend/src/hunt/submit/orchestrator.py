@@ -128,6 +128,7 @@ class RunSummary:
     skipped_active_hours: int = 0
     skipped_rate_limit: int = 0
     skipped_critic: int = 0
+    provider_limited: bool = False
     skipped_no_submitter: int = 0
     queued_for_review: int = 0  # review-first platform: packet parked for approval
     skipped_in_review: int = 0  # job already has a pending/rejected packet
@@ -178,6 +179,10 @@ async def _flagged_job_ids(user_id: str) -> list:
             continue
     return ids
 
+
+# LLM provider errors that say "later", never "this job is bad".
+_PROVIDER_LIMIT_ERRORS = {"ResourceExhausted", "ServiceUnavailable", "TooManyRequests", "DeadlineExceeded",
+                          "RateLimitError", "InternalServerError"}
 
 # Outcomes a continuous cycle must not retry on its own: they need a person or are final.
 _SETTLED_STATUSES = ["blacklisted", "failed", "blocked_by_critic", "captcha", "needs_human_review",
@@ -396,6 +401,12 @@ async def run_daily_submits(
         except Exception as exc:  # noqa: BLE001
             summary.failed += 1
             await rate_limiter.release(reservation)
+            if type(exc).__name__ in _PROVIDER_LIMIT_ERRORS:
+                # Quota or outage, not this job's fault: leave the job queued and stop this cycle's
+                # tailoring; the next cycle tries again.
+                log.warning("submit_paused_provider_limit", user_id=user_id, error=type(exc).__name__)
+                summary.provider_limited = True
+                break
             if not prepare_only:  # record it, or the next cycle tailors the same job again
                 await _persist_skip(user_id=user_id, job=job, tier=SubmitTier.SKIP, status=SubmitStatus.FAILED,
                                     skip_reason=f"tailor_failed:{type(exc).__name__}")
