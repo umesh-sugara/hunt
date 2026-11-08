@@ -271,6 +271,63 @@ def _normalize_separators(resume) -> None:
         block.bullets = [fix(b) for b in block.bullets]
 
 
+_CORE_STACK_HEADING = re.compile(r"^\s*core\s+stack\s*:?\s*$", re.I)
+
+
+def _fold_core_stack_block(resume) -> None:
+    """The prompt asks for a 'Core stack:' line; the model sometimes makes it a section of its own, which ATS
+    parsers (and the heading gate) reject. Fold it into Skills as one line, in place."""
+    core = [b for b in resume.blocks if _CORE_STACK_HEADING.match(b.heading or "")]
+    if not core:
+        return
+    items = [x.strip() for b in core for x in ([b.body] if b.body else []) + b.bullets if x and x.strip()]
+    rest = [b for b in resume.blocks if b not in core]
+    line = ["Core stack: " + ", ".join(items)] if items else []
+    skills = next((b for b in rest if (b.heading or "").strip().lower() == "skills"), None)
+    if skills is not None:
+        skills.bullets = line + skills.bullets
+    elif line:
+        at = resume.blocks.index(core[0])
+        rest.insert(len([b for b in resume.blocks[:at] if b not in core]),
+                    type(core[0])(heading="Skills", bullets=line))
+    resume.blocks = rest
+
+
+# 'Senior', 'Sr.', 'senior-level' as a standalone word; an optional article before it is re-chosen afterwards.
+# Glued forms ('Senior/Lead', '(Senior)', 'senior-most', 'SR-71') are left alone and still go to the gate.
+_SENIOR_CLAIM = re.compile(r"(?<![\w/(-])(?:(\b[Aa]n?)\s+)?(?:senior-level|senior|sr\.|sr)(?![\w/)-])\s*", re.I)
+
+
+def _strip_unsupported_seniority(persona, resume) -> None:
+    """Drop 'Senior'/'Sr.' from the headline and summary when no real title of the persona carries it.
+    Deleting an unsupported adjective keeps the text truthful, so the model's habit never fails the gate."""
+    if not isinstance(persona, PersonaIn):
+        return
+    titles = " ".join([persona.headline or "", *(e.title for e in persona.experiences)]).lower()
+    if re.search(r"\b(?:senior|sr)\b", titles):
+        return
+
+    def fix(text):
+        if not text or not _SENIOR_CLAIM.search(text):
+            return text
+
+        def drop(m):
+            article = m.group(1)
+            if not article:
+                return ""
+            nxt = text[m.end():m.end() + 1]
+            word = ("an" if nxt.lower() in "aeiou" and nxt else "a")
+            return (word.capitalize() if article[0].isupper() else word) + " "
+
+        out = _SENIOR_CLAIM.sub(drop, text)
+        out = re.sub(r"[ \t]{2,}", " ", out)
+        out = re.sub(r"[ \t]+([.,;:!?])", r"\1", out).strip()
+        out = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
+        return out
+
+    resume.headline, resume.summary = fix(resume.headline), fix(resume.summary)
+
+
 async def tailor_with_critic(
     *,
     user_id: str,
@@ -308,6 +365,8 @@ async def tailor_with_critic(
             jd_profile=jd_profile,
         )
         _normalize_separators(artifact.resume)
+        _strip_unsupported_seniority(persona, artifact.resume)
+        _fold_core_stack_block(artifact.resume)
         # Deterministic ATS gate before the critic: cheap, and no LLM call is spent on a resume
         # that already fails the keyword check while a retry is still available.
         failures = _validate_artifact(persona, artifact, company=job.company, jd_description=job.description)

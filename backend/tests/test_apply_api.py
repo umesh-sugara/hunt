@@ -579,3 +579,61 @@ async def test_flags_for_human_block_auto_submit(monkeypatch):
     clean = CriticVerdict(verdict="pass", score=.95, issues=[])
     await _run_flow(monkeypatch, _gate_persona(), [out], [clean], "Python LangGraph role", submit_after_pass=True)
     attempt.assert_awaited_once()
+
+
+def test_unsupported_senior_is_stripped_before_the_gate():
+    # qwen3 keeps writing 'Senior' into headline/summary; dropping an unsupported adjective is truthful,
+    # and it stops every packet failing the fabrication gate on its last attempt (2026-11-08).
+    from hunt.apply.orchestrator import _strip_unsupported_seniority
+    out = _out(headline="Senior AI Engineer", summary="Sr. AI engineer building agents. Senior-level Python.")
+    _strip_unsupported_seniority(_gate_persona(), out.resume)
+    assert out.resume.headline == "AI Engineer"
+    assert "senior" not in out.resume.summary.lower() and "sr" not in out.resume.summary.lower().split()
+    assert not any("seniority" in f for f in _fails(_gate_persona(), out))
+    kept = _out(headline="Senior AI Engineer")
+    _strip_unsupported_seniority(_gate_persona().model_copy(update={"headline": "Senior AI Engineer"}), kept.resume)
+    assert kept.resume.headline == "Senior AI Engineer"
+    lead = _out(headline="Lead AI Engineer")
+    _strip_unsupported_seniority(_gate_persona(), lead.resume)
+    assert lead.resume.headline == "Lead AI Engineer"   # other words still go to the gate
+
+
+def test_core_stack_block_folds_into_skills():
+    # The prompt asks for a 'Core stack:' line; qwen3 makes it a section heading, which the ATS gate rejects.
+    from hunt.apply.models import ResumeBlock
+    from hunt.apply.orchestrator import _fold_core_stack_block
+    out = _out()
+    out.resume.blocks = [ResumeBlock(heading="Core stack:", bullets=["Python", "LangGraph"]),
+                         ResumeBlock(heading="Experience", bullets=["Built LangGraph agents with Python"]),
+                         ResumeBlock(heading="Skills", bullets=["FastAPI"])]
+    _fold_core_stack_block(out.resume)
+    assert [b.heading for b in out.resume.blocks] == ["Experience", "Skills"]
+    assert out.resume.blocks[1].bullets == ["Core stack: Python, LangGraph", "FastAPI"]
+    alone = _out()
+    alone.resume.blocks = [ResumeBlock(heading="Core Stack", body="Python, LangGraph"),
+                           ResumeBlock(heading="Experience", bullets=["Built LangGraph agents with Python"])]
+    _fold_core_stack_block(alone.resume)
+    assert [(b.heading, b.bullets) for b in alone.resume.blocks][0] == ("Skills", ["Core stack: Python, LangGraph"])
+    assert not any("heading" in f for f in _fails(_gate_persona(), alone))
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Worked as a senior AI engineer.", "Worked as an AI engineer."),
+    ("A Senior engineer who ships.", "An engineer who ships."),
+    ("Built X. Senior engineer who ships.", "Built X. Engineer who ships."),
+    ("Reported to the senior.", "Reported to the."),
+    ("Sr. AI engineer.", "AI engineer."),
+    ("Senior-level Python.", "Python."),
+    ("A senior data engineer.", "A data engineer."),
+    ("Para one.\n\nPara two.", "Para one.\n\nPara two."),
+    ("Built agents with LangGraph.", "Built agents with LangGraph."),
+    ("Senior/Lead AI Engineer", "Senior/Lead AI Engineer"),
+    ("AI Engineer (Senior)", "AI Engineer (Senior)"),
+    ("senior-most leader", "senior-most leader"),
+    ("Seniority matters.", "Seniority matters."),
+])
+def test_senior_strip_keeps_text_well_formed(text, expected):
+    from hunt.apply.orchestrator import _strip_unsupported_seniority
+    out = _out(summary=text)
+    _strip_unsupported_seniority(_gate_persona(), out.resume)
+    assert out.resume.summary == expected
