@@ -28,28 +28,59 @@ def hosted_ats_platform(url: str) -> str | None:
         return None
 
 
+# The text of the option picked in a react-select style combobox ('' while nothing is picked): the chosen value
+# is rendered in a sibling *singleValue / *multiValue node, never in the combobox input itself.
+_COMBO_SELECTED_JS = """const selectedText = f => {
+  let a = f;
+  for (let i = 0; i < 6 && a; i++) {
+    a = a.parentElement;
+    if (!a || a.querySelectorAll('input[role="combobox"]').length > 1) break;
+    const s = a.querySelector('[class*="singleValue"],[class*="single-value"],[class*="multiValue"],[class*="multi-value"]');
+    if (s) return String(s.textContent || '').trim();
+  }
+  return '';
+};"""
+
 # Every visible required control is valid/filled and no Ashby required question lacks a control.
-_READY_JS = """el =>
-[...el.querySelectorAll('input,select,textarea')].filter(field => field.getClientRects().length && !field.disabled)
-.every(field => field.checkValidity()) &&
-[...el.querySelectorAll('[aria-required="true"]')]
-.filter(field => field.getClientRects().length && !field.disabled)
-.every(field => field.type==='checkbox' || field.getAttribute('role')==='checkbox'
-    ? field.checked || field.getAttribute('aria-checked')==='true'
-    : !!String(field.value || field.querySelector('input')?.value || '').trim()) &&
-![...el.querySelectorAll('.ashby-application-form-question-title[class*="_required_"]')]
+_READY_JS = "el => {" + _COMBO_SELECTED_JS + """
+  return [...el.querySelectorAll('input,select,textarea')].filter(field => field.getClientRects().length && !field.disabled)
+    .every(field => field.checkValidity()) &&
+  [...el.querySelectorAll('[aria-required="true"]')]
+    .filter(field => field.getClientRects().length && !field.disabled)
+    .every(field => field.type==='checkbox' || field.getAttribute('role')==='checkbox'
+        ? field.checked || field.getAttribute('aria-checked')==='true'
+        : field.getAttribute('role')==='combobox'
+            ? !!selectedText(field)
+            : !!String(field.value || field.querySelector('input')?.value || '').trim()) &&
+  ![...el.querySelectorAll('.ashby-application-form-question-title[class*="_required_"]')]
     .some(label => {
         if (label.control) return false;
         const box = label.closest('fieldset, .ashby-application-form-field-entry');
+        const combo = box && box.querySelector('input[role="combobox"]');
+        if (combo) return !combo.value.trim();
         return !(box && box.querySelector('input[type="radio"]:checked, button[data-option][aria-pressed="true"]'));
-    })"""
+    });
+}"""
 
 # Required questions still empty, each tagged data-hunt-q=<index> (radio options data-hunt-opt/-lbl=<q>-<n>).
-# kind: text | radio | yesno | select | checkbox | unsupported (a control HUNT cannot fill, e.g. a combobox).
-_REQUIRED_QUESTIONS_JS = r"""el => {
+# kind: text | radio | yesno | select | combobox (react-select, options read by opening it) | autocomplete
+# (Ashby location: type and pick) | checkbox | unsupported (a control HUNT cannot fill).
+_REQUIRED_QUESTIONS_JS = "el => {" + _COMBO_SELECTED_JS + r"""
   const shown = n => !!n && n.getClientRects().length > 0;
-  const clean = s => String(s || '').replace(/\*/g, '').replace(/\s+/g, ' ').trim();
-  const labelOf = f => clean([...(f.labels || [])].map(x => x.textContent).join(' ') || f.getAttribute('aria-label') || f.placeholder);
+  // Required markers: '*' and Lever's heavy asterisk U+2731 (plus its look-alikes).
+  const clean = s => String(s || '').replace(/[*\u2731\u2732\u2733\u2217\uff0a]/g, '').replace(/\s+/g, ' ').trim();
+  // Lever titles a custom question by .application-label (its inputs only carry a placeholder).
+  const leverTitle = f => {
+    const li = f.closest('li.application-question');
+    const t = li && li.querySelector('.application-label .text, .application-label');
+    if (!t) return '';
+    const copy = t.cloneNode(true);
+    copy.querySelectorAll('.required').forEach(x => x.remove());
+    return clean(copy.textContent);
+  };
+  const labelledBy = f => { const id = f.getAttribute('aria-labelledby'); const n = id && document.getElementById(id); return n ? n.textContent : ''; };
+  const labelOf = f => clean([...(f.labels || [])].map(x => x.textContent).join(' ') || labelledBy(f)
+    || leverTitle(f) || f.getAttribute('aria-label') || f.placeholder);
   const required = f => f.required || f.getAttribute('aria-required') === 'true';
   const out = [], radioNames = new Set();
   const add = (node, item) => { node.setAttribute('data-hunt-q', String(out.length)); out.push(item); };
@@ -64,8 +95,13 @@ _REQUIRED_QUESTIONS_JS = r"""el => {
   };
   for (const f of el.querySelectorAll('input, textarea')) {
     if (!shown(f) || f.disabled || f.readOnly || !required(f) || String(f.value || '').trim()) continue;
+    if (f.getAttribute('aria-hidden') === 'true') continue;  // react-select's invisible `required` companion input
     if (!['text', 'textarea', 'url', 'number', 'tel', ''].includes(f.type)) continue;
-    add(f, {kind: f.getAttribute('role') === 'combobox' ? 'unsupported' : 'text', type: f.type, question: labelOf(f), options: []});
+    if (f.getAttribute('role') === 'combobox') {
+      if (!selectedText(f)) add(f, {kind: 'combobox', type: 'combobox', question: labelOf(f), options: []});
+      continue;
+    }
+    add(f, {kind: 'text', type: f.type, question: labelOf(f), options: []});
   }
   for (const label of el.querySelectorAll('.ashby-application-form-question-title[class*="_required_"]')) {
     if (label.control) continue;
@@ -77,6 +113,11 @@ _REQUIRED_QUESTIONS_JS = r"""el => {
     if (box.querySelector('button[data-option="yes"]') && box.querySelector('button[data-option="no"]')) {
       if (!box.querySelector('button[data-option][aria-pressed="true"]'))
         add(box, {kind: 'yesno', type: 'yesno', question, options: ['Yes', 'No']});
+      continue;
+    }
+    const combo = box.querySelector('input[role="combobox"]');
+    if (combo) {
+      if (!combo.value.trim()) add(combo, {kind: 'autocomplete', type: 'autocomplete', question, options: []});
       continue;
     }
     add(box, {kind: 'unsupported', type: '', question, options: []});
@@ -104,13 +145,33 @@ _REQUIRED_QUESTIONS_JS = r"""el => {
 
 # Free-text questions answered from fixed outward quotes (D:/hunt/CLAUDE.md), never by the LLM.
 _FIXED_ANSWERS = (
-    (re.compile(r'notice', re.I), '30 days'),
+    (re.compile(r'notice|how soon\b.{0,40}\b(join|start)', re.I), '30 days'),
     (re.compile(r'expect\w*.*(ctc|salary|compensation|pay)|(ctc|salary|compensation|pay).*expect', re.I), '35 LPA'),
     (re.compile(r'current.*(ctc|salary|compensation|pay)', re.I), '22 LPA CTC'),
 )
 # Facts not in the persona or identity/secret fields: leave unanswered so the job is parked.
-_PARK_QUESTION = re.compile(r'password|passport|aadhaar|\bpan\b|ssn|social security|date of birth|\bdob\b', re.I)
-_EVASIVE_ANSWER = re.compile(r"not available|don't have|do not have|cannot provide|\bn/a\b|not sure", re.I)
+# A street address / postal code is never in the persona, so it is parked rather than generated.
+_PARK_QUESTION = re.compile(r'password|passport|aadhaar|\bpan\b|ssn|social security|date of birth|\bdob\b'
+                            r'|(?<!mail )(?<!mail-)(?<!mail)(?<!\bip )(?<!site )(?<!web )(?<!url )\baddress\b'
+                            r'|\bzip\b|postal\s*code|post\s?code|\bpin\s?code\b', re.I)
+# Facts only a record could settle (school grades, past employer counts): never guessed.
+_ACADEMIC_FACT = re.compile(r'high[- ]school|\bgrades?\b|native[- ]language|mother tongue|(number|how many)\s+(of\s+)?companies', re.I)
+_EVASIVE_ANSWER = re.compile(r"not available|don't have|do not have|cannot provide|\bn/a\b|not sure"
+                             r"|upon request|(available|provided?) on request|will provide|to be (shared|discussed)", re.I)
+# Required markers: '*', Lever's heavy asterisk U+2731 and its look-alikes.
+_REQ_MARK = re.compile(r'[*✱✲✳∗＊]')
+_FIRST_NAME_LABEL = re.compile(r'^(legal\s+)?(first|given)\s+name\s*(\(.*\))?\s*:?$')
+_LAST_NAME_LABEL = re.compile(r'^(legal\s+)?(last|family|sur)\s?name\s*(\(.*\))?\s*:?$')
+# Questions settled by fixed facts when the answer is one of the listed options.
+_NATIONALITY_QUESTION = re.compile(r'\b(nationalit\w*|citizenship)\b', re.I)
+# Needs a residence term ("based" alone is also how a role's location is asked) and must not be about the role.
+_WORK_COUNTRY_QUESTION = re.compile(r'country.{0,40}\b(currently|reside|residing|live|living)\b'
+                                    r'|\b(currently|reside|residing|live|living)\b.{0,30}country', re.I)
+_ROLE_REF = re.compile(r'\b(role|job|position|opening|vacancy|office|team|company)\b', re.I)
+_EEO_QUESTION = re.compile(r'\b(gender|race|ethnic\w*|veteran|disabilit\w*|sexual orientation|pronouns?)\b', re.I)
+_DECLINE_OPTION = re.compile(r"prefer not|decline|do(?: not|n't) (?:wish|want)|rather not|not to (?:say|disclose)", re.I)
+_INDIA_OPTION = re.compile(r'\s*(india|indian)\s*', re.I)
+_LOCATION_QUESTION = re.compile(r'locat|\bcity\b|where.{0,30}(based|live|reside)', re.I)
 # Contact fields answered only from settings (APPLICANT_PHONE / APPLICANT_LINKEDIN_URL); unset = park.
 # The label must BE the contact field ("Phone number", "LinkedIn profile"); a question that merely
 # mentions the word ("mobile app experience", "heard about us on LinkedIn?") is a normal question.
@@ -202,7 +263,7 @@ def _yes_no_fact(question: str, job_country: str | None) -> str | None:
 def _contact_answer(question: str, input_type: str, settings) -> str | None:
     """The configured phone/LinkedIn for a contact field, '' when that field is asked but not configured
     (or is any other link), None when the question is not a contact field."""
-    q = question.strip()
+    q = _REQ_MARK.sub('', question).strip()
     if input_type == 'tel' or _PHONE_FIELD.match(q):
         return settings.applicant_phone.strip()
     if _PHONE_ASK.search(q):
@@ -212,6 +273,37 @@ def _contact_answer(question: str, input_type: str, settings) -> str | None:
     if input_type == 'url' or _LINK_QUESTION.search(q):
         return ''
     return None
+
+
+def _fixed_option(question: str, options: list[str], job_country: str | None) -> str | None:
+    """The listed option settled by fixed facts, 'park' for a work-status or demographic question that cannot
+    be answered for sure, None when these facts do not cover the question (the choice LLM then decides)."""
+    nationality = bool(_NATIONALITY_QUESTION.search(question))
+    india = next((o for o in options if _INDIA_OPTION.fullmatch(o)), None)
+    fact = _yes_no_fact(question, job_country)
+    if fact == 'park':
+        return india if nationality and india else 'park'
+    if fact:
+        return next((o for o in options if re.match(rf'\s*{fact}\b', o, re.I)), None)
+    if (nationality or _WORK_COUNTRY_QUESTION.search(question) and not _ROLE_REF.search(question)) and india:
+        return india
+    if _EEO_QUESTION.search(question):  # a demographic is never chosen for him: decline, or park
+        return next((o for o in options if _DECLINE_OPTION.search(o)), 'park')
+    if len(options) == 1 and _CONSENT_QUESTION.search(question) and not _FACT_CLAIM.search(question):
+        return options[0]  # an acknowledgement that states no fact about him
+    return None
+
+
+async def _eval_retry(locator, js, tries=3):
+    """locator.evaluate that survives the page re-rendering underneath it (resume parse, hydration)."""
+    from playwright.async_api import Error as PlaywrightError
+    for attempt in range(tries):
+        try:
+            return await locator.evaluate(js)
+        except PlaywrightError as exc:
+            if attempt == tries - 1 or not re.search(r'Execution context was destroyed|not attached|detached', str(exc)):
+                raise
+            await asyncio.sleep(.3)
 
 
 def _candidate_facts(persona, job) -> str:
@@ -226,6 +318,45 @@ def _candidate_facts(persona, job) -> str:
         '- Notice period 30 days. Current CTC 22 LPA. Expected CTC 35 LPA.',
         f"- This job's location: {job.location or 'not stated'}.",
     ]))
+
+
+# Greenhouse job-boards is a Remix app: the server-rendered form is visible long before React hydrates, and
+# hydration resets every controlled input (and the resume binding) to empty. Nothing may be filled before it.
+_HYDRATION_TIMEOUT_MS = 20000
+_NEEDS_HYDRATION_JS = """() => typeof window.__remixContext !== 'undefined' || typeof window.__reactRouterContext !== 'undefined'
+    || !!document.querySelector('[class*="remix-css"]')"""
+_REACT_HYDRATED_JS = """() => { const el = document.querySelector('form input, form textarea');
+  return !!el && Object.keys(el).some(k => k.startsWith('__reactProps$') || k.startsWith('__reactFiber$')); }"""
+# A challenge a person must solve. Only the invisible reCAPTCHA badge (an anchor iframe with size=invisible) every
+# Greenhouse board carries is not one: an anchor showing a checkbox (size=normal or no size) is, and an hCaptcha
+# widget stays hidden until Submit is pressed.
+_CAPTCHA_PRESENT = ('input[autocomplete="one-time-code"], '
+                    'iframe[src*="captcha"]:not([src*="size=invisible"]):visible, '
+                    'iframe[src*="challenge"]:visible')
+_CHALLENGE_SHOWN = ('iframe[src*="bframe"]:visible, iframe[src*="hcaptcha.com"][src*="challenge"]:visible, '
+                    'iframe[title*="challenge" i]:visible, iframe[src*="challenges.cloudflare.com"]:visible')
+# After the automated click: the form is still there and says something is required/invalid.
+_VALIDATION_ERRORS_JS = r"""() => {
+  const shown = n => n.getClientRects().length > 0;
+  const form = document.querySelector('#form[role="tabpanel"], form');
+  if (!form) return false;
+  if ([...form.querySelectorAll('[aria-invalid="true"], input:invalid, textarea:invalid, select:invalid')].some(shown)) return true;
+  return [...form.querySelectorAll('[role="alert"], [class*="error" i]')].some(n => shown(n) && n.textContent.length < 300
+    && /\b(required|invalid)\b|please (enter|fill|select|provide|complete)/i.test(n.textContent));
+}"""
+
+
+# After a resume upload the page may re-render and wipe what was typed (autofill, parse, hydration). Poll the
+# text/email values until they have not changed for _SETTLE_QUIET_S, but never longer than _SETTLE_MAX_S.
+_SETTLE_POLL_S, _SETTLE_QUIET_S, _SETTLE_MAX_S = .5, 2.0, 6.0
+_FIELD_VALUES_JS = """el => [...el.querySelectorAll('input')].filter(i => ['text', 'email'].includes(i.type)
+    && i.getClientRects().length).map(i => i.value)"""
+# The board answers a closed or unknown Greenhouse job with a redirect to the board index carrying ?error=true.
+_GOTO_TIMEOUT_MS = 30000
+
+
+def _closed_job_redirect(platform_name: str, hops) -> bool:
+    return platform_name == 'greenhouse' and any('error=true' in str(hop) for hop in hops)
 
 
 class HostedATSSubmitter(PlatformSubmitter):
@@ -249,6 +380,79 @@ class HostedATSSubmitter(PlatformSubmitter):
             return tuple(parts[:2])
         return None
 
+    async def _fill_identity(self, page, form, identity, *, email, name, mode):
+        """Fill the name/e-mail/legal-name fields; returns a failure reason or None.
+
+        mode 'initial' always types the value; 'refill' retypes only a field that no longer holds it (the page
+        re-rendered after the resume upload); 'strict' fails instead of retyping, as the last look before the
+        automated click."""
+        parts = name.split()
+        fields = await form.locator('input:visible').all()
+        for field in fields:
+            if self.posting_identity(page.url) != identity:
+                return 'ats_redirect_unsupported'
+            metadata = await field.evaluate("""el => ({type:el.type, name:el.name, id:el.id,
+                label:[...(el.labels||[])].map(x=>x.textContent).join(' '), aria:el.getAttribute('aria-label')||''})""")
+            if metadata['type'] not in ('text', 'email'):
+                continue
+            label = re.sub(r'\s+', ' ', _REQ_MARK.sub('', ' '.join((metadata['label'], metadata['aria'])))).strip().lower()
+            key = (metadata['name'] or metadata['id']).lower()
+            first, last = _FIRST_NAME_LABEL.match(label), _LAST_NAME_LABEL.match(label)
+            value = None
+            if label in ('email', 'email address') or key in ('email', 'email_address', '_systemfield_email'):
+                value = str(email)
+            elif label in ('full name', 'name') or key in ('name', 'full_name', '_systemfield_name'):
+                value = name
+            elif first or key in ('first_name', 'firstname'):
+                value = parts[0]
+            elif last or key in ('last_name', 'lastname'):
+                # "Legal last name (as per Aadhaar)" is his surname; a plain last-name box keeps the rest of the name
+                legal = last and last.group(1)
+                value = parts[-1] if legal and len(parts) > 1 else name.split(maxsplit=1)[1] if len(parts) > 1 else None
+            if value:
+                if await field.is_disabled() or await field.get_attribute('readonly') is not None:
+                    if await field.input_value() != value:
+                        return 'ats_prefilled_identity_mismatch'
+                    continue
+                if mode != 'initial' and await field.input_value() == value:
+                    continue
+                if mode == 'strict':
+                    return 'ats_values_reverted_after_fill'
+                await field.fill(value)
+                await field.blur()
+                if await field.input_value() != value:
+                    return 'ats_field_readback_failed'
+        return None
+
+    async def _wait_form_settled(self, form) -> None:
+        """Wait until the form's text/email values stop changing (bounded), so a late wipe is seen by the refill."""
+        loop = asyncio.get_running_loop()
+        start = changed = loop.time()
+        last = None
+        while True:
+            try:
+                values = await _eval_retry(form, _FIELD_VALUES_JS)
+            except Exception:
+                values = None
+            now = loop.time()
+            if values != last:
+                last, changed = values, now
+            if now - changed >= _SETTLE_QUIET_S or now - start >= _SETTLE_MAX_S:
+                return
+            await asyncio.sleep(_SETTLE_POLL_S)
+
+    async def _combobox_options(self, form, node) -> list[str]:
+        """Open a react-select, read its listed options, close it again."""
+        await node.click(timeout=5000)
+        options = form.page.locator('[role="option"]:visible')
+        try:
+            await options.first.wait_for(state='visible', timeout=3000)
+            listed = [re.sub(r'\s+', ' ', t).strip() for t in await options.all_text_contents()]
+        except Exception:
+            listed = []
+        await form.page.keyboard.press('Escape')
+        return [o for o in listed if o]
+
     async def _answer_required(self, form, *, job, artifact, persona) -> bool:
         """Answer every required empty question, or fill nothing and return False (the job parks).
 
@@ -257,8 +461,14 @@ class HostedATSSubmitter(PlatformSubmitter):
         anything the LLM is unsure about park the form."""
         from hunt.config import get_settings
         from hunt.submit import screening_qa
-        questions = await form.evaluate(_REQUIRED_QUESTIONS_JS)
+        questions = await _eval_retry(form, _REQUIRED_QUESTIONS_JS)
         if not questions:
+            return False
+        try:  # a react-select lists its options only once opened
+            for i, q in enumerate(questions):
+                if q['kind'] == 'combobox' and q['question']:
+                    q['options'] = await self._combobox_options(form, form.locator(f'[data-hunt-q="{i}"]'))
+        except Exception:
             return False
         settings = get_settings()
         job_country = _job_country(job.location)
@@ -266,9 +476,15 @@ class HostedATSSubmitter(PlatformSubmitter):
         open_text, open_choice = [], []
         for i, q in enumerate(questions):
             text, kind = q['question'], q['kind']
-            if not text or kind == 'unsupported' or _PARK_QUESTION.search(text):
+            if not text or kind == 'unsupported' or _PARK_QUESTION.search(text) or _ACADEMIC_FACT.search(text):
                 return False
-            if kind == 'checkbox':
+            if kind == 'text' and _EEO_QUESTION.search(text):
+                return False  # a demographic is never typed for him, and never left to the LLM
+            if kind == 'autocomplete':  # Ashby location: his own city from the persona, never a guess
+                if not _LOCATION_QUESTION.search(text) or not (getattr(persona, 'location', None) or '').strip():
+                    return False
+                answers[i] = persona.location.strip()
+            elif kind == 'checkbox':
                 if not _CONSENT_QUESTION.search(text) or _FACT_CLAIM.search(text):
                     return False
                 answers[i] = 'checked'
@@ -286,13 +502,12 @@ class HostedATSSubmitter(PlatformSubmitter):
                 if not value:
                     return False
                 answers[i] = value
-            else:  # radio / yesno / select
+            else:  # radio / yesno / select / combobox
                 if not q['options']:
                     return False
-                fact = _yes_no_fact(text, job_country)
-                if fact == 'park':
+                option = _fixed_option(text, q['options'], job_country)
+                if option == 'park':
                     return False
-                option = fact and next((o for o in q['options'] if re.match(rf'\s*{fact}\b', o, re.I)), None)
                 if option:
                     answers[i] = option
                 else:
@@ -320,6 +535,24 @@ class HostedATSSubmitter(PlatformSubmitter):
                 if q['kind'] == 'text':
                     await node.fill(value, timeout=5000)
                     ok = (await node.input_value()).strip() == value
+                elif q['kind'] == 'combobox':
+                    await node.click(timeout=5000)
+                    await form.page.get_by_role('option', name=value, exact=True).first.click(timeout=5000)
+                    ok = await node.evaluate("f => {" + _COMBO_SELECTED_JS + " return selectedText(f); }") == value
+                elif q['kind'] == 'autocomplete':
+                    city = value.split(',')[0].strip()
+                    await node.click(timeout=5000)
+                    await node.press_sequentially(city, delay=40)
+                    options = form.page.locator('[role="option"]:visible')
+                    await options.first.wait_for(state='visible', timeout=8000)
+                    await asyncio.sleep(.4)  # the suggestion list can still be filling
+                    place = value.split(',')[-1].strip().lower()
+                    listed = [t.lower() for t in await options.all_text_contents()]
+                    pick = next((n for n, t in enumerate(listed) if place in t), None)
+                    if pick is None:  # no suggestion in his own state/country: park rather than take the first one
+                        return False
+                    await options.nth(pick).click(timeout=5000)
+                    ok = bool((await node.input_value()).strip())
                 elif q['kind'] == 'select':
                     await node.select_option(label=value, timeout=5000)
                     ok = await node.evaluate('s => s.selectedOptions[0]?.textContent.replace(/\\s+/g, " ").trim()') == value
@@ -374,10 +607,31 @@ class HostedATSSubmitter(PlatformSubmitter):
             if not path.endswith(suffix):
                 url = parsed._replace(path=path+suffix).geturl()
         try:
-            await page.goto(url, wait_until='domcontentloaded', timeout=30000)
+            navigated = []  # main-frame URLs requested during goto, kept even if goto itself times out
+            def note_request(request):
+                try:
+                    if request.is_navigation_request() and request.frame == page.main_frame:
+                        navigated.append(request.url)
+                except Exception:
+                    pass
+            page.on('request', note_request)
+            try:
+                response = await page.goto(url, wait_until='domcontentloaded', timeout=_GOTO_TIMEOUT_MS)
+            except Exception:
+                if _closed_job_redirect(self.platform_name, navigated):
+                    return failure('ats_job_closed')  # Point72: redirected to ?error=true, then the final hop hung
+                raise
+            finally:
+                page.remove_listener('request', note_request)
             if self.posting_identity(page.url) != identity:
+                hops, request = [page.url, *navigated], getattr(response, 'request', None)
+                while request is not None and len(hops) < 24:
+                    hops.append(request.url)
+                    request = request.redirected_from
+                if _closed_job_redirect(self.platform_name, hops):
+                    return failure('ats_job_closed')
                 return failure('ats_redirect_unsupported')
-            if await page.locator('input[autocomplete="one-time-code"], iframe[src*="captcha"]:visible, iframe[src*="challenge"]:visible').count():
+            if await page.locator(_CAPTCHA_PRESENT).count():
                 return SubmitResult(status=SubmitStatus.CAPTCHA, platform=self.platform_name, error='ats_captcha_or_otp_requires_human')
             root_selector = '#form[role="tabpanel"]:visible, form:visible' if self.platform_name == 'ashby' else 'form:visible'
             form = page.locator(root_selector)
@@ -385,34 +639,16 @@ class HostedATSSubmitter(PlatformSubmitter):
             if await form.count() != 1:
                 return failure('ats_application_form_unverified')
             form = form.first
-            fields = await form.locator('input:visible').all()
-            for field in fields:
-                if self.posting_identity(page.url) != identity:
-                    return failure('ats_redirect_unsupported')
-                metadata = await field.evaluate("""el => ({type:el.type, name:el.name, id:el.id,
-                    label:[...(el.labels||[])].map(x=>x.textContent).join(' '), aria:el.getAttribute('aria-label')||''})""")
-                if metadata['type'] not in ('text', 'email'):
-                    continue
-                label = ' '.join((metadata['label'],metadata['aria'])).strip().lower().rstrip('*').strip()
-                key = (metadata['name'] or metadata['id']).lower()
-                value = None
-                if label in ('email','email address') or key in ('email','email_address'):
-                    value = str(owner.email)
-                elif label in ('full name','name') or key in ('name','full_name','_systemfield_name'):
-                    value = name
-                elif label == 'first name' or key in ('first_name','firstname'):
-                    value = name.split()[0]
-                elif label == 'last name' or key in ('last_name','lastname'):
-                    value = name.split(maxsplit=1)[1] if len(name.split()) > 1 else None
-                if value:
-                    if await field.is_disabled() or await field.get_attribute('readonly') is not None:
-                        if await field.input_value() != value:
-                            return failure('ats_prefilled_identity_mismatch')
-                        continue
-                    await field.fill(value)
-                    await field.blur()
-                    if await field.input_value() != value:
-                        return failure('ats_field_readback_failed')
+            if self.platform_name == 'greenhouse' and await page.evaluate(_NEEDS_HYDRATION_JS):
+                try:  # fill only once React owns the inputs, or hydration wipes what was typed
+                    await page.wait_for_function(_REACT_HYDRATED_JS, timeout=_HYDRATION_TIMEOUT_MS)
+                except Exception:
+                    return failure('ats_form_not_hydrated')
+                if await page.locator(_CAPTCHA_PRESENT).count():
+                    return SubmitResult(status=SubmitStatus.CAPTCHA, platform=self.platform_name, error='ats_captcha_or_otp_requires_human')
+            reason = await self._fill_identity(page, form, identity, email=owner.email, name=name, mode='initial')
+            if reason:
+                return failure(reason)
             # Do not select arbitrary cover-letter/attachment controls.
             if self.posting_identity(page.url) != identity:
                 return failure('ats_redirect_unsupported')
@@ -427,6 +663,16 @@ class HostedATSSubmitter(PlatformSubmitter):
             selected = await upload.evaluate('el => ({count:el.files.length,name:el.files[0]?.name})')
             if selected != {'count':1,'name':pdf.name}:
                 return failure('ats_resume_readback_failed')
+            if self.platform_name == 'lever':  # Lever parses the resume and autofills; wait it out, then restate identity
+                try:
+                    await page.wait_for_function("() => !/Analyzing resume/i.test("
+                        "document.querySelector('li.application-question.resume')?.innerText || '')", timeout=20000)
+                except Exception:
+                    pass
+            await self._wait_form_settled(form)  # a resume upload can reset the form (autofill/parse): look again
+            reason = await self._fill_identity(page, form, identity, email=owner.email, name=name, mode='refill')
+            if reason:
+                return failure(reason)
             terminal = form.locator('button[type="submit"]:visible, input[type="submit"]:visible')
             if self.platform_name == 'lever':
                 preferred = form.locator('button#btn-submit:visible')
@@ -454,12 +700,12 @@ class HostedATSSubmitter(PlatformSubmitter):
                        (!chosen.form || chosen.form.checkValidity()))
                         window.__hunt_ats_human_submit();
                 }, true)""")
-            ready = await form.evaluate(_READY_JS) and await terminal.is_enabled()
+            ready = await _eval_retry(form, _READY_JS) and await terminal.is_enabled()
             from hunt.submit.models import SubmitMode
             from hunt.submit.platforms._shared import current_submit_mode
             auto = get_settings().ats_auto_submit and current_submit_mode() == SubmitMode.AUTO_SUBMIT
             if auto and not ready and await self._answer_required(form, job=job, artifact=artifact, persona=persona):
-                ready = await form.evaluate(_READY_JS) and await terminal.is_enabled()
+                ready = await _eval_retry(form, _READY_JS) and await terminal.is_enabled()
             seconds = get_settings().submit_handoff_seconds
             try:
                 await asyncio.wait_for(event_bus.emit(user_id=user_id,
@@ -470,21 +716,37 @@ class HostedATSSubmitter(PlatformSubmitter):
                 pass
             # Automated final click only with ATS_AUTO_SUBMIT and SUBMIT_MODE=auto_submit; otherwise a human clicks.
             outcome = 'timeout'
+            clicked = False
             if auto and ready:
                 if self.posting_identity(page.url) != identity:
                     return failure('ats_redirect_unsupported')
+                # Last look before the irreversible click: identity and resume must still be what we typed.
+                reason = await self._fill_identity(page, form, identity, email=owner.email, name=name, mode='strict')
+                if reason:
+                    return failure(reason)
+                if not await upload.evaluate('(el, name) => el.files.length === 1 && el.files[0].name === name', pdf.name):
+                    return failure('ats_resume_cleared_after_fill')
                 await terminal.click()
+                clicked = True
                 human_submitted = True
                 seconds = max(seconds, 60)
             if seconds > 0:
                 try:
                     async with asyncio.timeout(seconds):
+                        ticks = 0
                         while True:
                             from playwright.async_api import Error as PlaywrightError
+                            ticks += 1
                             try:
                                 success = await page.locator(self.success_selector).evaluate_all('els => els.some(el => el.getClientRects().length)')
                                 if human_submitted and success and not await terminal.count():
                                     outcome = 'success' if self.posting_identity(page.url) == identity else 'unknown_redirect'
+                                    break
+                                if clicked and ticks % 3 == 0 and await page.locator(_CHALLENGE_SHOWN).count():
+                                    outcome = 'captcha'  # a challenge opened over the form: only a person can solve it
+                                    break
+                                if clicked and ticks % 10 == 0 and await page.evaluate(_VALIDATION_ERRORS_JS):
+                                    outcome = 'validation'
                                     break
                             except PlaywrightError as exc:
                                 if 'Execution context was destroyed, most likely because of a navigation' not in str(exc):
@@ -494,17 +756,29 @@ class HostedATSSubmitter(PlatformSubmitter):
                             await asyncio.sleep(.1)
                 except TimeoutError:
                     pass
+            if clicked and outcome == 'timeout':
+                try:
+                    outcome = 'validation' if await page.evaluate(_VALIDATION_ERRORS_JS) else outcome
+                except Exception:
+                    pass
             screenshot = await take_confirmation_screenshot(page,user_id=user_id,job_id=str(job.id),platform=self.platform_name)
+            if outcome == 'captcha':
+                return SubmitResult(status=SubmitStatus.CAPTCHA, platform=self.platform_name, confirmation_url=page.url,
+                    confirmation_screenshot_path=str(screenshot), error='ats_captcha_or_otp_requires_human')
             return SubmitResult(status=SubmitStatus.SUBMITTED if outcome=='success' else
                 SubmitStatus.READY_FOR_SUBMIT if ready and not auto else SubmitStatus.FAILED,
                 platform=self.platform_name, confirmation_url=page.url,
                 confirmation_screenshot_path=str(screenshot),
-                error=None if outcome=='success' else 'ats_auto_submit_unconfirmed' if ready and auto
+                error=None if outcome=='success' else 'ats_submit_validation_failed' if outcome=='validation'
+                    else 'ats_auto_submit_unconfirmed' if ready and auto
                     else 'ats_handoff_timeout' if ready else 'ats_required_fields_need_review')
         except Exception as exc:
             from hunt.submit.orchestrator import _PROVIDER_LIMIT_ERRORS
             if type(exc).__name__ in _PROVIDER_LIMIT_ERRORS:
                 raise  # LLM quota/outage while answering: the orchestrator leaves the job queued
+            import logging
+            logging.getLogger(__name__).warning('%s submit failed for %s: %s: %s', self.platform_name, job.url,
+                                                type(exc).__name__, str(exc).splitlines()[0][:200] if str(exc) else '')
             return failure(f'ats_browser_error:{type(exc).__name__}')
 
 

@@ -559,7 +559,7 @@ async def test_hosted_ats_real_local_browser_without_db(monkeypatch,tmp_path,pro
             task=asyncio.create_task(classes[provider]().submit(user_id='owner',job=job,artifact=artifact,page=page))
             try:
                 if scenario in ('readonly','wrong_posting','otp','field_redirect','native_context_unrelated'):
-                    result=await asyncio.wait_for(task,3)
+                    result=await asyncio.wait_for(task,10)
                     assert result.status==(SubmitStatus.CAPTCHA if scenario=='otp' else SubmitStatus.FAILED)
                     if scenario in ('wrong_posting','field_redirect'):assert result.error=='ats_redirect_unsupported'
                     if scenario == 'native_context_unrelated':
@@ -568,7 +568,7 @@ async def test_hosted_ats_real_local_browser_without_db(monkeypatch,tmp_path,pro
                     else:
                         assert not await page.locator('input[type="file"]').evaluate_all('els => els.some(el => el.files.length)')
                 else:
-                    await asyncio.wait_for(handoff.wait(),3)
+                    await asyncio.wait_for(handoff.wait(),10)
                     assert not task.done()  # AUTO mode still waits for the separate human actor.
                     assert await page.locator('input[name="email"]').input_value()=='fixture@test.co'
                     assert await page.evaluate('window.nameReadback')=='Fixture Applicant'
@@ -1181,3 +1181,430 @@ def test_contact_answer_second_review(question, expected):
 def test_consent_checkbox_with_a_second_claim_parks(label):
     from hunt.submit.platforms import _CONSENT_QUESTION, _FACT_CLAIM
     assert _CONSENT_QUESTION.search(label) and _FACT_CLAIM.search(label)
+
+
+# ---- Live-run defects of 2026-11-08 (Greenhouse hydration/react-select, Ashby legal names/location, Lever glyphs/captcha) ----
+
+async def _run_hosted(monkeypatch, tmp_path, *, provider, url, html, location='Bengaluru, India', persona_location=None,
+                      phone='', linkedin='', answers=None, choices=None, route=None, after=None, timeout=40):
+    """Run the real submitter in AUTO mode against a local HTML page that mimics a hosted ATS form."""
+    import asyncio
+    from types import SimpleNamespace
+    from playwright.async_api import async_playwright
+    from hunt.submit import platforms, screening_qa
+    from hunt.auth.models import User
+    from hunt.persona.repo import PersonaRepo
+    from hunt.apply import pdf as pdf_module
+    from hunt.config import get_settings
+    from hunt.cockpit.bus import event_bus
+    classes = {'greenhouse': platforms.GreenhouseSubmitter, 'lever': platforms.LeverSubmitter, 'ashby': platforms.AshbySubmitter}
+    job = _job(); job.user_id = 'owner'; job.id = 'job'; job.source = provider; job.url = url; job.location = location
+    artifact = _artifact(); artifact.user_id = 'owner'; artifact.job_id = 'job'; artifact.id = 'artifact'
+    pdf = tmp_path / 'artifact.pdf'; pdf.write_bytes(b'fixture exact PDF'); artifact.pdf_path = str(pdf)
+    monkeypatch.setattr(pdf_module, 'resume_pdf_path', lambda *args: pdf)
+    async def owner_get(identity): return SimpleNamespace(email='fixture@test.co')
+    monkeypatch.setattr(User, 'get', owner_get)
+    persona = SimpleNamespace(full_name='Fixture Applicant', location=persona_location)
+    monkeypatch.setattr(PersonaRepo, 'fetch', lambda self: persona)
+    settings = get_settings()
+    monkeypatch.setattr(settings, 'submit_mode', 'auto_submit'); monkeypatch.setattr(settings, 'submit_handoff_seconds', 0)
+    monkeypatch.setattr(settings, 'ats_auto_submit', True)
+    monkeypatch.setattr(settings, 'applicant_phone', phone); monkeypatch.setattr(settings, 'applicant_linkedin_url', linkedin)
+    asked = {'text': [], 'choice': []}
+    async def answer(*, questions, **kwargs):
+        asked['text'].extend(questions)
+        return {q: (answers or {}).get(q, 'I would bring my agent platform experience.') for q in questions}
+    async def choose(*, questions, **kwargs):
+        asked['choice'].extend(q for q, _ in questions)
+        return {q: (choices or {}).get(q) for q, _ in questions}
+    monkeypatch.setattr(screening_qa, 'answer_questions', answer)
+    monkeypatch.setattr(screening_qa, 'choose_options', choose)
+    async def emit(**kwargs): pass
+    monkeypatch.setattr(event_bus, 'emit', emit)
+    monkeypatch.setattr(platforms, 'take_confirmation_screenshot', AsyncMock(return_value=tmp_path / 'proof.png'))
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            async def respond(route_):
+                if route:
+                    handled = await route(route_)
+                    if handled: return
+                await route_.fulfill(body=html, content_type='text/html; charset=utf-8')
+            await page.route('**/*', respond)
+            result = await asyncio.wait_for(classes[provider]().submit(user_id='owner', job=job, artifact=artifact, page=page), timeout)
+            seen = await after(page) if after else None
+            return result, seen, asked
+        finally:
+            await browser.close()
+
+
+_GH_URL = 'https://job-boards.greenhouse.io/acme/jobs/42'
+_GH_OK = ("form.remove();document.body.insertAdjacentHTML('beforeend','<div id=\"application_confirmation\">Thanks</div>');")
+
+
+def _gh_page(*, extra='', badge=True, hydrate_ms=1200, script='', badge_query='&size=invisible'):
+    """job-boards.greenhouse.io markup: Remix app, aria-required (no native required), controlled inputs that a late
+    hydration resets to empty, and the invisible reCAPTCHA Enterprise badge iframe."""
+    iframe = (f'<iframe src="https://www.recaptcha.net/recaptcha/enterprise/anchor?ar=1&k=abc{badge_query}" title="reCAPTCHA" '
+              'style="width:256px;height:60px;border:0"></iframe>') if badge else ''
+    return ('<script>window.__remixContext={};</script><form id="application-form" method="post" novalidate>'
+            '<label for="first_name">First Name<input id="first_name" type="text" aria-required="true"></label>'
+            '<label for="last_name">Last Name<input id="last_name" type="text" aria-required="true"></label>'
+            '<label for="email">Email<input id="email" type="text" aria-required="true"></label>'
+            + extra + '<label for="resume">Attach<input id="resume" type="file"></label>'
+            '<button type="submit" class="btn--pill">Submit application</button></form>' + iframe +
+            '<script>const form=document.querySelector("form");window.posted=null;'
+            f'setTimeout(()=>{{form.querySelectorAll("input").forEach(i=>{{i.value="";i["__reactProps$x"]={{}};}});window.hydrated=true;}},{hydrate_ms});'
+            'form.addEventListener("submit",e=>{e.preventDefault();if(!window.hydrated)return;'
+            'const miss=["first_name","last_name","email"].filter(id=>!document.getElementById(id).value);'
+            'if(miss.length||!document.getElementById("resume").files.length){'
+            'form.insertAdjacentHTML("beforeend","<div role=\\"alert\\" class=\\"field-error\\">First Name is required</div>");return;}'
+            + script + _GH_OK + '});</script>')
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_fills_only_after_react_hydration_and_ignores_recaptcha_badge(monkeypatch, tmp_path):
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=_gh_page())
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('badge_query', ['&size=normal', ''])
+async def test_greenhouse_visible_recaptcha_checkbox_is_a_captcha(monkeypatch, tmp_path, badge_query):
+    # Only the invisible badge (size=invisible) is ignorable: an enterprise anchor showing a checkbox needs a person.
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=_gh_page(badge_query=badge_query))
+    assert result.status == SubmitStatus.CAPTCHA and result.error == 'ats_captcha_or_otp_requires_human'
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_form_that_never_hydrates_is_not_submitted(monkeypatch, tmp_path):
+    html = _gh_page(hydrate_ms=10 ** 9)  # server HTML only: nothing a click could submit
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_HYDRATION_TIMEOUT_MS', 1500)
+    result, alerts, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html,
+                                          after=lambda page: page.locator('[role=alert]').count())
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_form_not_hydrated'
+    assert alerts == 0
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_validation_errors_after_click_are_reported_distinctly(monkeypatch, tmp_path):
+    # An app whose submit handler rejects the state: errors shown, no confirmation.
+    html = ('<script>window.__remixContext={};</script><form id="application-form" novalidate><label for="first_name">First Name'
+            '<input id="first_name" aria-required="true"></label><label for="last_name">Last Name'
+            '<input id="last_name" aria-required="true"></label><label for="email">Email<input id="email" aria-required="true"></label>'
+            '<input type="file" id="resume"><button type="submit">Submit application</button></form>'
+            '<script>document.querySelector("form").addEventListener("submit",e=>{e.preventDefault();'
+            'document.querySelector("form").insertAdjacentHTML("beforeend","<p class=\\"helper-text--error\\">Email is required</p>");});'
+            'document.querySelectorAll("input").forEach(i=>i["__reactProps$x"]={});</script>')
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html)
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_submit_validation_failed'
+
+
+def _react_select(fid, question, options):
+    opts = ''.join(f'<div role="option" tabindex="-1">{o}</div>' for o in options)
+    return (f'<div class="select-shell"><label id="{fid}-label" for="{fid}">{question}</label>'
+            '<div class="remix-css-ctl"><div class="remix-css-vc"><div class="remix-css-singleValue" style="display:none"></div>'
+            f'<input id="{fid}" role="combobox" aria-required="true" aria-labelledby="{fid}-label" aria-autocomplete="list" '
+            'aria-expanded="false" type="text" style="width:2px"></div></div>'
+            f'<div class="menu" style="display:none">{opts}</div>'
+            '<input required tabindex="-1" aria-hidden="true" class="remix-css-requiredInput" value="" '
+            'style="opacity:0;position:absolute;width:300px;height:20px"></div>')
+
+
+_RS_SCRIPT = """
+document.querySelectorAll('.select-shell').forEach(shell => {
+  const input = shell.querySelector('[role=combobox]'), menu = shell.querySelector('.menu'),
+        single = shell.querySelector('[class*=singleValue]'), companion = shell.querySelector('.remix-css-requiredInput');
+  input.addEventListener('click', () => { document.querySelectorAll('.menu').forEach(m => m.style.display = 'none'); menu.style.display = 'block'; });
+  input.addEventListener('keydown', e => { if (e.key === 'Escape') menu.style.display = 'none'; });
+  menu.querySelectorAll('[role=option]').forEach(o => o.addEventListener('click', () => {
+    single.textContent = o.textContent; single.style.display = 'block'; companion.value = o.textContent;
+    menu.style.display = 'none'; (window.picked = window.picked || {})[input.id] = o.textContent; }));
+});
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', ['facts', 'academic_parks', 'unsure_parks'])
+async def test_greenhouse_react_select_comboboxes_use_fixed_facts_or_park(monkeypatch, tmp_path, scenario):
+    extra = (_react_select('q_auth', 'Are you legally authorized to work in India?', ['Yes', 'No'])
+             + _react_select('q_country', 'Country currently working in', ['Germany', 'India', 'Japan'])
+             + _react_select('q_nat', 'Nationality', ['American', 'Indian', 'Irish'])
+             + _react_select('q_gender', 'Gender', ['Female', 'Male', 'Prefer not to say'])
+             + _react_select('q_privacy', 'Please acknowledge the privacy notice', ['Acknowledge/Confirm']))
+    if scenario == 'academic_parks':
+        extra += _react_select('q_math', 'How did you perform in maths at high school?', ['A', 'B', 'C'])
+    if scenario == 'unsure_parks':
+        extra += _react_select('q_tools', 'Which cloud do you prefer?', ['AWS', 'GCP'])
+    html = _gh_page(extra=extra, hydrate_ms=300) + '<script>' + _RS_SCRIPT + '</script>'
+    result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html,
+                                            after=lambda page: page.evaluate('window.picked || {}'))
+    if scenario == 'facts':
+        assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+        assert seen == {'q_auth': 'Yes', 'q_country': 'India', 'q_nat': 'Indian', 'q_gender': 'Prefer not to say',
+                        'q_privacy': 'Acknowledge/Confirm'}
+        assert asked['choice'] == []                      # every one of these is a fixed fact: no LLM
+    else:
+        assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
+        if scenario == 'academic_parks': assert 'q_math' not in seen and asked['choice'] == []
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_closed_posting_redirect_is_reported_as_closed(monkeypatch, tmp_path):
+    calls = []
+    async def route(route_):
+        calls.append(route_.request.url)
+        if 'job-boards.greenhouse.io/acme/jobs/42' in route_.request.url:
+            await route_.fulfill(status=302, headers={'Location': 'https://job-boards.greenhouse.io/acme?error=true'}); return True
+        if 'greenhouse.io/acme?error=true' in route_.request.url:
+            await route_.fulfill(status=302, headers={'Location': 'https://careers.acme.test/'}); return True
+        return False
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html='<h1>careers</h1>', route=route)
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_job_closed', (result.error, calls)
+
+
+# Ashby (REMAX / Level AI markup): _systemfield_* names, UUID custom fields, "legal name" labels, a Location autocomplete.
+_ASHBY_URL = 'https://jobs.ashbyhq.com/acme/0d6b5c1e-1111-2222-3333-444455556666/application'
+
+
+def _ashby_location():
+    return (f'<div class="ashby-application-form-field-entry"><label {_ASHBY_REQ} for="_systemfield_location">Location</label>'
+            '<input class="ashby-application-form-input-autocomplete" role="combobox" aria-autocomplete="list" '
+            'aria-haspopup="listbox" placeholder="Start typing..." autocomplete="off"><div class="opts"></div></div>')
+
+
+_ASHBY_REMAX_SCRIPT = """
+const loc = document.querySelector('[role=combobox]');
+if (loc) loc.addEventListener('input', () => {
+  const box = loc.parentElement.querySelector('.opts');
+  const us = document.querySelector('#us_first, #us_only') ? '<div role="option">' + loc.value + ', Illinois, United States</div>' : '';
+  const india = document.querySelector('#us_only') ? '' : '<div role="option">' + loc.value + ', Karnataka, India</div>';
+  box.innerHTML = loc.value.length > 2 ? us + india : '';
+  box.querySelectorAll('[role=option]').forEach(o => o.onclick = () => { loc.value = o.textContent; box.innerHTML = ''; window.locChosen = o.textContent; });
+});
+const wipe = document.querySelector('#wipe') ? 100 : document.querySelector('#wipe_late') ? 1500 : 0;
+if (wipe) document.querySelector('#_systemfield_resume').addEventListener('change', () =>
+  setTimeout(() => { document.querySelectorAll('#_systemfield_name,#_systemfield_email').forEach(i => i.value = ''); }, wipe));
+[...document.querySelectorAll('button')].find(b => /Submit Application/.test(b.textContent)).onclick = () => {
+  window.posted = {name: document.querySelector('#_systemfield_name').value, email: document.querySelector('#_systemfield_email').value,
+    first: document.querySelector('#legal_first').value, last: document.querySelector('#legal_last').value,
+    loc: window.locChosen || null};
+  document.querySelector('#form').innerHTML = '<div class="ashby-application-form-success">Thanks</div>';
+};
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', ['legal_names_and_location', 'wiped_after_upload', 'wiped_late_after_upload', 'address_parks', 'zip_parks',
+                                      'no_persona_location_parks', 'location_prefers_persona_country', 'location_without_persona_country_parks'])
+async def test_ashby_remax_like_form(monkeypatch, tmp_path, scenario):
+    blocks = [
+        '<div class="ashby-application-form-field-entry"><label ' + _ASHBY_REQ + ' for="_systemfield_name">Preferred Name</label>'
+        '<div class="desc">What name do you go by? Please include your full legal name.</div><input id="_systemfield_name" name="_systemfield_name" type="text" required></div>',
+        _ashby_text('_systemfield_email', 'Email', 'email'),
+        _ashby_text('legal_first', 'Legal First Name (as per Aadhaar Card)').replace('name="legal_first"', 'name="9f1c2e7a-0000-4000-8000-000000000001"'),
+        _ashby_text('legal_last', 'Legal Last Name (as per Aadhaar Card)').replace('name="legal_last"', 'name="9f1c2e7a-0000-4000-8000-000000000002"'),
+        '<div class="ashby-application-form-field-entry"><label ' + _ASHBY_REQ + ' for="_systemfield_resume">Resume</label>'
+        '<input type="file" id="_systemfield_resume" required></div>',
+        _ashby_location(),
+    ]
+    if scenario == 'address_parks': blocks.append(_ashby_text('addr', 'Address', tag='textarea'))
+    if scenario == 'zip_parks': blocks.append(_ashby_text('zip', 'Zip / Postal Code'))
+    marker = {'wiped_after_upload': '<i id="wipe"></i>', 'wiped_late_after_upload': '<i id="wipe_late"></i>',
+              'location_prefers_persona_country': '<i id="us_first"></i>',
+              'location_without_persona_country_parks': '<i id="us_only"></i>'}.get(scenario, '')
+    html = ('<div id="form" role="tabpanel">' + ''.join(blocks) + marker + '<button>Submit Application</button></div><script>' + _ASHBY_REMAX_SCRIPT + '</script>')
+    result, posted, asked = await _run_hosted(
+        monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=html,
+        persona_location=None if scenario == 'no_persona_location_parks' else 'Bengaluru, Karnataka, India',
+        after=lambda page: page.evaluate('window.posted'))
+    if scenario in ('legal_names_and_location', 'wiped_after_upload', 'wiped_late_after_upload', 'location_prefers_persona_country'):
+        assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+        assert posted == {'name': 'Fixture Applicant', 'email': 'fixture@test.co', 'first': 'Fixture', 'last': 'Applicant',
+                          'loc': 'Bengaluru, Karnataka, India'}
+    else:
+        assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
+        assert posted is None and asked['text'] == []     # an address / postal code / foreign place is never picked
+
+
+@pytest.mark.parametrize('label,expected', [
+    ('Address', True), ('Current address', True), ('Zip / Postal Code', True), ('PIN code', True),
+    ('Current residential address', True), ('Address (Line 1)', True), ('Full mailing address', True),
+    ('Email address', False), ('E-mail Address', False), ('Please share your email address', False),
+    ('IP address', False), ('Website address', False), ('Why do you want to join?', False)])
+def test_postal_address_questions_park_but_email_address_does_not(label, expected):
+    from hunt.submit.platforms import _PARK_QUESTION
+    assert bool(_PARK_QUESTION.search(label)) is expected
+
+
+@pytest.mark.parametrize('question,expected', [
+    ('How soon would you be able to join us if offered?', '30 days'), ('What is your notice period?', '30 days'),
+    ('When can you start?', None)])
+def test_joining_time_questions_use_the_notice_quote(question, expected):
+    from hunt.submit.platforms import _FIXED_ANSWERS
+    assert next((v for p, v in _FIXED_ANSWERS if p.search(question)), None) == expected
+
+
+# Lever: the required marker is U+2731, custom text questions are titled by .application-label, hCaptcha guards Submit.
+_LEVER_URL = 'https://jobs.lever.co/acme/6e0239b1-9fa6-4967-89a3-f90889dde23b/apply'
+
+
+def _lever_page(*, challenge=False):
+    click = ("document.body.insertAdjacentHTML('beforeend','<iframe title=\"hCaptcha challenge\" "
+             "src=\"https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha-challenge.html\" style=\"width:400px;height:500px\"></iframe>');"
+             if challenge else
+             "window.posted={phone:document.querySelector('[name=phone]').value,years:document.querySelector('[name=\"cards[1][field0]\"]').value};"
+             "document.querySelector('form').remove();document.body.insertAdjacentHTML('beforeend','<div class=\"application-confirmation\">Thanks</div>');")
+    return ('<form id="application-form"><ul>'
+            '<li class="application-question"><label><div class="application-label">Full name<span class="required">✱</span></div>'
+            '<input name="name" type="text" required></label></li>'
+            '<li class="application-question"><label><div class="application-label">Email<span class="required">✱</span></div>'
+            '<input name="email" type="email" required></label></li>'
+            '<li class="application-question"><label><div class="application-label">Phone <span class="required">✱</span></div>'
+            '<input name="phone" type="text" required></label></li>'
+            '<li class="application-question custom-question"><div class="application-label"><div class="text">'
+            '# of years of end-to-end experience building agents<span class="required">✱</span></div></div>'
+            '<input class="card-field-input" name="cards[1][field0]" type="text" required placeholder="Type your response"></li>'
+            '<li class="application-question resume"><input type="file" name="resume" id="resume-upload-input"></li></ul>'
+            '<div id="h-captcha" class="h-captcha" data-sitekey="x"></div>'
+            '<button id="btn-submit" type="button">Submit application</button></form>'
+            f'<script>document.getElementById("btn-submit").onclick=()=>{{{click}}};</script>')
+
+
+@pytest.mark.asyncio
+async def test_lever_star_glyph_phone_comes_from_settings_and_custom_question_uses_its_title(monkeypatch, tmp_path):
+    result, posted, asked = await _run_hosted(
+        monkeypatch, tmp_path, provider='lever', url=_LEVER_URL, html=_lever_page(), phone='+91 9000000000',
+        answers={'# of years of end-to-end experience building agents': '4'}, after=lambda page: page.evaluate('window.posted'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert posted == {'phone': '+91 9000000000', 'years': '4'}
+    assert asked['text'] == ['# of years of end-to-end experience building agents']   # the title, not the placeholder
+
+
+@pytest.mark.asyncio
+async def test_lever_star_glyph_phone_unset_parks_and_is_never_generated(monkeypatch, tmp_path):
+    result, _, asked = await _run_hosted(monkeypatch, tmp_path, provider='lever', url=_LEVER_URL, html=_lever_page(), phone='')
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
+    assert asked['text'] == []
+
+
+@pytest.mark.asyncio
+async def test_lever_hcaptcha_challenge_after_click_is_reported_as_captcha(monkeypatch, tmp_path):
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='lever', url=_LEVER_URL, html=_lever_page(challenge=True),
+                                     phone='+91 9000000000', answers={'# of years of end-to-end experience building agents': '4'})
+    assert result.status == SubmitStatus.CAPTCHA and result.error == 'ats_captcha_or_otp_requires_human'
+
+
+@pytest.mark.parametrize('question,expected', [('Phone ✱', 'PHONE'), ('Phone✱', 'PHONE'), ('LinkedIn URL✱', 'LI'), ('Phone *', 'PHONE')])
+def test_contact_answer_ignores_lever_required_glyph(question, expected):
+    from types import SimpleNamespace
+    from hunt.submit.platforms import _contact_answer
+    assert _contact_answer(question, 'text', SimpleNamespace(applicant_phone='PHONE', applicant_linkedin_url='LI')) == expected
+
+
+@pytest.mark.parametrize('answer', ['My contact phone number is available upon request.', 'Will provide on request'])
+def test_evasive_answers_include_upon_request(answer):
+    from hunt.submit.platforms import _EVASIVE_ANSWER
+    assert _EVASIVE_ANSWER.search(answer)
+
+
+# ---- Review findings of 2026-11-08 ----
+
+@pytest.mark.parametrize('question,options,expected', [
+    ('Gender', ['Male', 'Female', 'Other'], 'park'),
+    ('Are you a veteran?', ['Yes', 'No'], 'park'),
+    ('Race / ethnicity', ['Asian', 'White', 'Black'], 'park'),
+    ('Do you have a disability?', ['Yes', 'No'], 'park'),
+    ('Gender', ['Male', 'Female', 'Prefer not to say'], 'Prefer not to say'),
+    ('Veteran status', ['Yes', 'No', 'I do not wish to answer'], 'I do not wish to answer')])
+def test_eeo_question_without_a_decline_option_parks_instead_of_reaching_the_llm(question, options, expected):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(question, options, 'india') == expected
+
+
+@pytest.mark.parametrize('question,options,expected', [
+    ('In which country is this role based?', ['Germany', 'India', 'Japan'], None),
+    ('In which country is this position currently based?', ['Germany', 'India', 'Japan'], None),
+    ('Country you currently reside in', ['Germany', 'India', 'Japan'], 'India'),
+    ('Which country do you live in?', ['Germany', 'India', 'Japan'], 'India'),
+    ('Country currently working in', ['Germany', 'India', 'Japan'], 'India')])
+def test_country_question_needs_a_residence_term_about_him_not_the_role(question, options, expected):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(question, options, 'abroad') == expected
+
+
+@pytest.mark.parametrize('hops,platform,expected', [
+    (['https://job-boards.greenhouse.io/acme/jobs/42', 'https://job-boards.greenhouse.io/acme?error=true'], 'greenhouse', True),
+    (['https://job-boards.greenhouse.io/acme/jobs/42'], 'greenhouse', False),
+    (['https://jobs.lever.co/acme?error=true'], 'lever', False)])
+def test_closed_job_redirect_classification(hops, platform, expected):
+    from hunt.submit.platforms import _closed_job_redirect
+    assert _closed_job_redirect(platform, hops) is expected
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_closed_posting_that_then_hangs_is_still_reported_as_closed(monkeypatch, tmp_path):
+    # Point72: the board answers with a redirect chain through ?error=true, then the final hop never loads.
+    import asyncio
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_GOTO_TIMEOUT_MS', 1500)
+    async def route(route_):
+        url = route_.request.url
+        if 'job-boards.greenhouse.io/acme/jobs/42' in url:
+            await route_.fulfill(status=302, headers={'Location': 'https://job-boards.greenhouse.io/acme?error=true'}); return True
+        if 'greenhouse.io/acme?error=true' in url:
+            await route_.fulfill(status=302, headers={'Location': 'https://careers.acme.test/'}); return True
+        if 'careers.acme.test' in url:
+            try:
+                await asyncio.sleep(10)
+                await route_.abort()
+            except Exception:
+                pass
+            return True
+        return False
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html='<h1>x</h1>', route=route)
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_job_closed', (result.error,)
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_free_text_demographic_question_parks_and_is_never_generated(monkeypatch, tmp_path):
+    extra = '<label for="g">Gender<input id="g" type="text" aria-required="true"></label>'
+    result, _, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL,
+                                         html=_gh_page(extra=extra, hydrate_ms=300))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
+    assert asked['text'] == [] and asked['choice'] == []
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_auto_click_is_blocked_when_the_resume_input_holds_another_file(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    original = platforms.HostedATSSubmitter._fill_identity
+    async def swap_file_before_strict(self, page, form, identity, **kwargs):
+        if kwargs.get('mode') == 'strict':
+            await page.evaluate("() => { const dt = new DataTransfer(); dt.items.add(new File(['x'], 'other.pdf'));"
+                                " document.getElementById('resume').files = dt.files; }")
+        return await original(self, page, form, identity, **kwargs)
+    monkeypatch.setattr(platforms.HostedATSSubmitter, '_fill_identity', swap_file_before_strict)
+    result, confirmed, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=_gh_page(hydrate_ms=300),
+                                             after=lambda page: page.locator('#application_confirmation').count())
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_resume_cleared_after_fill', (result.error,)
+    assert confirmed == 0                                  # the Submit button was never pressed
+
+
+@pytest.mark.asyncio
+async def test_ashby_email_is_recognised_by_its_systemfield_name_whatever_its_label(monkeypatch, tmp_path):
+    blocks = [_ashby_text('_systemfield_name', 'Full Name'),
+              _ashby_text('em1', 'Where can we reach you?', 'email').replace('name="em1"', 'name="_systemfield_email"'),
+              '<div class="ashby-application-form-field-entry"><label ' + _ASHBY_REQ + ' for="_systemfield_resume">Resume</label>'
+              '<input type="file" id="_systemfield_resume" required></div>']
+    html = ('<div id="form" role="tabpanel">' + ''.join(blocks) + '<button>Submit Application</button></div><script>'
+            "[...document.querySelectorAll('button')].find(b => /Submit Application/.test(b.textContent)).onclick = () => {"
+            "window.posted = {name: document.querySelector('#_systemfield_name').value,"
+            " email: document.querySelector('[name=_systemfield_email]').value};"
+            "document.querySelector('#form').innerHTML = '<div class=ashby-application-form-success>Thanks</div>'; };</script>")
+    result, posted, asked = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=html,
+                                              after=lambda page: page.evaluate('window.posted'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert posted == {'name': 'Fixture Applicant', 'email': 'fixture@test.co'} and asked['text'] == []
