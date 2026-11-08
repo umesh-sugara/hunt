@@ -38,7 +38,69 @@ _READY_JS = """el =>
     ? field.checked || field.getAttribute('aria-checked')==='true'
     : !!String(field.value || field.querySelector('input')?.value || '').trim()) &&
 ![...el.querySelectorAll('.ashby-application-form-question-title[class*="_required_"]')]
-    .some(label => !label.control)"""
+    .some(label => {
+        if (label.control) return false;
+        const box = label.closest('fieldset, .ashby-application-form-field-entry');
+        return !(box && box.querySelector('input[type="radio"]:checked, button[data-option][aria-pressed="true"]'));
+    })"""
+
+# Required questions still empty, each tagged data-hunt-q=<index> (radio options data-hunt-opt/-lbl=<q>-<n>).
+# kind: text | radio | yesno | select | checkbox | unsupported (a control HUNT cannot fill, e.g. a combobox).
+_REQUIRED_QUESTIONS_JS = r"""el => {
+  const shown = n => !!n && n.getClientRects().length > 0;
+  const clean = s => String(s || '').replace(/\*/g, '').replace(/\s+/g, ' ').trim();
+  const labelOf = f => clean([...(f.labels || [])].map(x => x.textContent).join(' ') || f.getAttribute('aria-label') || f.placeholder);
+  const required = f => f.required || f.getAttribute('aria-required') === 'true';
+  const out = [], radioNames = new Set();
+  const add = (node, item) => { node.setAttribute('data-hunt-q', String(out.length)); out.push(item); };
+  const optionLabel = r => r.closest('label') || (r.labels && r.labels[0]) || null;  // innermost label first
+  const addRadios = (box, question, radios) => {
+    radios.forEach(r => radioNames.add(r.name));
+    if (radios.some(r => r.checked)) return;
+    const q = out.length;
+    radios.forEach((r, n) => { r.setAttribute('data-hunt-opt', q + '-' + n);
+      const lbl = optionLabel(r); if (lbl) lbl.setAttribute('data-hunt-lbl', q + '-' + n); });
+    add(box, {kind: 'radio', type: 'radio', question, options: radios.map(r => clean(optionLabel(r) ? optionLabel(r).textContent : r.value))});
+  };
+  for (const f of el.querySelectorAll('input, textarea')) {
+    if (!shown(f) || f.disabled || f.readOnly || !required(f) || String(f.value || '').trim()) continue;
+    if (!['text', 'textarea', 'url', 'number', 'tel', ''].includes(f.type)) continue;
+    add(f, {kind: f.getAttribute('role') === 'combobox' ? 'unsupported' : 'text', type: f.type, question: labelOf(f), options: []});
+  }
+  for (const label of el.querySelectorAll('.ashby-application-form-question-title[class*="_required_"]')) {
+    if (label.control) continue;
+    const box = label.closest('fieldset, .ashby-application-form-field-entry');
+    if (!shown(box)) continue;
+    const question = clean(label.textContent);
+    const radios = [...box.querySelectorAll('input[type="radio"]')];
+    if (radios.length) { addRadios(box, question, radios); continue; }
+    if (box.querySelector('button[data-option="yes"]') && box.querySelector('button[data-option="no"]')) {
+      if (!box.querySelector('button[data-option][aria-pressed="true"]'))
+        add(box, {kind: 'yesno', type: 'yesno', question, options: ['Yes', 'No']});
+      continue;
+    }
+    add(box, {kind: 'unsupported', type: '', question, options: []});
+  }
+  for (const r of el.querySelectorAll('input[type="radio"]')) {
+    if (radioNames.has(r.name) || r.disabled || !(r.required || r.closest('[aria-required="true"]'))) continue;
+    if (!shown(r) && !(r.labels && shown(r.labels[0]))) continue;
+    const radios = [...el.querySelectorAll('input[type="radio"]')].filter(x => x.name === r.name);
+    const box = r.closest('fieldset, [role="radiogroup"], .application-question') || r.parentElement;
+    const named = box.getAttribute('aria-labelledby') && document.getElementById(box.getAttribute('aria-labelledby'));
+    const title = box.querySelector('legend') || named || box.querySelector('.application-label');
+    addRadios(box, clean((title && title.textContent) || box.getAttribute('aria-label')), radios);
+  }
+  for (const s of el.querySelectorAll('select')) {
+    if (!shown(s) || s.disabled || !required(s) || s.value) continue;
+    add(s, {kind: 'select', type: 'select', question: labelOf(s), options: [...s.options].filter(o => o.value).map(o => clean(o.textContent))});
+  }
+  for (const c of el.querySelectorAll('input[type="checkbox"]')) {
+    if (c.checked || c.disabled || !required(c)) continue;
+    if (!shown(c) && !(c.labels && shown(c.labels[0]))) continue;
+    add(c, {kind: 'checkbox', type: 'checkbox', question: labelOf(c), options: []});
+  }
+  return out;
+}"""
 
 # Free-text questions answered from fixed outward quotes (D:/hunt/CLAUDE.md), never by the LLM.
 _FIXED_ANSWERS = (
@@ -47,8 +109,123 @@ _FIXED_ANSWERS = (
     (re.compile(r'current.*(ctc|salary|compensation|pay)', re.I), '22 LPA CTC'),
 )
 # Facts not in the persona or identity/secret fields: leave unanswered so the job is parked.
-_PARK_QUESTION = re.compile(r'phone|mobile|whatsapp|password|passport|aadhaar|\bpan\b|ssn|social security|date of birth|\bdob\b', re.I)
+_PARK_QUESTION = re.compile(r'password|passport|aadhaar|\bpan\b|ssn|social security|date of birth|\bdob\b', re.I)
 _EVASIVE_ANSWER = re.compile(r"not available|don't have|do not have|cannot provide|\bn/a\b|not sure", re.I)
+# Contact fields answered only from settings (APPLICANT_PHONE / APPLICANT_LINKEDIN_URL); unset = park.
+# The label must BE the contact field ("Phone number", "LinkedIn profile"); a question that merely
+# mentions the word ("mobile app experience", "heard about us on LinkedIn?") is a normal question.
+_PHONE_WORD = r'(tele)?phone|mobile|cell|whatsapp'
+_PHONE_FIELD = re.compile(rf'^(your\s+)?((primary|personal|home|work|mobile|cell|contact)\s+)?({_PHONE_WORD}|contact)'
+                          rf'(\s*/\s*({_PHONE_WORD}))?(\s+(number|no\.?|#))?(\s*\(.*\))?\s*:?$', re.I)
+_PHONE_ASK = re.compile(rf'\b({_PHONE_WORD}|contact)\s*(number|no\b|#)|whatsapp|\btelephone\b', re.I)
+_LINKEDIN_FIELD = re.compile(r'^(your\s+)?linked\s?in(\s+(profile|url|profile url|link|profile link))?(\s*\(.*\))?\s*:?$', re.I)
+_LINKEDIN_ASK = re.compile(r'linked\s?in.{0,30}\b(profile|url|link)\b|\b(profile|url|link)\b.{0,30}linked\s?in', re.I)
+# Someone else's profile, or a yes/no about having one: never answered with his URL.
+_LINKEDIN_NOT_HIS = re.compile(r'referen|referr|manager|recruiter|\w\'s\b|do you have|hiring', re.I)
+# Any other link (GitHub, portfolio, "include a link") is never generated: an LLM would invent the URL.
+_LINK_QUESTION = re.compile(r'github|portfolio|website|twitter|\burl\b|\blinks?\b|https?://', re.I)
+# A required checkbox is ticked only when it is an acknowledgement that states no fact about him.
+_CONSENT_QUESTION = re.compile(r'\b(agree|acknowledge?|consent|privacy|terms)\b', re.I)
+_FACT_CLAIM = re.compile(r'authori[sz]|sponsor|citizen|resident|visa|eligib|years?\b|experience|convict|criminal|'
+                         r'compet|background|\bage\b|\b18\b|degree|licen[cs]e|relocat|located|terminat|employ|official|'
+                         r'\bI\s+(am|reside|live|have(?!\s+read)|do|did|was|will|hold|work)\b|\bI\'m\b|'
+                         r'certify|confirm|attest|declare|represent|warrant', re.I)
+# Work-status questions: answered only from fixed facts (Indian citizen in India, no other work rights).
+_AGE_QUESTION = re.compile(r'\b(at least|over|older than)\s+(18|eighteen)\b|\b(18|eighteen)\b.{0,25}\b(or older|or over|or above)\b'
+                           r'|^are you (18|eighteen) years (of age|old)\??$|\blegal (working )?age\b', re.I)
+_AGE_NEGATED = re.compile(r'\b(under|below|younger|less than)\b', re.I)
+_AUTHORIZED_QUESTION = re.compile(r'authori[sz]ed to work|right to work|eligible to work|legally (able|permitted) to work', re.I)
+_NEEDS_SPONSOR_QUESTION = re.compile(r'\b(require|need)\w*\b.{0,60}\bsponsor', re.I)
+_NEGATED_NEED = re.compile(r"\b(not|n't|never)\b.{0,15}\b(require|need)", re.I)
+_WORK_STATUS = re.compile(r'authori[sz]|sponsor|visa|citizen|work permit|right to work|eligible to work|u\.?s\.? person', re.I)
+_INDIA_LOCATION = re.compile(
+    r'\bindia\b|\b(bengaluru|bangalore|blr|mumbai|delhi|new delhi|ncr|noida|gurgaon|gurugram|hyderabad|pune|chennai|'
+    r'kolkata|ahmedabad|thane|navi mumbai|kochi|cochin|coimbatore|jaipur|chandigarh|mohali|indore|vadodara|'
+    r'trivandrum|thiruvananthapuram|lucknow|bhubaneswar|nagpur|mysore|mysuru|visakhapatnam|surat|goa|'
+    r'karnataka|maharashtra|telangana|tamil nadu|kerala|gujarat|haryana|uttar pradesh|west bengal|rajasthan)\b'
+    r'|(?-i:,\s*IN\b|^IN$)', re.I)
+_FOREIGN_PLACE = re.compile(
+    r'\b(united states|united kingdom|america|canada|europe|eu|emea|germany|france|ireland|netherlands|spain|'
+    r'poland|portugal|italy|switzerland|sweden|australia|new zealand|singapore|japan|china|israel|dubai|uae|'
+    r'brazil|mexico|london|new york|san francisco|seattle|boston|austin|toronto|berlin|amsterdam|paris|tel aviv)\b'
+    r'|(?<!\w)(?-i:U\.S\.(?:A\.)?|U\.K\.)(?!\w)|(?-i:\b(?:the|in|to|within|of)\s+(?:US|USA|UK)\b|^(?:US|USA|UK)\b|[,\-(/]\s*(?:US|USA|UK)\b)'
+    r'|(?-i:,\s*(?:CA|NY|WA|TX|MA|IL|CO|GA|NJ|VA|NC|PA|FL|OR|UT|AZ|MN|OH|MI|MD)\b)', re.I)
+# The question is about where he lives (India) rather than the job's country.
+_RESIDENCE_REF = re.compile(r'\b(reside|residence|you live|currently (live|located|based)|where you are based)\b', re.I)
+# Any other capitalised place after "in/to/within" ("work in Italy") is a country we cannot vouch for.
+_OTHER_PLACE = re.compile(r'(?-i:\b(?:in|to|within|for)\s+(?:the\s+)?(?!(?:The|This|That|Which|Your|Our|Any|Order|Future|'
+                          r'Country|Role|Job|Position|Company|Location|Office|Person|Company\'s)\b)[A-Z][a-zA-Z]+)')
+
+
+def _job_country(location: str | None) -> str | None:
+    """'india' / 'abroad' when the job's location says so plainly; None for unknown, remote-anywhere or
+    mixed (the caller parks rather than guess)."""
+    location = location or ''
+    india, foreign = bool(_INDIA_LOCATION.search(location)), bool(_FOREIGN_PLACE.search(location))
+    if india != foreign:
+        return 'india' if india else 'abroad'
+    return None
+
+
+def _question_country(question: str, job_country: str | None) -> str | None:
+    """Which country a work-status question is about: the one it names, his residence (India), the job's
+    country for a generic reference; None (park) when it names a place we do not recognise."""
+    india, foreign = bool(_INDIA_LOCATION.search(question)), bool(_FOREIGN_PLACE.search(question))
+    if india or foreign:
+        return None if india and foreign else 'india' if india else 'abroad'
+    if _RESIDENCE_REF.search(question):
+        return 'india'
+    if _OTHER_PLACE.search(question):
+        return None
+    return job_country  # "the country where this role is located", or no place at all
+
+
+def _yes_no_fact(question: str, job_country: str | None) -> str | None:
+    """'yes' / 'no' for questions settled by fixed facts, 'park' for a work-status question that cannot
+    be answered for sure, None for a question these facts do not cover."""
+    authorized = bool(_AUTHORIZED_QUESTION.search(question))
+    needs_sponsor = bool(_NEEDS_SPONSOR_QUESTION.search(question)) and not re.search(r'\bwithout\b', question, re.I)
+    if authorized or needs_sponsor:
+        if authorized and needs_sponsor or needs_sponsor and _NEGATED_NEED.search(question):
+            return 'park'
+        country = _question_country(question, job_country)
+        if country is None:
+            return 'park'
+        return ('yes' if country == 'india' else 'no') if authorized else ('no' if country == 'india' else 'yes')
+    if _WORK_STATUS.search(question):
+        return 'park'  # citizenship, visa, export-control status: never left to a guess
+    if _AGE_QUESTION.search(question) and not _AGE_NEGATED.search(question):
+        return 'yes'
+    return None
+
+
+def _contact_answer(question: str, input_type: str, settings) -> str | None:
+    """The configured phone/LinkedIn for a contact field, '' when that field is asked but not configured
+    (or is any other link), None when the question is not a contact field."""
+    q = question.strip()
+    if input_type == 'tel' or _PHONE_FIELD.match(q):
+        return settings.applicant_phone.strip()
+    if _PHONE_ASK.search(q):
+        return ''
+    if _LINKEDIN_FIELD.match(q) or _LINKEDIN_ASK.search(q):
+        return '' if _LINKEDIN_NOT_HIS.search(q) else settings.applicant_linkedin_url.strip()
+    if input_type == 'url' or _LINK_QUESTION.search(q):
+        return ''
+    return None
+
+
+def _candidate_facts(persona, job) -> str:
+    """Facts the choice LLM may rely on, beyond the persona and resume."""
+    location = getattr(persona, 'location', None)
+    return '\n'.join(filter(None, [
+        f'- Lives in {location}.' if location else None,
+        '- Indian citizen; not a U.S. person, U.S. citizen or U.S. permanent resident.',
+        '- Authorized to work in India without sponsorship; needs employer visa sponsorship for any other country.',
+        # Umesh 2026-11-06: apply worldwide, including onsite roles, so relocation and office work are fine.
+        '- Open to relocating and to in-office or hybrid work.',
+        '- Notice period 30 days. Current CTC 22 LPA. Expected CTC 35 LPA.',
+        f"- This job's location: {job.location or 'not stated'}.",
+    ]))
 
 
 class HostedATSSubmitter(PlatformSubmitter):
@@ -73,37 +250,99 @@ class HostedATSSubmitter(PlatformSubmitter):
         return None
 
     async def _answer_required(self, form, *, job, artifact, persona) -> bool:
-        """Fill required empty free-text questions; False (fill nothing) if any one can't be answered honestly."""
-        questions = await form.evaluate(r"""el => [...el.querySelectorAll('input,textarea')]
-            .filter(f => f.getClientRects().length && !f.disabled && !f.readOnly
-                && ['text','textarea','url','number',''].includes(f.type)
-                && (f.required || f.getAttribute('aria-required')==='true') && !String(f.value||'').trim())
-            .map((f,i) => { f.setAttribute('data-hunt-q', String(i));
-                const label = [...(f.labels||[])].map(x => x.textContent).join(' ') || f.getAttribute('aria-label')
-                    || f.placeholder || '';
-                return label.replace(/\*/g,'').replace(/\s+/g,' ').trim(); })""")
-        if not questions or any(not q or _PARK_QUESTION.search(q) for q in questions):
+        """Answer every required empty question, or fill nothing and return False (the job parks).
+
+        Fixed facts first (contact fields from settings, outward quotes, age/authorisation/sponsorship);
+        then the LLM for open text and for choosing among listed options. Links, secrets, comboboxes and
+        anything the LLM is unsure about park the form."""
+        from hunt.config import get_settings
+        from hunt.submit import screening_qa
+        questions = await form.evaluate(_REQUIRED_QUESTIONS_JS)
+        if not questions:
             return False
-        answers = {}
-        open_questions = []
-        for q in questions:
-            fixed = next((value for pattern, value in _FIXED_ANSWERS if pattern.search(q)), None)
-            if fixed: answers[q] = fixed
-            else: open_questions.append(q)
-        if open_questions:
-            from hunt.submit.screening_qa import answer_questions, _CANNED_FALLBACK
-            generated = await answer_questions(persona=persona, resume=artifact.resume, jd_title=job.title,
-                jd_company=job.company, jd_description=job.description, questions=open_questions)
-            for q in open_questions:
-                value = (generated.get(q) or '').strip()
-                if not value or value == _CANNED_FALLBACK or _EVASIVE_ANSWER.search(value):
-                    return False
-                answers[q] = value
-        for index, q in enumerate(questions):
-            field = form.locator(f'[data-hunt-q="{index}"]')
-            await field.fill(answers[q])
-            if (await field.input_value()).strip() != answers[q]:
+        settings = get_settings()
+        job_country = _job_country(job.location)
+        answers: dict[int, str] = {}
+        open_text, open_choice = [], []
+        for i, q in enumerate(questions):
+            text, kind = q['question'], q['kind']
+            if not text or kind == 'unsupported' or _PARK_QUESTION.search(text):
                 return False
+            if kind == 'checkbox':
+                if not _CONSENT_QUESTION.search(text) or _FACT_CLAIM.search(text):
+                    return False
+                answers[i] = 'checked'
+            elif kind == 'text':
+                value = _contact_answer(text, q['type'], settings)
+                if value is None:
+                    fact = _yes_no_fact(text, job_country)
+                    if fact == 'park':
+                        return False
+                    value = fact.capitalize() if fact else next(
+                        (v for pattern, v in _FIXED_ANSWERS if pattern.search(text)), None)
+                    if value is None:
+                        open_text.append(i)
+                        continue
+                if not value:
+                    return False
+                answers[i] = value
+            else:  # radio / yesno / select
+                if not q['options']:
+                    return False
+                fact = _yes_no_fact(text, job_country)
+                if fact == 'park':
+                    return False
+                option = fact and next((o for o in q['options'] if re.match(rf'\s*{fact}\b', o, re.I)), None)
+                if option:
+                    answers[i] = option
+                else:
+                    open_choice.append(i)
+        common = dict(persona=persona, resume=artifact.resume, jd_title=job.title, jd_company=job.company,
+                      jd_description=job.description)
+        if open_text:
+            generated = await screening_qa.answer_questions(**common, questions=[questions[i]['question'] for i in open_text])
+            for i in open_text:
+                value = (generated.get(questions[i]['question']) or '').strip()
+                if not value or value == screening_qa._CANNED_FALLBACK or _EVASIVE_ANSWER.search(value):
+                    return False
+                answers[i] = value
+        if open_choice:
+            picked = await screening_qa.choose_options(**common, candidate_facts=_candidate_facts(persona, job),
+                questions=[(questions[i]['question'], questions[i]['options']) for i in open_choice])
+            for i in open_choice:
+                value = picked.get(questions[i]['question'])
+                if not value or value not in questions[i]['options']:
+                    return False
+                answers[i] = value
+        try:
+            for i, q in enumerate(questions):
+                node, value = form.locator(f'[data-hunt-q="{i}"]'), answers[i]
+                if q['kind'] == 'text':
+                    await node.fill(value, timeout=5000)
+                    ok = (await node.input_value()).strip() == value
+                elif q['kind'] == 'select':
+                    await node.select_option(label=value, timeout=5000)
+                    ok = await node.evaluate('s => s.selectedOptions[0]?.textContent.replace(/\\s+/g, " ").trim()') == value
+                elif q['kind'] == 'checkbox':
+                    await node.check(timeout=5000)
+                    ok = await node.is_checked()
+                elif q['kind'] == 'yesno':
+                    button = node.locator(f'button[data-option="{value.lower()}"]')
+                    await button.click(timeout=5000)
+                    ok = await button.get_attribute('aria-pressed') == 'true'
+                else:  # radio: click its label like a person would; fall back to the input itself
+                    tag = f'{i}-{q["options"].index(value)}'
+                    label = form.locator(f'[data-hunt-lbl="{tag}"]')
+                    radio = form.locator(f'[data-hunt-opt="{tag}"]')
+                    if await label.count():
+                        await label.first.click(timeout=5000)
+                    else:
+                        await radio.check(timeout=5000)
+                    ok = await radio.is_checked()
+                if not ok:
+                    return False
+        except Exception:  # a control that would not take the answer parks the job, never crashes it
+            return False
         return True
 
     async def submit(self, *, user_id, job, artifact, page):
@@ -263,6 +502,9 @@ class HostedATSSubmitter(PlatformSubmitter):
                 error=None if outcome=='success' else 'ats_auto_submit_unconfirmed' if ready and auto
                     else 'ats_handoff_timeout' if ready else 'ats_required_fields_need_review')
         except Exception as exc:
+            from hunt.submit.orchestrator import _PROVIDER_LIMIT_ERRORS
+            if type(exc).__name__ in _PROVIDER_LIMIT_ERRORS:
+                raise  # LLM quota/outage while answering: the orchestrator leaves the job queued
             return failure(f'ats_browser_error:{type(exc).__name__}')
 
 

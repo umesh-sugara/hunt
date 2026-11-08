@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     # Hosted ATS (Greenhouse/Lever/Ashby): with SUBMIT_MODE=auto_submit, also press the final
     # Submit and answer required free-text questions. Off = hand the final click to a human.
     ats_auto_submit: bool = Field(False, alias="ATS_AUTO_SUBMIT")
+    # Contact facts the ATS forms may ask for (kept in .env, never in git). Empty = park the form.
+    applicant_phone: str = Field("", alias="APPLICANT_PHONE")
+    applicant_linkedin_url: str = Field("", alias="APPLICANT_LINKEDIN_URL")
     # Approved packets a platform needs before it may submit without review (0 = no review ramp).
     review_threshold: int = Field(10, ge=0, alias="REVIEW_THRESHOLD")
     # Off by default (Umesh 2026-11-06): above-level roles are ranked lower, not sent to a person.

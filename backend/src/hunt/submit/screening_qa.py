@@ -137,3 +137,51 @@ async def answer_questions(
             result[q] = _CANNED_FALLBACK
 
     return result
+
+
+_CHOICE_SYSTEM = """You pick answers for multiple-choice questions on a job application form.
+
+Rules (HARD):
+- For each question pick EXACTLY ONE of its listed options, copied verbatim.
+- Use only the candidate facts, persona and resume given. NEVER claim a skill, year-count, location,
+  citizenship or status they do not support.
+- If the facts do not clearly support any option, answer "UNKNOWN". UNKNOWN is always better than a guess.
+- For demographic / EEO questions (gender, race, veteran, disability), pick the decline-to-answer
+  option if one is listed, else UNKNOWN.
+
+Return ONLY valid JSON of shape:
+{"choices": [{"question": "<verbatim question>", "choice": "<verbatim option or UNKNOWN>"}]}
+"""
+
+
+async def choose_options(
+    *,
+    persona: PersonaIn,
+    resume: TailoredResume,
+    jd_title: str,
+    jd_company: str,
+    jd_description: str,
+    questions: list[tuple[str, list[str]]],
+    candidate_facts: str,
+) -> dict[str, str | None]:
+    """Return {question: chosen option} for multiple-choice questions; None where the LLM was unsure
+    or answered with something that is not one of the offered options (the caller then parks the form)."""
+    if not questions:
+        return {}
+    user_content = (
+        f"=== CANDIDATE FACTS ===\n{candidate_facts}\n\n"
+        f"=== CANDIDATE PERSONA ===\n{_persona_facts(persona)}\n\n"
+        f"=== TAILORED RESUME ===\n{_resume_facts(resume)}\n\n"
+        f"=== TARGET JOB ===\nTitle: {jd_title}\nCompany: {jd_company}\n"
+        f"Description: {jd_description[:4000]}\n\n"
+        f"=== QUESTIONS ({len(questions)}) ===\n"
+        + "\n".join(f"{i+1}. {q}\n   Options: " + " | ".join(opts) for i, (q, opts) in enumerate(questions))
+    )
+    data = await extract_json(system_prompt=_CHOICE_SYSTEM, user_content=user_content, temperature=0.1)
+    picked = {str(e.get("question") or ""): str(e.get("choice") or "").strip()
+              for e in (data.get("choices") or []) if isinstance(e, dict)}
+    out: dict[str, str | None] = {}
+    for q, opts in questions:
+        wanted = picked.get(q, "").casefold()
+        out[q] = next((o for o in opts if o.strip().casefold() == wanted), None) if wanted else None
+    return out

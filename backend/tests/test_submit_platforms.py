@@ -878,6 +878,7 @@ async def test_hosted_ats_auto_submit_real_local_browser_without_db(monkeypatch,
     monkeypatch.setattr(PersonaRepo,'fetch',lambda self:SimpleNamespace(full_name='Fixture Applicant'))
     settings=get_settings();monkeypatch.setattr(settings,'submit_mode','auto_submit');monkeypatch.setattr(settings,'submit_handoff_seconds',0)
     monkeypatch.setattr(settings,'ats_auto_submit',scenario!='flag_off')
+    monkeypatch.setattr(settings,'applicant_phone','')   # no phone configured: a phone question parks
     asked=[]
     async def answer(*,questions,**kwargs):
         asked.extend(questions)
@@ -914,3 +915,269 @@ async def test_hosted_ats_auto_submit_real_local_browser_without_db(monkeypatch,
                 assert await page.locator('form').count()==1          # parked, never submitted
                 if scenario=='auto_phone':assert asked==[]            # a phone number is never generated
         finally:await browser.close()
+
+
+
+_ASHBY_REQ = 'class="_heading_1 _required_9 ashby-application-form-question-title"'
+
+
+def _ashby_text(fid, label, kind='text', tag='input'):
+    control = (f'<textarea id="{fid}" name="{fid}" required></textarea>' if tag == 'textarea'
+               else f'<input id="{fid}" name="{fid}" type="{kind}" required>')
+    return f'<div class="ashby-application-form-field-entry"><label {_ASHBY_REQ} for="{fid}">{label}</label>{control}</div>'
+
+
+def _ashby_radio(fid, label, options):
+    radios = ''.join(f'<div><span class="circle"><input type="radio" id="{fid}-{i}" name="{fid}"></span>'
+                     f'<label for="{fid}-{i}">{text}</label></div>' for i, text in enumerate(options))
+    return f'<fieldset><label {_ASHBY_REQ} for="{fid}">{label}</label>{radios}</fieldset>'
+
+
+def _ashby_yesno(fid, label):
+    return (f'<div class="ashby-application-form-field-entry"><label {_ASHBY_REQ} for="{fid}">{label}</label><div>'
+            f'<button aria-pressed="false" data-option="yes">Yes</button><button aria-pressed="false" data-option="no">No</button>'
+            f'<input type="checkbox" tabindex="-1" name="{fid}" style="position:absolute;opacity:0"></div></div>')
+
+
+_ASHBY_SCRIPT = """
+document.querySelectorAll('button[data-option]').forEach(b => b.onclick = () => {
+  b.parentElement.querySelectorAll('button[data-option]').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+  b.parentElement.querySelector('input').checked = b.dataset.option === 'yes';
+});
+const pressed = id => document.querySelector('input[name="' + id + '"]').parentElement
+  .querySelector('button[aria-pressed="true"]')?.dataset.option;
+const chosen = name => { const r = document.querySelector('input[name="' + name + '"]:checked');
+  return r ? document.querySelector('label[for="' + r.id + '"]').textContent : null; };
+[...document.querySelectorAll('button')].find(b => /Submit Application/.test(b.textContent)).onclick = () => {
+  window.posted = {phone: document.querySelector('#phone').value, li: document.querySelector('#li').value,
+    py: chosen('py'), adult: pressed('adult'), auth: pressed('auth'), visa: pressed('visa'),
+    office: pressed('office'), why: document.querySelector('#why').value};
+  document.querySelector('#form').innerHTML = '<div class="ashby-application-form-success">Thanks for applying</div>';
+};
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', ['india_job', 'foreign_job', 'llm_unknown', 'no_phone', 'link_question',
+                                      'consent_box', 'llm_limit'])
+async def test_ashby_auto_submit_answers_phone_choices_and_yes_no(monkeypatch, tmp_path, scenario):
+    """Ashby forms: phone and LinkedIn come from settings, age/authorisation/sponsorship are fixed facts,
+    other choices come from the LLM; anything unknown parks the whole form untouched."""
+    import asyncio
+    from types import SimpleNamespace
+    from playwright.async_api import async_playwright
+    from hunt.submit import platforms, screening_qa
+    from hunt.auth.models import User
+    from hunt.persona.repo import PersonaRepo
+    from hunt.apply import pdf as pdf_module
+    from hunt.config import get_settings
+    from hunt.cockpit.bus import event_bus
+    job = _job(); job.user_id = 'owner'; job.id = 'job'; job.source = 'ashby'
+    job.url = 'https://jobs.ashbyhq.com/acme/0d6b5c1e-1111-2222-3333-444455556666'
+    job.location = 'San Francisco, CA' if scenario == 'foreign_job' else 'Bengaluru, India'
+    artifact = _artifact(); artifact.user_id = 'owner'; artifact.job_id = 'job'; artifact.id = 'artifact'
+    pdf = tmp_path / 'artifact.pdf'; pdf.write_bytes(b'fixture exact PDF'); artifact.pdf_path = str(pdf)
+    monkeypatch.setattr(pdf_module, 'resume_pdf_path', lambda *args: pdf)
+    async def owner_get(identity): return SimpleNamespace(email='fixture@test.co')
+    monkeypatch.setattr(User, 'get', owner_get)
+    monkeypatch.setattr(PersonaRepo, 'fetch', lambda self: SimpleNamespace(full_name='Fixture Applicant', location='Delhi, India'))
+    settings = get_settings()
+    monkeypatch.setattr(settings, 'submit_mode', 'auto_submit'); monkeypatch.setattr(settings, 'submit_handoff_seconds', 0)
+    monkeypatch.setattr(settings, 'ats_auto_submit', True)
+    monkeypatch.setattr(settings, 'applicant_phone', '' if scenario == 'no_phone' else '+91 9000000000')
+    monkeypatch.setattr(settings, 'applicant_linkedin_url', 'https://www.linkedin.com/in/fixture')
+    asked_text, asked_choice, facts_seen = [], [], []
+    async def answer(*, questions, **kwargs):
+        asked_text.extend(questions)
+        return {q: 'Your agent platform matches my production RAG work.' for q in questions}
+    async def choose(*, questions, candidate_facts, **kwargs):
+        if scenario == 'llm_limit':
+            from hunt.llm import LLMBridgeTimeout
+            raise LLMBridgeTimeout('no session answered')
+        asked_choice.extend(q for q, _ in questions); facts_seen.append(candidate_facts)
+        return {q: (None if scenario == 'llm_unknown' else opts[1]) for q, opts in questions}
+    monkeypatch.setattr(screening_qa, 'answer_questions', answer)
+    monkeypatch.setattr(screening_qa, 'choose_options', choose)
+    async def emit(**kwargs): pass
+    monkeypatch.setattr(event_bus, 'emit', emit)
+    monkeypatch.setattr(platforms, 'take_confirmation_screenshot', AsyncMock(return_value=tmp_path / 'proof.png'))
+    blocks = [_ashby_text('_systemfield_name', 'Full Name'), _ashby_text('_systemfield_email', 'Email', 'email'),
+              '<div class="ashby-application-form-field-entry"><label ' + _ASHBY_REQ + ' for="_systemfield_resume">Resume</label>'
+              '<input type="file" id="_systemfield_resume" required></div>',
+              _ashby_text('phone', 'Phone Number', 'tel'), _ashby_text('li', 'Linkedin Profile&nbsp;'),
+              _ashby_radio('py', 'How many years of Python experience do you have?', ['0 - 3 years', '3 - 5 years', '5+ years']),
+              _ashby_yesno('adult', 'Are you at least 18 years of age?'),
+              _ashby_yesno('auth', 'Are you legally authorized to work in the country in which the job you are applying for is located?'),
+              _ashby_yesno('visa', 'Will you now or in the future require employment visa sponsorship to work in the country?'),
+              _ashby_yesno('office', 'Are you able to join us in office 3 days / week?'),
+              _ashby_text('why', 'Why are you interested in joining Acme?', tag='textarea')]
+    if scenario == 'link_question':
+        blocks.append(_ashby_text('blog', 'Share a technical blog you wrote. Include a link.', tag='textarea'))
+    if scenario == 'consent_box':
+        blocks.append('<div class="ashby-application-form-field-entry"><label><input type="checkbox" name="consent" required>'
+                      'I acknowledge the privacy notice</label></div>')
+    html = ('<div id="form" role="tabpanel">' + ''.join(blocks) + '<button>Submit Application</button></div>'
+            '<script>' + _ASHBY_SCRIPT + '</script>')
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            async def respond(route): await route.fulfill(body=html, content_type='text/html')
+            await page.route('**/*', respond)
+            if scenario == 'llm_limit':  # a quota/outage must reach the orchestrator, not become FAILED
+                from hunt.llm import LLMBridgeTimeout
+                with pytest.raises(LLMBridgeTimeout):
+                    await asyncio.wait_for(platforms.AshbySubmitter().submit(user_id='owner', job=job, artifact=artifact, page=page), 20)
+                return
+            result = await asyncio.wait_for(platforms.AshbySubmitter().submit(user_id='owner', job=job, artifact=artifact, page=page), 20)
+            if scenario in ('india_job', 'foreign_job', 'consent_box'):
+                assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+                posted = await page.evaluate('window.posted')
+                assert posted['phone'] == '+91 9000000000' and posted['li'] == 'https://www.linkedin.com/in/fixture'
+                assert posted['py'] == '3 - 5 years' and posted['office'] == 'no'   # LLM picked option index 1
+                assert posted['adult'] == 'yes'
+                india = scenario != 'foreign_job'
+                assert (posted['auth'], posted['visa']) == (('yes', 'no') if india else ('no', 'yes'))
+                assert posted['why'] == 'Your agent platform matches my production RAG work.'
+                # Fixed facts never reach the LLM; only the genuinely open choices do.
+                assert sorted(asked_choice) == ['Are you able to join us in office 3 days / week?',
+                                                'How many years of Python experience do you have?']
+                assert 'Indian citizen' in facts_seen[0] and job.location in facts_seen[0]
+            else:
+                assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
+                assert await page.evaluate('window.posted ?? null') is None
+                assert await page.locator('#phone').input_value() == ''        # parked forms stay untouched
+                if scenario in ('no_phone', 'link_question'):
+                    assert asked_text == [] and asked_choice == []          # parked before any LLM call
+        finally:
+            await browser.close()
+
+
+
+@pytest.mark.parametrize('location,expected', [
+    ('Bengaluru, India', 'india'), ('Remote - India', 'india'), ('Noida', 'india'),
+    ('San Francisco, CA', 'abroad'), ('Remote - US', 'abroad'), ('London, UK', 'abroad'), ('Palo Alto, California', None),
+    ('Remote', None), ('', None), (None, None), ('Worldwide', None), ('Remote (US or India)', None),
+    ('San Francisco; Bengaluru', None), ('Remote - APAC', None)])
+def test_job_country_only_when_the_location_is_plain(location, expected):
+    from hunt.submit.platforms import _job_country
+    assert _job_country(location) == expected
+
+
+@pytest.mark.parametrize('question,country,expected', [
+    ('Are you legally authorized to work in the country in which the job is located?', 'india', 'yes'),
+    ('Are you legally authorized to work in the country in which the job is located?', 'abroad', 'no'),
+    ('Are you legally authorized to work in the country in which the job is located?', None, 'park'),
+    ('Will you now or in the future require visa sponsorship?', 'india', 'no'),
+    ('Will you now or in the future require visa sponsorship?', 'abroad', 'yes'),
+    # The country the question names wins over the job location.
+    ('Are you legally authorized to work in the United States?', 'india', 'no'),
+    ('Do you require visa sponsorship to work in the US?', 'india', 'yes'),
+    ('Are you authorized to work in India?', 'abroad', 'yes'),
+    ('Are you authorized to work in the US without sponsorship?', 'india', 'no'),
+    ('Are you authorized to work here, and will you require sponsorship?', 'india', 'park'),
+    ('Are you a U.S. person under export control regulations?', 'india', 'park'),
+    ('What is your citizenship?', 'india', 'park'),
+    ('Are you at least 18 years of age?', None, 'yes'),
+    ('Are you 18 years of age or older?', None, 'yes'),
+    ('Are you under 18 years of age?', None, None),
+    ('Do you have 18 years of experience?', None, None),
+    ('How many years of Python experience do you have?', 'india', None),
+])
+def test_yes_no_fact(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+@pytest.mark.parametrize('question,input_type,expected', [
+    ('Phone Number', 'tel', 'PHONE'), ('Phone', 'text', 'PHONE'), ('Mobile number (with country code)', 'text', 'PHONE'),
+    ('What is your WhatsApp number?', 'text', ''),
+    ('Describe your experience with mobile app development', 'textarea', None),
+    ('Do you have experience building iPhone apps?', 'text', None),
+    ('Linkedin Profile', 'text', 'LI'), ('LinkedIn URL', 'url', 'LI'), ('Please share your LinkedIn profile link', 'text', 'LI'),
+    ('How did you hear about this role? (LinkedIn, referral, other)', 'text', None),
+    ('GitHub', 'text', ''), ('Portfolio', 'url', ''), ('Share a blog you wrote. Include a link.', 'textarea', ''),
+    ('Why do you want to join us?', 'textarea', None),
+])
+def test_contact_answer_only_for_contact_fields(question, input_type, expected):
+    from types import SimpleNamespace
+    from hunt.submit.platforms import _contact_answer
+    settings = SimpleNamespace(applicant_phone='PHONE', applicant_linkedin_url='LI')
+    assert _contact_answer(question, input_type, settings) == expected
+
+
+@pytest.mark.parametrize('label,ticks', [
+    ('I acknowledge the privacy notice', True), ('I agree to the terms of use', True),
+    ('I agree that I am legally authorized to work in the United States', False),
+    ('I acknowledge that I do not require visa sponsorship', False),
+    ('I confirm I have 5+ years of experience and agree to the terms', False),
+    ('I am a U.S. citizen', False)])
+def test_consent_checkbox_never_ticks_a_factual_claim(label, ticks):
+    from hunt.submit.platforms import _CONSENT_QUESTION, _FACT_CLAIM
+    assert (bool(_CONSENT_QUESTION.search(label)) and not _FACT_CLAIM.search(label)) is ticks
+
+
+@pytest.mark.asyncio
+async def test_lever_radio_question_title_is_read_from_application_label():
+    from playwright.async_api import async_playwright
+    from hunt.submit.platforms import _REQUIRED_QUESTIONS_JS
+    html = ('<form><ul><li class="application-question"><label><div class="application-label">Are you open to hybrid work?</div>'
+            '<ul><li><label><input type="radio" name="cards[0]" value="Yes" required><span>Yes</span></label></li>'
+            '<li><label><input type="radio" name="cards[0]" value="No" required><span>No</span></label></li></ul></label></li></ul></form>')
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.set_content(html)
+            questions = await page.locator('form').evaluate(_REQUIRED_QUESTIONS_JS)
+        finally:
+            await browser.close()
+    assert [(q['kind'], q['question'], q['options']) for q in questions] == [('radio', 'Are you open to hybrid work?', ['Yes', 'No'])]
+
+
+# Second review (2026-11-08): every work-status answer must fail closed.
+@pytest.mark.parametrize('location,expected', [
+    ('Jaipur', 'india'), ('Kochi, Kerala', 'india'), ('Remote, IN', 'india'), ('Thane', 'india'), ('BLR', 'india'),
+    ('Multiple locations', None), ('Work from home', None), ('Distributed', None), ('Remote-first', None),
+    ('Palo Alto, CA', 'abroad'), ('Zurich, Switzerland', 'abroad'), ('Somewhere Unknown', None)])
+def test_job_country_unknown_places_park(location, expected):
+    from hunt.submit.platforms import _job_country
+    assert _job_country(location) == expected
+
+
+@pytest.mark.parametrize('question,country,expected', [
+    ('Are you authorized to work in the U.S.?', 'india', 'no'),
+    ('Are you authorized to work in the U.S. without sponsorship?', 'india', 'no'),
+    ('Are you authorized to work in the U.S.A.?', 'india', 'no'),
+    ('Are you authorized to work in Italy?', 'india', 'no'),
+    ('Do you have the right to work in Brazil?', 'india', 'no'),
+    ('Do you have the right to work in Narnia?', 'india', 'park'),
+    ('Will you require sponsorship to work in Mexico?', 'india', 'yes'),
+    ('Will you require sponsorship to work in Atlantis?', 'india', 'park'),
+    ('Are you authorized to work in the country in which you currently reside?', 'abroad', 'yes'),
+    ('Do you not require sponsorship?', 'india', 'park'),
+    ('DO YOU WANT TO JOIN US? Are you authorized to work in the country where this role is located?', 'india', 'yes'),
+])
+def test_yes_no_fact_fails_closed(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+@pytest.mark.parametrize('question,expected', [
+    ('Telephone number', 'PHONE'), ('Primary phone', 'PHONE'), ('Mobile / WhatsApp', 'PHONE'),
+    ('Telephone (we may call you)', 'PHONE'), ('Best number to reach you on WhatsApp', ''),
+    ('Reference LinkedIn profile', ''), ("Hiring manager's LinkedIn URL", ''), ('Do you have a LinkedIn profile?', ''),
+    ('LinkedIn profile of your referrer', '')])
+def test_contact_answer_second_review(question, expected):
+    from types import SimpleNamespace
+    from hunt.submit.platforms import _contact_answer
+    assert _contact_answer(question, 'text', SimpleNamespace(applicant_phone='PHONE', applicant_linkedin_url='LI')) == expected
+
+
+@pytest.mark.parametrize('label', [
+    'I agree to the terms and I reside in the EU', 'I agree and confirm that I have not been terminated for cause',
+    'I agree to terms and I am not a government official', 'I consent and I am not currently employed by a competitor',
+    'I acknowledge that I am physically able to perform the essential functions'])
+def test_consent_checkbox_with_a_second_claim_parks(label):
+    from hunt.submit.platforms import _CONSENT_QUESTION, _FACT_CLAIM
+    assert _CONSENT_QUESTION.search(label) and _FACT_CLAIM.search(label)

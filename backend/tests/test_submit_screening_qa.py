@@ -149,3 +149,39 @@ async def test_mixed_clean_and_dirty_only_dirty_falls_back():
 
     assert "Python" in out["Q1?"]
     assert "as an ai" not in out["Q2?"].lower()
+
+
+
+@pytest.mark.asyncio
+async def test_choose_options_keeps_only_listed_options():
+    from hunt.submit.screening_qa import choose_options
+    fake = {"choices": [
+        {"question": "Years of Python?", "choice": "3 - 5 years"},
+        {"question": "Office hub?", "choice": "UNKNOWN"},
+        {"question": "Typescript years?", "choice": "7 years"},      # not an offered option
+        {"question": "Gender", "choice": "decline to self-identify"},
+    ]}
+    questions = [("Years of Python?", ["0 - 3 years", "3 - 5 years"]),
+                 ("Office hub?", ["San Francisco", "New York"]),
+                 ("Typescript years?", ["0 - 3 years", "3 - 5 years"]),
+                 ("Gender", ["Male", "Female", "Decline to self-identify"]),
+                 ("Never answered?", ["Yes", "No"])]
+    mock = AsyncMock(return_value=fake)
+    with patch("hunt.submit.screening_qa.extract_json", new=mock):
+        out = await choose_options(persona=_persona(), resume=_resume(), jd_title="GenAI Engineer", jd_company="Acme",
+                                   jd_description="Need Python.", questions=questions,
+                                   candidate_facts="Indian citizen based in India.")
+    assert out == {"Years of Python?": "3 - 5 years", "Office hub?": None, "Typescript years?": None,
+                   "Gender": "Decline to self-identify", "Never answered?": None}
+    prompt = mock.call_args.kwargs["user_content"]
+    assert "Indian citizen based in India." in prompt and "3 - 5 years" in prompt
+
+
+@pytest.mark.asyncio
+async def test_choose_options_empty_list_makes_no_call():
+    from hunt.submit.screening_qa import choose_options
+    mock = AsyncMock()
+    with patch("hunt.submit.screening_qa.extract_json", new=mock):
+        assert await choose_options(persona=_persona(), resume=_resume(), jd_title="X", jd_company="Y",
+                                    jd_description="Z", questions=[], candidate_facts="") == {}
+    mock.assert_not_called()
