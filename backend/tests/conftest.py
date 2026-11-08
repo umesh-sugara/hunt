@@ -9,6 +9,8 @@ os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017")
 os.environ.setdefault("MONGODB_DB_NAME", "hunt_test")
 os.environ.setdefault("AUTH_SECRET", "test-secret-please-change-32bytes")
 os.environ.setdefault("AUTH_SESSION_DAYS", "30")
+# Never let the real outreach ledger decide test outcomes.
+os.environ.setdefault("OUTREACH_LEDGER_PATH", os.path.join(os.path.dirname(__file__), "_no_ledger.csv"))
 
 from hunt.config import get_settings  # noqa: E402
 from hunt.main import create_app  # noqa: E402

@@ -50,7 +50,7 @@ from hunt.submit.review import (
     record_packet,
 )
 from hunt.submit.safety import rate_limiter
-from hunt.submit.safety.blacklist import is_blacklisted
+from hunt.submit.safety.blacklist import applied_in_ledger, is_blacklisted
 from hunt.submit.safety.kill_switch import is_killed
 from hunt.submit.safety.scheduler import is_active
 from hunt.submit.tier_router import SUBMIT_GATE_SCORE, level_mismatch_reason
@@ -124,6 +124,7 @@ class RunSummary:
     submitted: int = 0  # AUTO_SUBMIT mode: actually submitted
     prepared: int = 0  # FORM_FILL_ONLY mode: form filled, awaiting human click
     skipped_blacklist: int = 0
+    skipped_duplicate: int = 0  # already applied outside HUNT (outreach ledger)
     skipped_kill_switch: int = 0
     skipped_active_hours: int = 0
     skipped_rate_limit: int = 0
@@ -145,6 +146,7 @@ class RunSummary:
             "submitted": self.submitted,
             "prepared": self.prepared,
             "skipped_blacklist": self.skipped_blacklist,
+            "skipped_duplicate": self.skipped_duplicate,
             "skipped_kill_switch": self.skipped_kill_switch,
             "skipped_active_hours": self.skipped_active_hours,
             "skipped_rate_limit": self.skipped_rate_limit,
@@ -186,8 +188,18 @@ _PROVIDER_LIMIT_ERRORS = {"ResourceExhausted", "ServiceUnavailable", "TooManyReq
                           "LLMBridgeTimeout"}
 
 # Outcomes a continuous cycle must not retry on its own: they need a person or are final.
-_SETTLED_STATUSES = ["blacklisted", "failed", "blocked_by_critic", "captcha", "needs_human_review",
+_SETTLED_STATUSES = ["blacklisted", "duplicate", "failed", "blocked_by_critic", "captcha", "needs_human_review",
                      "awaiting_review", "ready_for_submit"]
+
+
+def _in_outreach_ledger(job: Job) -> bool:
+    from pathlib import Path
+
+    from hunt.config import get_settings
+
+    configured = get_settings().outreach_ledger_path
+    return applied_in_ledger(getattr(job, "company", "") or "", getattr(job, "title", "") or "",
+                             path=Path(configured) if configured else None)
 
 
 async def _attempted_job_ids(user_id: str) -> list:
@@ -336,6 +348,25 @@ async def run_daily_submits(
                 agent="submitter",
                 summary=f"Blacklist hit: {job.company}",
                 payload={"job_id": str(job.id), "company": job.company},
+            )
+            continue
+
+        # Already applied outside HUNT (outreach ledger): never apply to the same role twice
+        if _in_outreach_ledger(job):
+            summary.skipped_duplicate += 1
+            already = await Application.find_one(
+                Application.user_id == user_id,
+                Application.job_id == str(job.id),
+                Application.status == SubmitStatus.DUPLICATE.value,
+            )
+            if already is not None:
+                continue
+            await _persist_skip(
+                user_id=user_id,
+                job=job,
+                tier=SubmitTier.SKIP,
+                status=SubmitStatus.DUPLICATE,
+                skip_reason="already_applied_ledger",
             )
             continue
 
@@ -780,6 +811,15 @@ async def attempt_single(
         return await _persist_skip(
             user_id=user_id, job=job, tier=SubmitTier.SKIP,
             status=SubmitStatus.BLACKLISTED, skip_reason="blacklisted_pending_t3",
+            tailored_artifact_id=artifact_id,
+            review_id=review_id, retry_of=retry_of,
+        )
+
+    # Already applied outside HUNT (outreach ledger): no approval or retry exempts it.
+    if _in_outreach_ledger(job):
+        return await _persist_skip(
+            user_id=user_id, job=job, tier=SubmitTier.SKIP,
+            status=SubmitStatus.DUPLICATE, skip_reason="already_applied_ledger",
             tailored_artifact_id=artifact_id,
             review_id=review_id, retry_of=retry_of,
         )

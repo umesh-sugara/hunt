@@ -30,6 +30,7 @@ class SubmitStatus(str, Enum):
     CAPTCHA = "captcha"
     AWAITING_REVIEW = "awaiting_review"  # review-first platform: packet queued for approval
     NEEDS_HUMAN_REVIEW = "needs_human_review"  # level_mismatch: above the candidate's level, a person decides
+    DUPLICATE = "duplicate"  # already applied outside HUNT (data/outreach/ledger.csv)
 
 
 class SubmitMode(str, Enum):

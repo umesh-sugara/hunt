@@ -56,7 +56,7 @@ export default function SubmitPage() {
       const summary = await trigger.mutateAsync(target);
       setLastSummary(
         `Prepared ${summary.prepared} · Submitted ${summary.submitted} · Considered ${summary.candidates_considered} (mode: ${summary.mode}) · ` +
-        `skipped: bl=${summary.skipped_blacklist} hours=${summary.skipped_active_hours} ` +
+        `skipped: bl=${summary.skipped_blacklist} dup=${summary.skipped_duplicate} level=${summary.skipped_level} hours=${summary.skipped_active_hours} ` +
         `cap=${summary.skipped_rate_limit} critic=${summary.skipped_critic} ` +
         `no_submitter=${summary.skipped_no_submitter} · failed=${summary.failed} · ` +
         `queued for review=${summary.queued_for_review} (already queued=${summary.skipped_in_review})` +

@@ -59,6 +59,8 @@ export type RunSummary = {
   skipped_no_submitter: number;
   queued_for_review: number;
   skipped_in_review: number;
+  skipped_level: number;
+  skipped_duplicate: number;
   failed: number;
   captcha_paused: string[];
 };

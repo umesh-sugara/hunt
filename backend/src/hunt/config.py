@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     # Contact facts the ATS forms may ask for (kept in .env, never in git). Empty = park the form.
     applicant_phone: str = Field("", alias="APPLICANT_PHONE")
     applicant_linkedin_url: str = Field("", alias="APPLICANT_LINKEDIN_URL")
+    # Outreach ledger (data/outreach/ledger.csv when empty): jobs applied to there are never re-applied.
+    outreach_ledger_path: str = Field("", alias="OUTREACH_LEDGER_PATH")
     # Approved packets a platform needs before it may submit without review (0 = no review ramp).
     review_threshold: int = Field(10, ge=0, alias="REVIEW_THRESHOLD")
     # Off by default (Umesh 2026-11-06): above-level roles are ranked lower, not sent to a person.

@@ -1105,3 +1105,76 @@ async def test_llm_limit_while_filling_form_leaves_job_queued(app, monkeypatch):
                                      submitter_cls=Submitter)
     assert out is None
     assert await Application.find({"user_id": "u1", "job_id": str(job.id)}).count() == 0
+
+
+
+@pytest.mark.asyncio
+async def test_job_already_in_the_ledger_is_skipped(app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch, tmp_path):
+    from hunt.config import get_settings
+    ledger = tmp_path / "ledger.csv"
+    ledger.write_text("date,contact,company,role,channel,direction,message_summary,status,next_followup,notes\n"
+                      "2026-11-05,,Acme Ledger,GenAI Engineer,greenhouse,outbound,,submitted,,\n", encoding="utf-8")
+    monkeypatch.setenv("OUTREACH_LEDGER_PATH", str(ledger))
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    await _make_job("u1", "naukri", "Acme Ledger", "led1")
+    monkeypatch.setitem(
+        __import__("hunt.submit.orchestrator", fromlist=["SUBMITTER_REGISTRY"]).SUBMITTER_REGISTRY,
+        "naukri", _patch_submitter("naukri", status=SubmitStatus.SUBMITTED))
+    try:
+        summary = await run_daily_submits(user_id="u1", target_total_today=5)
+    finally:
+        get_settings.cache_clear()  # type: ignore[attr-defined]
+    assert summary.total_completed == 0
+    assert summary.skipped_duplicate == 1
+    apps = await Application.find(Application.user_id == "u1").to_list()
+    assert [(a.status, a.skip_reason) for a in apps] == [(SubmitStatus.DUPLICATE.value, "already_applied_ledger")]
+
+
+
+@pytest.mark.asyncio
+async def test_attempt_single_skips_a_job_in_the_ledger_even_when_approved(
+    review_first, form_fill_mode, app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch, tmp_path
+):
+    from hunt.config import get_settings
+    from hunt.submit.models import ResumePacketReview
+    from hunt.submit.orchestrator import attempt_single
+
+    ledger = tmp_path / "ledger.csv"
+    ledger.write_text("date,contact,company,role,channel,direction,message_summary,status,next_followup,notes\n"
+                      "2026-11-05,,Acme Ledger,GenAI Engineer,greenhouse,outbound,,submitted,,\n", encoding="utf-8")
+    monkeypatch.setenv("OUTREACH_LEDGER_PATH", str(ledger))
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    job = await _make_job("u1", "naukri", "Acme Ledger", "led2")
+    artifact = await _make_tailored_artifact("u1", str(job.id))
+    review = ResumePacketReview(
+        user_id="u1", job_id=str(job.id), artifact_id=str(artifact.id), platform="naukri",
+        company="Acme Ledger", title="GenAI Engineer", status="approved",
+    )
+    await review.insert()
+    submitter_cls = _patch_submitter("naukri", status=SubmitStatus.READY_FOR_SUBMIT)
+    monkeypatch.setitem(_registry(), "naukri", submitter_cls)
+    try:
+        app_doc = await attempt_single(
+            user_id="u1", job_id=str(job.id), artifact_id=str(artifact.id), review_id=str(review.id))
+    finally:
+        get_settings.cache_clear()  # type: ignore[attr-defined]
+    submitter_cls.assert_not_called()
+    assert (app_doc.status, app_doc.skip_reason) == (SubmitStatus.DUPLICATE.value, "already_applied_ledger")
+
+
+@pytest.mark.asyncio
+async def test_ledger_duplicate_is_recorded_once_across_runs(app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch, tmp_path):
+    from hunt.config import get_settings
+    ledger = tmp_path / "ledger.csv"
+    ledger.write_text("date,contact,company,role,channel,direction,message_summary,status,next_followup,notes\n"
+                      "2026-11-05,,Acme Ledger,GenAI Engineer,greenhouse,outbound,,submitted,,\n", encoding="utf-8")
+    monkeypatch.setenv("OUTREACH_LEDGER_PATH", str(ledger))
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    await _make_job("u1", "naukri", "Acme Ledger", "led3")
+    monkeypatch.setitem(_registry(), "naukri", _patch_submitter("naukri", status=SubmitStatus.SUBMITTED))
+    try:
+        await run_daily_submits(user_id="u1", target_total_today=5)
+        await run_daily_submits(user_id="u1", target_total_today=5)
+    finally:
+        get_settings.cache_clear()  # type: ignore[attr-defined]
+    assert len(await Application.find(Application.user_id == "u1").to_list()) == 1
