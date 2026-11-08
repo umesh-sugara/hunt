@@ -51,7 +51,8 @@ async def test_tailor_full_flow(client, tmp_path, monkeypatch):
         },
         "cover_letter": "Dear hiring manager, I am applying to Foo for the Backend role.",
     }
-    fake_critic = {"verdict": "pass", "score": 0.92, "issues": []}
+    fake_critic = {"no_fabrication": True, "jd_keywords_top_third": True, "cover_letter_specific": True,
+                   "ats_structure_ok": True, "no_overclaim": True, "issues": []}
 
     with patch("hunt.apply.tailor.extract_json", new=AsyncMock(return_value=fake_tailor)), \
          patch("hunt.apply.critic.extract_json", new=AsyncMock(return_value=fake_critic)):
@@ -390,9 +391,11 @@ async def test_fabrication_gate_retries_with_remove_note_before_critic(monkeypat
 async def test_persistent_fabrication_forces_revise_never_pass(monkeypatch):
     from hunt.apply import orchestrator as flow
     from hunt.apply.models import CriticVerdict
-    bad = _out(bullets=["Deployed on Kubernetes"])
+    # a different failure each attempt, so the repeated-failure shortcut does not apply
+    bad = [_out(bullets=["Deployed on Kubernetes"]), _out(bullets=["Deployed on Kafka"]),
+           _out(bullets=["Deployed on Kubernetes with Kafka"])]
     ok = CriticVerdict(verdict="pass", score=.95, issues=[])
-    tailor, critic, stored = await _run_flow(monkeypatch, _gate_persona(), [bad] * 3, [ok],
+    tailor, critic, stored = await _run_flow(monkeypatch, _gate_persona(), bad, [ok],
                                              "Python LangGraph role")
     assert tailor.await_count == flow.MAX_REVISIONS + 1 and critic.await_count == 1
     v = stored["critic_verdict"]
@@ -883,3 +886,232 @@ def test_core_stack_inside_parentheses_ends_at_the_closing_paren():
     gone = _out(summary="Builds agents (core stack: Java) daily.")
     _strip_unsupported_skills(_gate_persona(), gone.resume)
     assert gone.resume.summary == "Builds agents daily."
+
+
+
+# --- round 4: org capture, cover-letter strip, lacked JD keywords, repeated-failure shortcut (2026-11-08) ---
+
+def _cover_fails(cover, **kw):
+    return _fails(_gate_persona(), _out(cover=cover), **kw)
+
+
+def test_org_at_does_not_cross_a_sentence_boundary_and_company_parenthetical_is_dropped():
+    cover = "I am excited about the role at Jobgether. My experience building LangGraph agents with Python fits."
+    assert _cover_fails(cover, company="Jobgether (partner employer undisclosed)") == []
+    fails = _cover_fails(cover, company="Acme")
+    assert any("'Jobgether'" in f for f in fails), fails
+    assert not any("My" in f for f in fails)
+
+
+def test_org_at_still_sees_a_name_wrapped_onto_the_next_line():
+    from hunt.apply.orchestrator import _ORG_AT
+    assert [m.group(1) for m in _ORG_AT.finditer("I worked at\nGoogle on LangGraph.")] == ["Google"]
+    assert [m.group(1) for m in _ORG_AT.finditer("I worked at\r\n  Google Cloud\nlast year.")] == ["Google Cloud"]
+
+
+def test_org_at_keeps_dotted_names_but_not_sentence_periods():
+    fails = _cover_fails("I admire the work at Amazon.com. Then I built LangGraph agents.")
+    assert any("'Amazon.com'" in f for f in fails), fails
+    fails = _cover_fails("I admire the work at Fakecorp Inc. Later I built LangGraph agents.")
+    assert any("Fakecorp Inc" in f for f in fails), fails
+    fails = _cover_fails("I admire the work at Jobgether.\nMy LangGraph agents fit.")
+    assert [f for f in fails if f.startswith("organisation")] == ["organisation 'Jobgether' is not in the persona"]
+
+
+def test_org_at_passes_the_personas_own_employer_across_a_sentence_boundary():
+    persona = _gate_persona()
+    assert _fails(persona, _out(cover="At Acme Corp. I led LangGraph agents.")) == []
+    assert _fails(persona, _out(cover="I worked at Acme Corp. I led LangGraph agents.")) == []
+    persona.experiences[0].company = "Vidysea Education Private Limited"
+    assert _fails(persona, _out(cover="At Vidysea Education Private Limited. I led LangGraph agents.")) == []
+    assert _fails(persona, _out(cover="I worked at Vidysea Education Private Limited. I led LangGraph agents.")) == []
+
+
+def test_org_suffixed_does_not_cross_a_sentence_or_line_boundary():
+    cover = "Dear team. I am keen on Jobgether. Stanford University taught me LangGraph agents with Python."
+    for company in ("Jobgether (partner employer undisclosed)", "Jobgether", "Acme"):
+        orgs = [f for f in _cover_fails(cover, company=company) if f.startswith("organisation")]
+        assert orgs == ["organisation 'Stanford University' is not in the persona"], (company, orgs)
+    nl = "Dear team,\nI like Jobgether\nStanford University taught me LangGraph agents with Python."
+    orgs = [f for f in _cover_fails(nl, company="Jobgether") if f.startswith("organisation")]
+    assert orgs == ["organisation 'Stanford University' is not in the persona"], orgs
+
+
+def test_org_suffixed_persona_employer_with_suffix_is_not_split_into_unknown_suffix():
+    persona = _gate_persona()
+    persona.experiences[0].company = "Acme Corp Private Limited"
+    for cover in ("At Acme Corp Private Limited I led LangGraph agents with Python.",
+                  "I worked with Acme Corp Private Limited. I led LangGraph agents with Python."):
+        orgs = [f for f in _fails(persona, _out(cover=cover)) if f.startswith("organisation")]
+        assert orgs == [], orgs
+
+
+_OBS = ("Dear team. My background in hybrid-RAG systems and observability frameworks makes me a strong fit. "
+        "I built LangGraph agents with Python.")
+
+
+def test_cover_sentences_with_unsupported_skills_are_dropped_whole():
+    from hunt.apply.orchestrator import _strip_unsupported_cover_sentences
+    out = _out(cover=_OBS)
+    assert _fails(_gate_persona(), out)                      # the gate sees observability
+    removed = _strip_unsupported_cover_sentences(_gate_persona(), out)
+    assert out.cover_letter == "Dear team. I built LangGraph agents with Python."
+    assert len(removed) == 1 and "observability" in removed[0]
+    assert _fails(_gate_persona(), out) == []                # strip and gate agree
+
+
+def test_cover_strip_keeps_paragraphs_and_leaves_clean_or_short_letters_alone():
+    from hunt.apply.orchestrator import _strip_unsupported_cover_sentences
+    out = _out(cover="Dear team,\n\nI use Kafka daily. I built LangGraph agents with Python.\n\nRegards,\nAlice")
+    _strip_unsupported_cover_sentences(_gate_persona(), out)
+    assert out.cover_letter == "Dear team,\n\nI built LangGraph agents with Python.\n\nRegards,\nAlice"
+    out = _out(cover="Dear team,\n\nI like LangGraph. I use Kafka daily.\n\nI built agents with Python.\n\nRegards,\nAlice")
+    _strip_unsupported_cover_sentences(_gate_persona(), out)
+    assert out.cover_letter == "Dear team,\n\nI like LangGraph.\n\nI built agents with Python.\n\nRegards,\nAlice"
+    clean = _out(cover="Dear team. I built LangGraph agents.")
+    assert _strip_unsupported_cover_sentences(_gate_persona(), clean) == []
+    assert clean.cover_letter == "Dear team. I built LangGraph agents."
+    short = _out(cover="I use Kafka. I use Kubernetes.")       # fewer than 2 sentences would remain
+    assert _strip_unsupported_cover_sentences(_gate_persona(), short) == []
+    assert short.cover_letter == "I use Kafka. I use Kubernetes."
+    assert _fails(_gate_persona(), short)                    # so the gate reports it
+    assert _strip_unsupported_cover_sentences(_gate_persona(), _out(cover="")) == []
+
+
+_EVAL_JD = "We need agent, eval and python experience."
+
+
+def _core_out(core="Core stack: agent, eval", cover="Dear team. I built LangGraph agents with Python."):
+    from hunt.apply.models import ResumeBlock
+    out = _out(cover=cover)
+    out.resume.blocks = [ResumeBlock(heading="Skills", bullets=[core]), *out.resume.blocks]
+    return out
+
+
+def test_lacked_jd_keyword_in_core_stack_skills_or_cover_is_a_failure():
+    persona = _gate_persona()
+    assert any("skill 'eval' is not in the persona" in f for f in _fails(persona, _core_out(), jd_description=_EVAL_JD))
+    assert _fails(persona, _core_out(), jd_description="We need agent and python experience.") == []   # not a JD keyword
+    assert _fails(persona, _core_out(core="Core stack: agent, python"), jd_description=_EVAL_JD) == []
+    skills_block = _core_out(core="Python, eval")
+    assert any("'eval'" in f for f in _fails(persona, skills_block, jd_description=_EVAL_JD))
+    in_summary = _out(summary="Python engineer. Core stack: agent, eval.")
+    assert any("'eval'" in f for f in _fails(persona, in_summary, jd_description=_EVAL_JD))
+    cover = _out(cover="Dear team. I will bring eval to your agents. I built LangGraph agents with Python.")
+    assert any("'eval'" in f for f in _fails(persona, cover, jd_description=_EVAL_JD))
+    # prose use of the word in an experience bullet stays exempt
+    prose = _out(bullets=["Built agents and an eval harness with Python"])
+    assert _fails(persona, prose, jd_description=_EVAL_JD) == []
+
+
+def test_strips_remove_lacked_jd_keywords_so_gate_and_strip_agree():
+    from hunt.apply.orchestrator import _strip_unsupported_cover_sentences, _strip_unsupported_skills
+    persona = _gate_persona()
+    out = _core_out(cover="Dear team. Your team's eval needs are clear. I built LangGraph agents with Python.")
+    out.resume.summary = "Python engineer. Core stack: agent, eval."
+    lacks = {"eval"}
+    assert _strip_unsupported_skills(persona, out.resume) == []              # without lacks: nothing to strip
+    assert _strip_unsupported_skills(persona, out.resume, lacks)
+    removed = _strip_unsupported_cover_sentences(persona, out, lacks)
+    assert len(removed) == 1 and "eval" in removed[0]
+    assert out.resume.blocks[0].bullets == ["Core stack: agent"]
+    assert out.resume.summary == "Python engineer. Core stack: agent."
+    assert out.cover_letter == "Dear team. I built LangGraph agents with Python."
+    assert _fails(persona, out, jd_description=_EVAL_JD) == []
+
+
+@pytest.mark.asyncio
+async def test_tailor_flow_strips_lacked_keyword_and_cover_sentences_before_the_gate(monkeypatch):
+    from hunt.apply.models import CriticVerdict
+    out = _core_out(cover=_OBS)
+    ok = CriticVerdict(verdict="pass", score=.9, issues=[])
+    tailor, critic, stored = await _run_flow(monkeypatch, _gate_persona(), [out], [ok], _EVAL_JD, title="Agent Engineer")
+    assert tailor.await_count == 1 and critic.await_count == 1
+    assert stored["validation_issues"] == []
+    assert stored["cover_letter"] == "Dear team. I built LangGraph agents with Python."
+    assert stored["resume"].blocks[0].bullets == ["Core stack: agent"]
+    assert stored["critic_verdict"].verdict == "pass"
+
+
+@pytest.mark.asyncio
+async def test_repeated_identical_gate_failures_skip_the_next_tailor_call(monkeypatch):
+    from hunt.apply.models import CriticVerdict
+    bad = _out(bullets=["Deployed on Kubernetes"])
+    ok = CriticVerdict(verdict="pass", score=.95, issues=[])
+    tailor, critic, stored = await _run_flow(monkeypatch, _gate_persona(), [bad] * 3, [ok], "Python LangGraph role")
+    assert tailor.await_count == 2 and critic.await_count == 1       # attempt 2 repeated attempt 1: no third call
+    v = stored["critic_verdict"]
+    assert v.verdict == "revise" and v.score < 0.80
+    assert any("kubernetes" in i.lower() for i in v.issues) and stored["validation_issues"]
+
+
+@pytest.mark.asyncio
+async def test_stalled_failures_do_not_loop_when_the_critic_asks_for_revision(monkeypatch):
+    from hunt.apply.models import CriticVerdict
+    bad = _out(bullets=["Deployed on Kubernetes"])
+    revise = CriticVerdict(verdict="revise", score=.7, issues=["tighten"])
+    tailor, critic, stored = await _run_flow(monkeypatch, _gate_persona(), [bad] * 3, [revise], "Python LangGraph role")
+    assert tailor.await_count == 2 and critic.await_count == 1
+    assert stored["critic_verdict"].verdict == "revise"
+
+
+def _uni_persona():
+    persona = _gate_persona()
+    persona.educations[0].institution = "Delhi University"
+    return persona
+
+
+def _org_fails(cover, company="Acme"):
+    return [f for f in _fails(_uni_persona(), _out(cover=cover), company=company) if f.startswith("organisation")]
+
+
+@pytest.mark.parametrize("joiner", [" ", " ", " ", "　", "\n"])
+def test_org_suffixed_joiners_cover_unicode_spaces_and_a_lone_suffix_never_passes(joiner):
+    cover = f"Dear team. Stanford{joiner}University taught me LangGraph with Python."
+    assert _org_fails(cover) == ["organisation 'Stanford University' is not in the persona"], repr(joiner)
+
+
+def test_org_suffixed_own_institution_passes_and_lone_suffix_fails_closed():
+    assert _org_fails("Dear team. Delhi University taught me LangGraph with Python.") == []
+    assert _org_fails("Dear team. Delhi University taught me LangGraph with Python.") == []
+    assert _org_fails("Dear team. Delhi\nUniversity taught me LangGraph with Python.") == []
+    lone = _org_fails("Dear team.\n\nUniversity taught me LangGraph with Python.")
+    assert lone == ["organisation 'University' is not in the persona"], lone
+
+
+def test_cover_strip_does_not_split_after_abbreviations():
+    from hunt.apply.orchestrator import _strip_unsupported_cover_sentences
+    out = _out(cover="Dear team. I build tools, e.g. Kafka and Python. I built LangGraph agents.")
+    removed = _strip_unsupported_cover_sentences(_gate_persona(), out)
+    assert out.cover_letter in ("Dear team. I built LangGraph agents.",
+                                "Dear team. I build tools, e.g. Kafka and Python. I built LangGraph agents.")
+    assert "e.g. I built" not in out.cover_letter
+    assert removed == [] or "e.g. Kafka and Python." in removed[0]
+    kept_letter = "Dear team. I know Kafka, i.e. streaming. I built LangGraph agents with Python."
+    out = _out(cover=kept_letter)
+    _strip_unsupported_cover_sentences(_gate_persona(), out)
+    assert out.cover_letter in ("Dear team. I built LangGraph agents with Python.", kept_letter)
+    for abbr in ("vs.", "etc.", "Mr.", "Dr.", "Inc.", "Ltd."):
+        letter = f"Dear team. I use Kafka {abbr} Python daily. I built LangGraph agents with Python."
+        out = _out(cover=letter)
+        removed = _strip_unsupported_cover_sentences(_gate_persona(), out)
+        assert out.cover_letter in ("Dear team. I built LangGraph agents with Python.", letter), abbr
+        assert removed in ([], [f"I use Kafka {abbr} Python daily."]), (abbr, removed)
+
+
+def test_cover_strip_keeps_a_comma_salutation_as_its_own_unit():
+    from hunt.apply.orchestrator import _strip_unsupported_cover_sentences
+    out = _out(cover="Dear team,\nI use Kafka.\nI built agents with Python. I like LangGraph.")
+    removed = _strip_unsupported_cover_sentences(_gate_persona(), out)
+    assert out.cover_letter == "Dear team,\nI built agents with Python. I like LangGraph."
+    assert removed == ["I use Kafka."]
+
+
+def test_cover_strip_keeps_the_letter_when_a_drop_would_leave_a_fragment():
+    from hunt.apply.orchestrator import _strip_unsupported_cover_sentences
+    for cover in ("Dear team. I use Kafka daily. and I built LangGraph agents with Python.",      # lowercase neighbour
+                  "Dear team\n\nI use Kafka daily. I built LangGraph agents with Python."):        # no terminal before
+        out = _out(cover=cover)
+        assert _strip_unsupported_cover_sentences(_gate_persona(), out) == []
+        assert out.cover_letter == cover
+        assert _fails(_gate_persona(), out)                                       # so the gate reports it

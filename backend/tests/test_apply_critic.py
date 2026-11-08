@@ -25,35 +25,37 @@ def _artifact() -> TailorOutput:
 
 @pytest.mark.asyncio
 async def test_critic_pass_on_strong_match():
-    fake = {"verdict": "pass", "score": 0.91, "issues": []}
+    fake = _bools()
     with patch("hunt.apply.critic.extract_json", new=AsyncMock(return_value=fake)):
         v = await critique(artifact=_artifact(), jd_title="Engineer", jd_description="Python role")
     assert v.verdict == "pass"
-    assert v.score == 0.91
+    assert v.score == 1.0
 
 
 @pytest.mark.asyncio
 async def test_critic_revise_with_issues():
-    fake = {"verdict": "revise", "score": 0.65, "issues": ["summary too generic", "missing JD keywords"]}
+    fake = _bools(cover_letter_specific=False, ats_structure_ok=False,
+                  issues=["summary too generic", "missing JD keywords"])
     with patch("hunt.apply.critic.extract_json", new=AsyncMock(return_value=fake)):
         v = await critique(artifact=_artifact(), jd_title="Engineer", jd_description="Python role")
-    assert v.verdict == "revise"
+    assert v.verdict == "revise" and v.score == 0.6
     assert "missing JD keywords" in v.issues
 
 
 @pytest.mark.asyncio
 async def test_critic_block_rejects_application():
-    fake = {"verdict": "block", "score": 0.20, "issues": ["fabricated experience"]}
+    fake = _bools(no_fabrication=False, ats_structure_ok=False, no_overclaim=False, cover_letter_specific=False,
+                  issues=["fabricated experience"])
     with patch("hunt.apply.critic.extract_json", new=AsyncMock(return_value=fake)):
         v = await critique(artifact=_artifact(), jd_title="Engineer", jd_description="Python role")
     assert v.verdict == "block"
-    assert v.score < 0.5
+    assert v.score < 0.5 and v.score == 0.2
 
 
 @pytest.mark.asyncio
 async def test_critic_receives_jd_profile_and_ats_rubric():
     from hunt.apply.models import JDProfile
-    fake = {"verdict": "pass", "score": 0.9, "issues": []}
+    fake = _bools()
     profile = JDProfile(years_required=8, seniority="architect", role_family="architect_staff",
                         top_keywords=["langgraph", "python"])
     mock = AsyncMock(return_value=fake)
@@ -70,7 +72,7 @@ async def test_critic_receives_jd_profile_and_ats_rubric():
 
 @pytest.mark.asyncio
 async def test_critic_without_jd_profile_still_works():
-    fake = {"verdict": "pass", "score": 0.9, "issues": []}
+    fake = _bools()
     mock = AsyncMock(return_value=fake)
     with patch("hunt.apply.critic.extract_json", new=mock):
         await critique(artifact=_artifact(), jd_title="Engineer", jd_description="Python role")
@@ -83,7 +85,7 @@ async def test_critic_sees_persona_has_and_lacks_and_low_temperature():
     from hunt.persona.models import PersonaIn, SkillIn
     persona = PersonaIn(full_name="Alice", skills=[SkillIn(name="Python", years=4), SkillIn(name="LangGraph")])
     profile = JDProfile(role_family="agentic_ai_engineer", top_keywords=["python", "langgraph", "kubernetes"])
-    fake = {"verdict": "pass", "score": 0.9, "issues": [], "flags_for_human": ["JD asks 8+ years"]}
+    fake = _bools(flags_for_human=["JD asks 8+ years"])
     mock = AsyncMock(return_value=fake)
     with patch("hunt.apply.critic.extract_json", new=mock):
         v = await critique(artifact=_artifact(), jd_title="E", jd_description="Python",
@@ -103,7 +105,7 @@ async def test_critic_sees_persona_has_and_lacks_and_low_temperature():
 
 @pytest.mark.asyncio
 async def test_critic_verdict_flags_default_empty():
-    fake = {"verdict": "pass", "score": 0.9, "issues": []}
+    fake = _bools()
     with patch("hunt.apply.critic.extract_json", new=AsyncMock(return_value=fake)):
         v = await critique(artifact=_artifact(), jd_title="E", jd_description="Python")
     assert v.flags_for_human == []
@@ -291,3 +293,304 @@ async def test_bridge_cleanup_error_does_not_lose_the_answer(monkeypatch, tmp_pa
     task = asyncio.create_task(answer())
     assert await llm._bridge_json("s", "u", 10, 0.4) == {"ok": 1}
     await task
+
+
+# --- boolean rubric + deterministic issue filter (2026-11-08) --------------------------------
+
+def _bools(**over):
+    base = {"no_fabrication": True, "jd_keywords_top_third": True, "cover_letter_specific": True,
+            "ats_structure_ok": True, "no_overclaim": True, "issues": [], "flags_for_human": []}
+    base.update(over)
+    return base
+
+
+def _core_artifact(cover="Dear Acme team, I built evals for LangGraph agents.") -> TailorOutput:
+    return TailorOutput(
+        resume=TailoredResume(
+            full_name="Alice", headline="Engineer", summary="Engineer.",
+            blocks=[ResumeBlock(heading="Skills", bullets=["Core stack: Python, LangGraph", "Tools: Docker"])],
+        ),
+        cover_letter=cover,
+    )
+
+
+async def _run(fake, artifact=None, **kw):
+    with patch("hunt.apply.critic.extract_json", new=AsyncMock(return_value=fake)):
+        return await critique(artifact=artifact or _artifact(), jd_title="E", jd_description="Python", **kw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("falsy,score,verdict", [
+    ([], 1.0, "pass"),
+    (["no_overclaim"], 0.8, "pass"),
+    (["no_overclaim", "ats_structure_ok"], 0.6, "revise"),
+    (["no_overclaim", "ats_structure_ok", "cover_letter_specific"], 0.4, "block"),
+    (["no_fabrication"], 0.8, "revise"),
+])
+async def test_booleans_set_score_and_verdict(falsy, score, verdict):
+    v = await _run(_bools(**{k: False for k in falsy}))
+    assert v.score == score and v.verdict == verdict
+    assert set(v.checks) == {"no_fabrication", "jd_keywords_top_third", "cover_letter_specific",
+                             "ats_structure_ok", "no_overclaim"}
+
+
+@pytest.mark.asyncio
+async def test_pass_requires_no_fabrication_even_at_full_other_marks():
+    v = await _run(_bools(no_fabrication=False))
+    assert v.score == 0.8 and v.verdict != "pass"
+
+
+@pytest.mark.asyncio
+async def test_missing_and_malformed_booleans_count_as_false():
+    v = await _run({"no_fabrication": True, "ats_structure_ok": "true", "no_overclaim": "maybe",
+                    "cover_letter_specific": None, "issues": ["x"]})
+    assert v.score == 0.4 and v.checks["jd_keywords_top_third"] is False
+    assert v.verdict == "block"
+
+
+@pytest.mark.asyncio
+async def test_booleans_win_over_a_stray_model_score():
+    v = await _run({**_bools(no_overclaim=False), "score": 0.65, "verdict": "pass"})
+    assert v.score == 0.8 and v.verdict == "pass"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [
+    {"verdict": "revise", "score": 0.65, "issues": ["a"]},
+    {"verdict": "pass", "score": 0.91, "issues": []},
+    {"verdict": "pass", "score": True},
+    {"verdict": "pass", "score": float("inf")},
+    {"result": {"verdict": "pass", "score": 0.95}},
+])
+async def test_old_style_self_graded_reply_is_never_trusted(reply):
+    v = await _run(reply)
+    assert v.verdict == "block" and v.score == 0.0
+    assert v.issues == ["critic returned unparseable output"]
+    assert v.checks and not any(v.checks.values())
+
+
+def test_prompt_has_boolean_schema_and_core_stack_rules():
+    from hunt.apply.critic import _SYSTEM
+    for needle in ("no_fabrication", "jd_keywords_top_third", "cover_letter_specific", "ats_structure_ok",
+                   "no_overclaim", "A first Skills bullet starting 'Core stack:' is REQUIRED and correct; never flag it.",
+                   "Never list a LACKS keyword as missing.", "names the company plus"):
+        assert needle in _SYSTEM, needle
+
+
+@pytest.mark.asyncio
+async def test_core_stack_issue_dropped_when_resume_has_the_bullet_but_other_issues_survive():
+    v = await _run(_bools(ats_structure_ok=False, issues=[
+        "'Core stack' line is a non-standard heading and should be removed", "summary is generic"]),
+        artifact=_core_artifact())
+    assert v.issues == ["summary is generic"]
+    assert v.checks["ats_structure_ok"] is False and v.score == 0.8      # boolean is not flipped
+
+
+@pytest.mark.asyncio
+async def test_core_stack_issue_kept_when_resume_has_no_core_stack_bullet():
+    v = await _run(_bools(issues=["Core stack line should be removed"]))
+    assert v.issues == ["Core stack line should be removed"]
+
+
+@pytest.mark.asyncio
+async def test_lacks_keyword_missing_issue_dropped_but_fabrication_issue_kept():
+    from hunt.apply.models import JDProfile
+    from hunt.persona.models import PersonaIn, SkillIn
+    persona = PersonaIn(full_name="Alice", skills=[SkillIn(name="Python", years=4)])
+    profile = JDProfile(role_family="agentic_ai_engineer", top_keywords=["python", "eval"])
+    v = await _run(_bools(jd_keywords_top_third=False, issues=[
+        "summary lacks the keyword 'eval'",
+        "resume claims eval experience the persona does not have",
+        "summary lacks python"]),
+        jd_profile=profile, persona=persona)
+    assert v.issues == ["resume claims eval experience the persona does not have", "summary lacks python"]
+    assert v.checks["jd_keywords_top_third"] is False
+
+
+@pytest.mark.asyncio
+async def test_cover_letter_missing_issue_dropped_only_when_the_term_is_present():
+    v = await _run(_bools(cover_letter_specific=False, issues=[
+        "cover letter does not mention LangGraph",
+        "Cover letter does not mention 'Kubernetes'",
+        "cover letter does not mention acme or the team"]),
+        artifact=_core_artifact())
+    assert v.issues == ["Cover letter does not mention 'Kubernetes'", "cover letter does not mention acme or the team"]
+
+
+@pytest.mark.asyncio
+async def test_issues_are_deduplicated_and_flags_too():
+    v = await _run(_bools(issues=["Summary is generic.", "summary is generic", "Other", "other!"],
+                          flags_for_human=["JD asks 8+ years", "jd asks 8+ years"]))
+    assert v.issues == ["Summary is generic.", "Other"] and v.flags_for_human == ["JD asks 8+ years"]
+
+
+# ---- narrowed filters and parser robustness (review repair) ----
+
+def _filt(issues, *, lacks=(), cover="Dear Acme team, I built evals for LangGraph agents.", core=True):
+    from hunt.apply.critic import _filter_issues
+    art = _core_artifact(cover) if core else _artifact()
+    return _filter_issues(list(issues), lacks=list(lacks), resume=art.resume, cover_letter=cover)
+
+
+@pytest.mark.parametrize("issue", [
+    "'Core stack' line is a non-standard heading and should be removed",
+    "Core stack is an unexpected heading",
+    "Remove the Core stack line",
+    "Core stack line should be removed",
+])
+def test_core_stack_line_or_heading_complaints_are_dropped(issue):
+    assert _filt([issue]) == []
+
+
+@pytest.mark.parametrize("issue", [
+    "Core stack line lists Kubernetes, which the persona does not have; remove it",
+    "Core stack line uses pipes between skills; drop them",
+    "Core stack claims 10+ years of Python, should not be stated",
+    "Core stack line has skill bars",
+    "Core stack line is vague",
+])
+def test_core_stack_content_issues_are_kept(issue):
+    assert _filt([issue]) == [issue]
+
+
+@pytest.mark.parametrize("issue", [
+    "Kubernetes appears in the Skills block without supporting experience",
+    "Resume lists Kubernetes in skills although the candidate lacks it",
+    "Summary mentions Kubernetes experience the candidate lacks",
+    "Kubernetes is claimed but missing from the persona",
+])
+def test_lacks_keyword_issues_saying_it_is_present_are_kept(issue):
+    assert _filt([issue], lacks=["kubernetes"]) == [issue]
+
+
+@pytest.mark.parametrize("issue", [
+    "summary lacks the keyword 'kubernetes'",
+    "should mention Kubernetes",
+    "add kubernetes",
+    "Kubernetes is missing from the summary",
+])
+def test_lacks_keyword_missing_or_add_issues_are_dropped(issue):
+    assert _filt([issue], lacks=["kubernetes"]) == []
+
+
+@pytest.mark.parametrize("issue,cover", [
+    ("cover letter does not mention AI", "I enjoy maintaining pipelines."),
+    ("cover letter does not mention Go", "I am going to build agents."),
+    ("cover letter does not name the company; it only says \"your team\"", "I love your team and Acme."),
+    ("cover letter does not mention Java", "I know javascript."),
+])
+def test_cover_letter_missing_issue_kept_when_ambiguous(issue, cover):
+    assert _filt([issue], cover=cover) == [issue]
+
+
+def test_cover_letter_missing_issue_dropped_for_whole_word_term():
+    assert _filt(["cover letter does not mention LangGraph"]) == []
+    assert _filt(["cover letter does not mention Java"], cover="I write Java daily.") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrap", ["checks", "result", "Review"])
+async def test_nested_reply_is_unwrapped(wrap):
+    v = await _run({wrap: _bools(no_overclaim=False, issues=["a"])})
+    assert v.score == 0.8 and v.verdict == "pass" and v.issues == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_keys_are_normalised_and_nested_checks_keep_top_level_issues():
+    v = await _run({"issues": ["top"], "Checks": {"No Fabrication": True, "jd-keywords-top-third": True,
+                    "Cover_Letter_Specific": True, "ATS-structure OK": True, "no overclaim": False}})
+    assert v.checks["no_fabrication"] is True and v.checks["no_overclaim"] is False
+    assert v.score == 0.8 and v.issues == ["top"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("garbage", [{}, {"foo": "bar"}, {"score": "high"}, [], "nope", {"result": {"x": 1}}])
+async def test_unparseable_reply_is_an_all_false_block_not_an_exception(garbage):
+    v = await _run(garbage)
+    assert v.score == 0.0 and v.verdict == "block"
+    assert "critic returned unparseable output" in v.issues
+    assert v.checks and not any(v.checks.values())
+
+
+# ---- conservative note filters: never hide a real defect (review repair 2) ----
+
+@pytest.mark.parametrize("issue", [
+    "Block headed 'Summary' is a defect; also add eval to the skills",
+    "Cover letter is generic for a voice role; add specifics to the company and the role",
+    "Resume has a Summary heading block; highlight the prompt engineering work instead",
+    "Summary should highlight eval; remove the 'Summary' block heading",
+    "Summary is vague, add a go-to-market angle",
+])
+def test_lacks_filter_keeps_compound_or_defect_notes(issue):
+    assert _filt([issue], lacks=["eval", "voice", "prompt", "go", "agent", "rag"]) == [issue]
+
+
+@pytest.mark.parametrize("issue", [
+    "Add eval to the summary",
+    "Summary should mention voice",
+    "The summary is missing prompt",
+    "Add agent and rag",
+    "Summary lacks rag",
+])
+def test_lacks_filter_bare_gate_exempt_words_are_kept(issue):
+    assert _filt([issue], lacks=["eval", "voice", "prompt", "agent", "rag"]) == [issue]
+
+
+@pytest.mark.parametrize("issue", [
+    "The summary lacks the keyword 'eval' which is a top JD keyword",
+    "Add keyword voice to the summary",
+    "Summary is missing `prompt`",
+    "Summary lacks \"agent\"",
+])
+def test_lacks_filter_quoted_or_keyword_form_is_dropped(issue):
+    assert _filt([issue], lacks=["eval", "voice", "prompt", "agent", "rag"]) == []
+
+
+@pytest.mark.parametrize("issue", [
+    "Core stack: Rust, Go is non-standard heading",
+    "Core stack line is unexpected for Rust, Go",
+    "Core stack line is unusual because of Kubernetes",
+    "Core stack line is unexpected due to its length",
+    "Core stack line is non-standard; remove it",
+    "Core stack line is non-standard and also lists tools",
+])
+def test_core_stack_filter_keeps_notes_with_content_or_reasons(issue):
+    assert _filt([issue]) == [issue]
+
+
+def test_core_stack_known_false_positive_is_dropped():
+    issue = ("The 'Core stack' line is present in the Skills section, which is a non-standard heading "
+             "and should be removed.")
+    assert _filt([issue]) == []
+
+
+def test_core_stack_long_note_is_kept():
+    issue = ("Core stack line is non-standard " + "really " * 20 + "unusual and should be removed")
+    assert _filt([issue]) == [issue]
+
+
+@pytest.mark.parametrize("issue", [
+    'Cover letter does not mention "data" pipelines at Acme',
+    "Cover letter does not mention 'Acme' team's product",
+    "Cover letter does not mention 'data' and 'acme'",
+    "Cover letter does not mention data pipelines",
+    "Cover letter does not mention LangGraph; it is generic",
+    "Cover letter is generic and does not mention LangGraph",
+])
+def test_cover_filter_keeps_when_term_is_not_the_whole_object(issue):
+    cover = "Dear Acme team, I built data pipelines with LangGraph. Acme's product fits."
+    assert _filt([issue], cover=cover) == [issue]
+
+
+@pytest.mark.parametrize("issue", [
+    "Cover letter does not mention LangGraph",
+    "Cover letter does not mention 'LangGraph'.",
+    'cover letter does not mention "langgraph"',
+])
+def test_cover_filter_drops_whole_clause_term_present_as_whole_word(issue):
+    assert _filt([issue]) == []
+
+
+def test_cover_filter_hyphenated_neighbour_is_not_a_whole_word():
+    assert _filt(["Cover letter does not mention Go"], cover="I like go-to-market work.") == [
+        "Cover letter does not mention Go"]

@@ -47,9 +47,29 @@ def _coverage_note(coverage: float, missing: list[str]) -> str:
 
 _SENIORITY_WORDS = ("principal", "staff", "architect", "lead", "head", "director", "manager",
                     "senior", "sr", "chief", "vp", "distinguished", "fellow", "founder")
-_ORG_SUFFIX = r"(?:Inc|Ltd|LLC|Pvt|Corp|Corporation|Limited|GmbH|University|Institute|College)"
-_ORG_SUFFIXED = re.compile(r"\b((?:[A-Z][\w&.-]*\s+){0,3}" + _ORG_SUFFIX + r")\b")
-_ORG_AT = re.compile(r"(?:\bat|@)\s+([A-Z][\w&.-]*(?:\s+[A-Z][\w&.-]*){0,3})")
+# "Private Limited" is one suffix; a run of suffix words ('Acme Corp Private Limited') is one name, never split.
+_ORG_SUFFIX = r"(?:Inc|Ltd|LLC|Pvt|Corp|Corporation|Private[^\S\r\n]+Limited|Limited|GmbH|University|Institute|College)"
+# One capitalised token; a '.' belongs to it only when a word character follows ('Amazon.com'), so a sentence
+# period ('Jobgether. My') ends the name. Words join on any whitespace but a newline (NBSP, U+202F, U+3000
+# included): a name never spans a line.
+_ORG_WORD = r"[A-Z][\w&-]*(?:\.[\w&-]+)*"
+_ORG_J = r"[^\S\r\n]+"
+_ORG_SUFFIXED = re.compile(rf"\b((?:{_ORG_WORD}{_ORG_J}){{0,3}}{_ORG_SUFFIX}(?:{_ORG_J}{_ORG_SUFFIX})*)\b")
+_ORG_AT = re.compile(rf"(?:\bat|@)(?:{_ORG_J}|[^\S\r\n]*\r?\n[^\S\r\n]*)({_ORG_WORD}(?:{_ORG_J}{_ORG_WORD}){{0,3}})")
+_ORG_SUFFIX_ONLY = re.compile(rf"{_ORG_SUFFIX}(?:{_ORG_J}{_ORG_SUFFIX})*")
+# A suffix with no name before it on its line: the name may end the previous line (ONE newline), or the
+# suffix may open an 'of' form ('University of Delhi').
+_ORG_PREV_LINE = re.compile(rf"({_ORG_WORD}(?:{_ORG_J}{_ORG_WORD}){{0,2}})[^\S\r\n]*\r?\n[^\S\r\n]*$")
+_ORG_OF_FORM = re.compile(rf"{_ORG_J}of(?:{_ORG_J}{_ORG_WORD}){{1,3}}")
+
+
+def _complete_lone_suffix(text: str, m: re.Match, shown: str) -> str:
+    """A suffix-only capture ('University') completed from the text around it, or returned unchanged."""
+    prev = _ORG_PREV_LINE.search(text[:m.start()])
+    if prev:
+        return f"{prev.group(1)} {shown}"
+    tail = _ORG_OF_FORM.match(text, m.end())
+    return f"{shown} {' '.join(tail.group(0).split())}" if tail else shown
 _ORG_AT_STOP = frozenset({"scale", "production", "speed", "the"})   # "at Scale", "at the edge" are not employers
 _YEAR_CLAIM = re.compile(r"(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b", re.IGNORECASE)
 # "N years of/in/with <skill>": what follows names the skill the claim is about.
@@ -71,11 +91,14 @@ ALLOWED_HEADINGS = frozenset({"skills", "experience", "projects", "education", "
 RESUME_WORD_MAX = 600
 
 
-def _unsupported_skills(text: str, have: set[str], plain: str) -> list[str]:
-    """Skill terms in text the persona does not evidence: vocabulary terms first (sorted), then ambiguous
-    words that fail their context check. The single predicate behind both the gate and the skills strip."""
-    terms = sorted((skill_terms(text) - have) - GATE_EXEMPT_TERMS)
-    return terms + [label for label, pat in _CONTEXT_CHECKS if pat.search(text) and not pat.search(plain)]
+def _unsupported_skills(text: str, have: set[str], plain: str, lacks: frozenset[str] | set[str] = frozenset()) -> list[str]:
+    """Skill terms in text the persona does not evidence: vocabulary terms first (sorted), then JD keywords the
+    persona lacks (`lacks`: this reaches the prose-exempt words such as 'eval'), then ambiguous words that fail
+    their context check. The single predicate behind the gate, the skills strip and the cover-letter strip."""
+    found = skill_terms(text)
+    terms = sorted((found - have) - GATE_EXEMPT_TERMS)
+    lacked = sorted((found & set(lacks)) - have - set(terms))
+    return terms + lacked + [label for label, pat in _CONTEXT_CHECKS if pat.search(text) and not pat.search(plain)]
 
 
 def _resume_parts(artifact: TailorOutput) -> list[str]:
@@ -132,8 +155,45 @@ def _skill_years_limit(persona: PersonaIn, after: str, total: float | None) -> t
     return True, (math.floor(total) if total is not None else None)
 
 
+def _lacked_keywords(persona, jd_keywords: list[str] | None, jd_description: str | None) -> frozenset[str]:
+    """JD top keywords the persona does not evidence. `jd_keywords` wins; else they come from the JD text."""
+    if jd_keywords is None:
+        jd_keywords = analyze_jd("", jd_description).top_keywords if jd_description else []
+    have = persona_keywords(persona)
+    return frozenset(k for k in jd_keywords if k not in have)
+
+
+def _core_stack_lines(text: str) -> list[str]:
+    """The item lists after each 'Core stack:' in text: up to the sentence end, a newline, or the closing
+    parenthesis of a '(core stack: ...)' (the same bounds the strip uses)."""
+    lines = []
+    for hit in _CORE_STACK.finditer(text or ""):
+        rest = text[hit.end():]
+        end = _CORE_END.search(rest)
+        stop = end.start() if end else len(rest)
+        if text[:hit.start()].count("(") > text[:hit.start()].count(")"):
+            close = rest.find(")")
+            if 0 <= close < stop:
+                stop = close
+        lines.append(rest[:stop])
+    return lines
+
+
+def _lacked_claim_zones(artifact: TailorOutput) -> list[str]:
+    """Where a lacked JD keyword is a claim: Core stack lines, the Skills block, and the cover letter."""
+    r = artifact.resume
+    zones = list(_core_stack_lines(r.summary or ""))
+    for block in r.blocks:
+        lines = [*block.bullets, *([block.body] if block.body else [])]
+        if (block.heading or "").strip().lower() == "skills":
+            zones += lines
+        else:
+            zones += [c for line in lines for c in _core_stack_lines(line)]
+    return [*zones, *([artifact.cover_letter] if artifact.cover_letter else [])]
+
+
 def _validate_artifact(persona, artifact: TailorOutput, company: str | None = None,
-                       jd_description: str | None = None) -> list[str]:
+                       jd_description: str | None = None, jd_keywords: list[str] | None = None) -> list[str]:
     """Hard failures: anything in the output that the persona does not support. [] = clean."""
     if not isinstance(persona, PersonaIn):
         return []
@@ -147,26 +207,39 @@ def _validate_artifact(persona, artifact: TailorOutput, company: str | None = No
     # a. skill terms the persona does not evidence (plain prose words are exempt; ambiguous ones go by context)
     failures += [f"skill '{t}' is not in the persona"
                  for t in _unsupported_skills(text, persona_keywords(persona), persona_plain_text(persona))]
+    # a2. JD keywords the persona lacks, claimed in a Core stack line, the Skills block or the cover letter
+    #     (reaches the prose-exempt words such as 'eval'; the strips use the same predicate)
+    lacks = _lacked_keywords(persona, jd_keywords, jd_description)
+    if lacks:
+        have = persona_keywords(persona)
+        claimed = sorted({t for zone in _lacked_claim_zones(artifact) for t in skill_terms(zone) & lacks} - have)
+        failures += [f"skill '{t}' is not in the persona" for t in claimed
+                     if f"skill '{t}' is not in the persona" not in failures]
 
     # b. employers / institutions that are not the persona's (or the target company)
     orgs = [o.lower() for o in (
         [e.company for e in persona.experiences] + [e.institution for e in persona.educations]
         + [p.name for p in persona.projects] + [c.issuer or "" for c in persona.certifications]) if o]
-    comp = (company or "").lower()
+    comp = re.sub(r"\s*\([^)]*\)", "", company or "").strip().lower()      # "Acme (partner employer)" -> "acme"
     seen: set[str] = set()
     for zone, ztext in (("resume", resume_text), ("cover", cover_text)):
         for pat in (_ORG_SUFFIXED, _ORG_AT):
             for m in pat.finditer(ztext):
-                shown = m.group(1).strip(" .,-")
+                shown = " ".join(m.group(1).strip(" .,-").split())
+                lone = False
+                if pat is _ORG_SUFFIXED and _ORG_SUFFIX_ONLY.fullmatch(shown):
+                    shown = _complete_lone_suffix(ztext, m, shown)
+                    lone = bool(_ORG_SUFFIX_ONLY.fullmatch(shown))     # still a bare suffix: never an allowed name
                 cand = shown.lower()
                 if not cand or cand in seen:
                     continue
                 if pat is _ORG_AT and cand.split()[0] in _ORG_AT_STOP:
                     continue
                 seen.add(cand)
-                if cand in ptext or any(o in cand for o in orgs) or (comp and (comp in cand or cand in comp)):
+                if not lone and (cand in ptext or any(o in cand for o in orgs)
+                                 or (comp and (comp in cand or cand in comp))):
                     continue
-                if zone == "cover" and cand in jd:      # the cover letter may name what the JD itself names
+                if not lone and zone == "cover" and cand in jd:      # the cover letter may name what the JD itself names
                     continue
                 failures.append(f"organisation '{shown}' is not in the persona")
 
@@ -423,20 +496,20 @@ def _filter_skill_list(text: str, fix_item) -> str | None:
     return fixed[keep[0]] + "".join(seps[k - 1] + fixed[k] for k in keep[1:])
 
 
-def _strip_unsupported_skills(persona, resume) -> list[str]:
+def _strip_unsupported_skills(persona, resume, lacks: frozenset[str] | set[str] = frozenset()) -> list[str]:
     """Remove skill items the persona does not evidence from the Skills section and every 'Core stack:' line,
     using the same predicate as the gate (_unsupported_skills). An item goes whole, except 'Word (a, b)', where
     the inner list is filtered and the outer word stays when it is supported or neutral (the parentheses go when
     the inner list empties). A 'Label:' prefix stays unless the bullet ends up empty or the label itself is
     flagged, in which case the label goes and the kept items stay as a bare list. Experience/Projects text is
-    never touched: removing words there could change its meaning, so the gate still reports it. Returns the
-    removed items."""
+    never touched: removing words there could change its meaning, so the gate still reports it. `lacks` adds the
+    JD keywords the persona lacks to the predicate. Returns the removed items."""
     if not isinstance(persona, PersonaIn):
         return []
     have, plain, removed = persona_keywords(persona), persona_plain_text(persona), []
 
     def flagged(text: str) -> bool:
-        return bool(text.strip()) and bool(_unsupported_skills(text, have, plain))
+        return bool(text.strip()) and bool(_unsupported_skills(text, have, plain, lacks))
 
     def fix_item(item: str) -> str | None:
         m = _PAREN_ITEM.match(item)
@@ -522,6 +595,60 @@ def _strip_unsupported_skills(persona, resume) -> list[str]:
     return removed
 
 
+# A sentence ends at . ! ? plus whitespace, except after an abbreviation (e.g. i.e. vs. etc. Mr. Dr. Inc. Ltd.).
+_COVER_ABBREV = ("e.g.", "i.e.", "vs.", "etc.", "Mr.", "Mrs.", "Ms.", "Dr.", "Inc.", "Ltd.")
+_COVER_SPLIT = re.compile(
+    r"((?<=[.!?])" + "".join(rf"(?<!\b{re.escape(a)})" for a in _COVER_ABBREV) + r"\s+|\n\s*\n)", re.IGNORECASE)
+_COVER_SALUTATION = re.compile(r"([^\n]*,)([^\S\n]*\n)(?![^\S\n]*\n)")      # first line ending ',' + ONE newline
+
+
+def _split_cover(text: str) -> tuple[list[str], list[str]]:
+    """(units, seps): seps[k] sits between units[k] and units[k + 1]. A comma-ended first line is its own unit."""
+    units: list[str] = []
+    seps: list[str] = []
+    sal = _COVER_SALUTATION.match(text)
+    if sal:
+        units, seps, text = [sal.group(1)], [sal.group(2)], text[sal.end():]
+    parts = _COVER_SPLIT.split(text)
+    return units + parts[0::2], seps + parts[1::2]
+
+
+def _ends_cleanly(unit: str, sep_after: str) -> bool:
+    """Terminal punctuation (closing quotes/brackets allowed), or a comma line that a newline follows (salutation)."""
+    tail = unit.rstrip().rstrip(")]\"'\u201d\u2019").rstrip()[-1:]
+    return tail in (".", "!", "?") or (tail == "," and "\n" in sep_after)
+
+
+def _strip_unsupported_cover_sentences(persona, artifact: TailorOutput,
+                                       lacks: frozenset[str] | set[str] = frozenset()) -> list[str]:
+    """Drop every cover-letter sentence that _unsupported_skills flags (the gate's own predicate, `lacks`
+    included). Whole sentences only, never rewritten; the salutation and paragraph breaks are units of their own
+    and the separators around kept text stay. A letter that would be left with fewer than 2 sentences is kept
+    unchanged so the gate reports it. Returns the dropped sentences."""
+    if not isinstance(persona, PersonaIn) or not artifact.cover_letter:
+        return []
+    have, plain = persona_keywords(persona), persona_plain_text(persona)
+    sentences, seps = _split_cover(artifact.cover_letter)   # seps[k] sits before sentences[k + 1]
+    drop = [k for k, sent in enumerate(sentences) if sent.strip() and _unsupported_skills(sent, have, plain, lacks)]
+    kept = [k for k in range(len(sentences)) if k not in drop and sentences[k].strip()]
+    if not drop or len(kept) < 2:
+        return []
+    for k in drop:                     # a drop that would leave a fragment: keep the letter so the gate reports it
+        before = max((j for j in kept if j < k), default=None)
+        after = min((j for j in kept if j > k), default=None)
+        if before is not None and not _ends_cleanly(sentences[before], seps[before]):
+            return []
+        if after is not None and sentences[after].lstrip()[:1].islower():
+            return []
+    out = sentences[kept[0]]
+    for prev, k in zip(kept, kept[1:]):
+        gap = seps[prev:k]                     # the separators across the dropped units
+        # a paragraph break anywhere in the gap survives (the dropped sentence may end its paragraph)
+        out += next((g for g in gap if "\n" in g), gap[0]) + sentences[k]
+    artifact.cover_letter = out
+    return [sentences[k].strip() for k in drop]
+
+
 async def tailor_with_critic(
     *,
     user_id: str,
@@ -546,8 +673,11 @@ async def tailor_with_critic(
     jd_profile = analyze_jd(job.title, job.description or "")
     have = persona_keywords(persona)
     wanted = [k for k in jd_profile.top_keywords if k in have]
+    lacks = _lacked_keywords(persona, jd_profile.top_keywords, None)
     coverage, missing = 1.0, []
     failures: list[str] = []
+    prev_failures: list[str] | None = None
+    stalled = False
 
     for attempt in range(MAX_REVISIONS + 1):
         artifact = await tailor_for_job(
@@ -561,15 +691,23 @@ async def tailor_with_critic(
         _normalize_separators(artifact.resume)
         _strip_unsupported_seniority(persona, artifact.resume)
         _fold_core_stack_block(artifact.resume)
-        stripped_skills = _strip_unsupported_skills(persona, artifact.resume)
+        stripped_skills = _strip_unsupported_skills(persona, artifact.resume, lacks)
         if stripped_skills:
             log.info("tailor_unsupported_skills_stripped", user_id=user_id, job_id=job_id, attempt=attempt,
                      removed=stripped_skills)
+        stripped_cover = _strip_unsupported_cover_sentences(persona, artifact, lacks)
+        if stripped_cover:
+            log.info("tailor_unsupported_cover_sentences_stripped", user_id=user_id, job_id=job_id, attempt=attempt,
+                     removed=stripped_cover)
         # Deterministic ATS gate before the critic: cheap, and no LLM call is spent on a resume
         # that already fails the keyword check while a retry is still available.
-        failures = _validate_artifact(persona, artifact, company=job.company, jd_description=job.description)
+        failures = _validate_artifact(persona, artifact, company=job.company, jd_description=job.description,
+                                      jd_keywords=jd_profile.top_keywords)
         coverage, missing = _keyword_coverage(wanted, artifact)
-        if (failures or coverage < KEYWORD_COVERAGE_MIN) and attempt < MAX_REVISIONS:
+        # The same gate failures twice in a row: another tailor call would only repeat them, so go to the critic.
+        stalled = bool(failures) and failures == prev_failures
+        prev_failures = failures
+        if (failures or coverage < KEYWORD_COVERAGE_MIN) and attempt < MAX_REVISIONS and not stalled:
             log.info("tailor_keyword_gate", user_id=user_id, job_id=job_id, attempt=attempt,
                      coverage=coverage, missing=missing, failures=failures)
             revision_notes = []
@@ -596,7 +734,7 @@ async def tailor_with_critic(
             payload={"job_id": job_id, "verdict": verdict.verdict, "score": verdict.score, "issues": verdict.issues, "attempt": attempt},
         )
 
-        if verdict.verdict in {"pass", "block"}:
+        if verdict.verdict in {"pass", "block"} or stalled:
             break
         revision_notes = verdict.issues
 

@@ -380,9 +380,16 @@ def _trusted_by_default(monkeypatch):
 
 @pytest.fixture
 def review_first(monkeypatch):
+    from hunt.config import get_settings
     from hunt.submit import review
 
+    # The ramp is the form_fill_only/default behaviour; auto_submit mode bypasses it (see tests below).
+    monkeypatch.setenv("SUBMIT_MODE", "form_fill_only")
+    monkeypatch.setenv("ATS_AUTO_SUBMIT", "false")
+    get_settings.cache_clear()  # type: ignore[attr-defined]
     monkeypatch.setattr("hunt.submit.orchestrator.platform_phase", review.platform_phase)
+    yield
+    get_settings.cache_clear()  # type: ignore[attr-defined]
 
 
 def _registry():
@@ -1178,3 +1185,185 @@ async def test_ledger_duplicate_is_recorded_once_across_runs(app, stub_active_ho
     finally:
         get_settings.cache_clear()  # type: ignore[attr-defined]
     assert len(await Application.find(Application.user_id == "u1").to_list()) == 1
+
+
+# ---------------------------------------------------------------------------
+# Job applications are exempt from the approval ramp when SUBMIT_MODE=auto_submit
+# (CLAUDE.md "Minimal human dependency", 2026-11-02)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_auto_submit_critic_pass_submits_without_pending_packet(
+    review_first, auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch
+):
+    from hunt.submit.models import ResumePacketReview
+
+    await _make_job("u1", "naukri", "Acme", "a1")
+    submitter_cls = _patch_submitter("naukri", status=SubmitStatus.SUBMITTED)
+    monkeypatch.setitem(_registry(), "naukri", submitter_cls)
+
+    summary = await run_daily_submits(user_id="u1", target_total_today=5)
+
+    assert summary.queued_for_review == 0
+    assert summary.submitted == 1
+    submitter_cls.assert_called()
+    assert await ResumePacketReview.find(ResumePacketReview.status == "pending").count() == 0
+    assert await ResumePacketReview.find(ResumePacketReview.status == "auto").count() == 1
+
+
+@pytest.mark.asyncio
+async def test_form_fill_only_still_records_pending_packet(
+    review_first, app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch
+):
+    from hunt.submit.models import ResumePacketReview
+
+    await _make_job("u1", "naukri", "Acme", "f1")
+    submitter_cls = _patch_submitter("naukri", status=SubmitStatus.SUBMITTED)
+    monkeypatch.setitem(_registry(), "naukri", submitter_cls)
+
+    summary = await run_daily_submits(user_id="u1", target_total_today=5)
+
+    assert summary.queued_for_review == 1
+    assert summary.submitted == 0
+    submitter_cls.assert_not_called()
+    assert await ResumePacketReview.find(ResumePacketReview.status == "pending").count() == 1
+
+
+@pytest.mark.asyncio
+async def test_platform_phase_auto_submit_mode(review_first, auto_submit_mode, monkeypatch, app):
+    from hunt.config import get_settings
+    from hunt.submit.review import platform_phase
+
+    # Non-hosted platforms: SUBMIT_MODE alone decides
+    assert await platform_phase("u1", "naukri") == "trusted_auto"
+    # Hosted ATS also needs ATS_AUTO_SUBMIT
+    for ats in ("greenhouse", "lever", "ashby", "workday"):
+        assert await platform_phase("u1", ats) == "review_first"
+    monkeypatch.setenv("ATS_AUTO_SUBMIT", "true")
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    for ats in ("greenhouse", "lever", "ashby", "workday"):
+        assert await platform_phase("u1", ats) == "trusted_auto"
+
+
+@pytest.mark.asyncio
+async def test_platform_phase_form_fill_only_ignores_ats_flag(review_first, monkeypatch, app):
+    from hunt.config import get_settings
+    from hunt.submit.review import platform_phase
+
+    monkeypatch.setenv("ATS_AUTO_SUBMIT", "true")
+    get_settings.cache_clear()  # type: ignore[attr-defined]
+    assert await platform_phase("u1", "greenhouse") == "review_first"
+    assert await platform_phase("u1", "naukri") == "review_first"
+
+
+@pytest.mark.asyncio
+async def test_requeue_blocked_by_critic_makes_job_eligible_again(app):
+    from datetime import datetime, timedelta, timezone
+
+    from hunt.submit.orchestrator import _attempted_job_ids, requeue_blocked_by_critic
+
+    since = datetime.now(timezone.utc) - timedelta(hours=1)
+    blocked = await _make_job("u1", "naukri", "Blocked Co", "b1")
+    other_status = await _make_job("u1", "naukri", "Failed Co", "b2")
+    other_user = await _make_job("u2", "naukri", "Other User Co", "b3")
+    old = await _make_job("u1", "naukri", "Old Co", "b4")
+
+    def _row(user, job, status, when=None, certainty="not_submitted"):
+        kw = {"attempted_at": when} if when else {}
+        return Application(user_id=user, job_id=str(job.id), tier="skip", status=status,
+                           platform="naukri", skip_reason="critic_block", submission_certainty=certainty, **kw)
+
+    await _row("u1", blocked, "blocked_by_critic").insert()
+    await _row("u1", other_status, "failed").insert()
+    await _row("u2", other_user, "blocked_by_critic").insert()
+    await _row("u1", old, "blocked_by_critic", when=since - timedelta(days=3)).insert()
+
+    assert str(blocked.id) in {str(i) for i in await _attempted_job_ids("u1")}
+
+    assert await requeue_blocked_by_critic("u1", since) == 1
+
+    attempted = {str(i) for i in await _attempted_job_ids("u1")}
+    assert str(blocked.id) not in attempted          # eligible again
+    assert str(other_status.id) in attempted         # untouched
+    assert str(old.id) in attempted                  # before `since`: untouched
+    assert str(other_user.id) in {str(i) for i in await _attempted_job_ids("u2")}  # other user untouched
+    # History is preserved (status change, not a delete)
+    row = await Application.find_one(Application.job_id == str(blocked.id))
+    assert row is not None and row.status == "requeued" and "critic_block" in (row.skip_reason or "")
+    # Idempotent
+    assert await requeue_blocked_by_critic("u1", since) == 0
+
+
+# ---------------------------------------------------------------------------
+# flags_for_human: a pass the critic flagged for a person is never auto-submitted
+# (same rule as apply/orchestrator.py), on both the daily cycle and attempt_single
+# ---------------------------------------------------------------------------
+
+
+async def _flagged_artifact(user_id: str, job_id: str, flags: list[str]) -> TailoredArtifact:
+    artifact = await _make_tailored_artifact(user_id, job_id)
+    artifact.critic_verdict = CriticVerdict(verdict="pass", score=0.95, issues=[], flags_for_human=flags)
+    await artifact.save()
+    return artifact
+
+
+@pytest.mark.asyncio
+async def test_auto_submit_cycle_does_not_submit_pass_flagged_for_human(
+    review_first, auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+):
+    job = await _make_job("u1", "naukri", "Flagged Co", "fl1")
+
+    async def fake_tailor(*, user_id: str, job_id: str):
+        return await _flagged_artifact(user_id, job_id, ["JD asks 10+ years", "second"])
+
+    monkeypatch.setattr("hunt.submit.orchestrator.tailor_with_critic", fake_tailor)
+    submitter_cls = _patch_submitter("naukri", status=SubmitStatus.SUBMITTED)
+    monkeypatch.setitem(_registry(), "naukri", submitter_cls)
+
+    summary = await run_daily_submits(user_id="u1", target_total_today=5)
+
+    assert summary.submitted == 0
+    submitter_cls.assert_not_called()
+    row = await Application.find_one(Application.job_id == str(job.id))
+    assert row is not None
+    assert row.status == SubmitStatus.NEEDS_HUMAN_REVIEW.value
+    assert row.tier == SubmitTier.HUMAN_REVIEW.value
+    assert row.skip_reason == "critic_flags_for_human:JD asks 10+ years"
+    assert row.submission_certainty == "not_submitted"
+
+
+@pytest.mark.asyncio
+async def test_attempt_single_does_not_submit_pass_flagged_for_human(
+    review_first, auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+):
+    from hunt.submit.orchestrator import attempt_single
+
+    job = await _make_job("u1", "naukri", "Flagged Co", "fl2")
+    artifact = await _flagged_artifact("u1", str(job.id), ["JD asks 10+ years"])
+    submitter_cls = _patch_submitter("naukri", status=SubmitStatus.SUBMITTED)
+    monkeypatch.setitem(_registry(), "naukri", submitter_cls)
+
+    result = await attempt_single(user_id="u1", job_id=str(job.id), artifact_id=str(artifact.id))
+
+    submitter_cls.assert_not_called()
+    assert result is not None
+    assert result.status == SubmitStatus.NEEDS_HUMAN_REVIEW.value
+    assert result.skip_reason == "critic_flags_for_human:JD asks 10+ years"
+
+
+@pytest.mark.asyncio
+async def test_attempt_single_submits_pass_without_flags(
+    review_first, auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch
+):
+    from hunt.submit.orchestrator import attempt_single
+
+    job = await _make_job("u1", "naukri", "Clean Co", "fl3")
+    artifact = await _make_tailored_artifact("u1", str(job.id))
+    submitter_cls = _patch_submitter("naukri", status=SubmitStatus.SUBMITTED)
+    monkeypatch.setitem(_registry(), "naukri", submitter_cls)
+
+    result = await attempt_single(user_id="u1", job_id=str(job.id), artifact_id=str(artifact.id))
+
+    submitter_cls.assert_called()
+    assert result is not None and result.status == SubmitStatus.SUBMITTED

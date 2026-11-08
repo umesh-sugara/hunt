@@ -30,6 +30,7 @@ class CriticVerdict(BaseModel):
     score: float
     issues: list[str] = Field(default_factory=list)       # writer-fixable; the only field fed back as revision notes
     flags_for_human: list[str] = Field(default_factory=list)  # level / seniority mismatch: for a person, never for the writer
+    checks: dict[str, bool] = Field(default_factory=dict)  # the five critic booleans when the model returned them (score = 0.2 * true count)
 
     @field_validator("issues", "flags_for_human", mode="before")
     @classmethod

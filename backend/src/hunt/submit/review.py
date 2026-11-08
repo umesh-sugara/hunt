@@ -71,7 +71,29 @@ def _counted_approvals(reviews: list[ResumePacketReview]) -> int:
     )
 
 
+# Hosted ATS platforms: their final click is only automated when ATS_AUTO_SUBMIT is also on.
+_HOSTED_ATS_PLATFORMS = frozenset({"greenhouse", "lever", "ashby", "workday"})
+
+
+def auto_submit_exempt(platform: str) -> bool:
+    """True when job applications on `platform` skip the approval ramp.
+
+    Umesh's standing rule (CLAUDE.md "Minimal human dependency", 2026-11-02): job applications
+    are submitted without asking. That is SUBMIT_MODE=auto_submit, and for hosted ATS also
+    ATS_AUTO_SUBMIT (the submitter still hands the final click to a human without it).
+    form_fill_only and any other mode keep the review-first ramp.
+    """
+    settings = get_settings()
+    if (settings.submit_mode or "").lower().strip() != "auto_submit":
+        return False
+    if platform in _HOSTED_ATS_PLATFORMS and not settings.ats_auto_submit:
+        return False
+    return True
+
+
 async def platform_phase(user_id: str, platform: str) -> str:
+    if auto_submit_exempt(platform):
+        return TRUSTED_AUTO
     threshold = get_settings().review_threshold
     approved = _counted_approvals(await _platform_reviews(user_id, platform))
     return TRUSTED_AUTO if approved >= threshold else REVIEW_FIRST

@@ -25,6 +25,7 @@ from uuid import uuid4
 from pymongo.errors import DuplicateKeyError
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from hunt.apply.orchestrator import tailor_with_critic
@@ -190,6 +191,36 @@ _PROVIDER_LIMIT_ERRORS = {"ResourceExhausted", "ServiceUnavailable", "TooManyReq
 # Outcomes a continuous cycle must not retry on its own: they need a person or are final.
 _SETTLED_STATUSES = ["blacklisted", "duplicate", "failed", "blocked_by_critic", "captcha", "needs_human_review",
                      "awaiting_review", "ready_for_submit"]
+
+
+REQUEUED_STATUS = "requeued"  # a blocked_by_critic row released for another attempt; kept for history
+
+
+async def requeue_blocked_by_critic(user_id: str, since: "datetime") -> int:
+    """Make jobs the critic blocked at/after `since` eligible for the next cycle again.
+
+    blocked_by_critic stays settled so a bad job is not retried in a loop; this is the explicit,
+    operator-triggered release. The Application row is relabelled (not deleted) so history stays,
+    and only rows that provably never submitted anything are touched. Returns the rows changed.
+    """
+    from datetime import timezone
+
+    since = since if since.tzinfo else since.replace(tzinfo=timezone.utc)
+    result = await Application.get_motor_collection().update_many(
+        {"user_id": user_id, "status": SubmitStatus.BLOCKED_BY_CRITIC.value,
+         "submission_certainty": "not_submitted", "active_claim": {"$ne": True},
+         "attempted_at": {"$gte": since}},
+        [{"$set": {"status": REQUEUED_STATUS,
+                   "skip_reason": {"$concat": ["requeued:", {"$ifNull": ["$skip_reason", "critic"]}]}}}],
+    )
+    return result.modified_count
+
+
+def _human_flag_reason(verdict) -> str | None:
+    """Skip reason when the critic flagged a pass for a person (level/seniority mismatch), else None.
+    Same rule as apply/orchestrator.py: anything flagged for a person is never auto-submitted."""
+    flags = [f for f in (getattr(verdict, "flags_for_human", None) or []) if str(f).strip()]
+    return f"critic_flags_for_human:{flags[0]}" if flags else None
 
 
 def _in_outreach_ledger(job: Job) -> bool:
@@ -536,6 +567,23 @@ async def run_daily_submits(
                 agent="submitter",
                 summary=f"Resume packet for {job.company} ({submit_platform}) waiting for your review",
                 payload={"job_id": str(job.id), "platform": submit_platform, "review_id": str(review.id)},
+            )
+            continue
+
+        # Human-flag gate: a pass the critic flagged for a person is never auto-submitted
+        flag_reason = _human_flag_reason(verdict)
+        if flag_reason:
+            summary.skipped_level += 1
+            await rate_limiter.release(reservation)
+            await _persist_skip(
+                user_id=user_id, job=job, tier=SubmitTier.HUMAN_REVIEW,
+                status=SubmitStatus.NEEDS_HUMAN_REVIEW, skip_reason=flag_reason,
+                tailored_artifact_id=str(artifact.id),
+            )
+            await event_bus.emit(
+                user_id=user_id, kind="submit_level_mismatch", agent="submitter", severity="warn",
+                summary=f"Needs your decision: {job.title} @ {job.company} ({flag_reason})",
+                payload={"job_id": str(job.id), "reason": flag_reason},
             )
             continue
 
@@ -917,6 +965,17 @@ async def attempt_single(
             review_id=review_id, retry_of=retry_of,
         )
 
+    # Human-flag gate: a pass flagged for a person is never auto-submitted. A packet a person
+    # already approved in the review queue (review_id) is exempt, like the level gate.
+    flag_reason = None if review_id is not None else _human_flag_reason(verdict)
+    if flag_reason:
+        await rate_limiter.release(reservation)
+        return await _persist_skip(
+            user_id=user_id, job=job, tier=SubmitTier.HUMAN_REVIEW,
+            status=SubmitStatus.NEEDS_HUMAN_REVIEW, skip_reason=flag_reason,
+            tailored_artifact_id=artifact_id, retry_of=retry_of,
+        )
+
     try:
         result = await _execute_packet(user_id=user_id, job=job, artifact=artifact,
             platform=submit_platform, submitter_cls=submitter_cls, review_id=review_id, retry_of=retry_of)
@@ -935,3 +994,23 @@ async def attempt_single(
         job.status = "applied"
         await Job.get_motor_collection().update_one({"_id": job.id, "user_id": user_id}, {"$set": {"status": "applied"}})
     return result
+
+
+async def _requeue_cli(user_id: str, since_iso: str) -> int:
+    from hunt.db import close_db, init_db
+
+    await init_db([Application])
+    try:
+        return await requeue_blocked_by_critic(user_id, datetime.fromisoformat(since_iso))
+    finally:
+        await close_db()
+
+
+if __name__ == "__main__":
+    # Operator entry (not run by the worker):
+    #   python -m hunt.submit.orchestrator requeue-blocked-by-critic <user_id> <since ISO-8601>
+    import sys
+
+    if len(sys.argv) != 4 or sys.argv[1] != "requeue-blocked-by-critic":
+        raise SystemExit("usage: python -m hunt.submit.orchestrator requeue-blocked-by-critic <user_id> <since ISO-8601>")
+    print(asyncio.run(_requeue_cli(sys.argv[2], sys.argv[3])))

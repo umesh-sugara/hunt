@@ -79,7 +79,8 @@ async def test_hunt_with_remotive_persists_and_lists(client, monkeypatch, tmp_pa
     fake_tailor = {'resume':{'full_name':'Fixture Applicant','headline':'Engineer',
         'contact_line':'h@b.co','summary':'Python engineer.',
         'blocks':[{'heading':'Skills','bullets':['Python']}]},'cover_letter':'Applying to Acme.'}
-    fake_critic = {'verdict':'pass','score':.95,'issues':[]}
+    fake_critic = {'no_fabrication': True, 'jd_keywords_top_third': True, 'cover_letter_specific': True,
+                   'ats_structure_ok': True, 'no_overclaim': True, 'issues': []}
     admitted = []
     @asynccontextmanager
     async def browser_session(*args, **kwargs):
