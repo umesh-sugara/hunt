@@ -619,34 +619,145 @@ def _ends_cleanly(unit: str, sep_after: str) -> bool:
     return tail in (".", "!", "?") or (tail == "," and "\n" in sep_after)
 
 
-def _strip_unsupported_cover_sentences(persona, artifact: TailorOutput,
-                                       lacks: frozenset[str] | set[str] = frozenset()) -> list[str]:
-    """Drop every cover-letter sentence that _unsupported_skills flags (the gate's own predicate, `lacks`
-    included). Whole sentences only, never rewritten; the salutation and paragraph breaks are units of their own
-    and the separators around kept text stay. A letter that would be left with fewer than 2 sentences is kept
-    unchanged so the gate reports it. Returns the dropped sentences."""
-    if not isinstance(persona, PersonaIn) or not artifact.cover_letter:
-        return []
-    have, plain = persona_keywords(persona), persona_plain_text(persona)
-    sentences, seps = _split_cover(artifact.cover_letter)   # seps[k] sits before sentences[k + 1]
-    drop = [k for k, sent in enumerate(sentences) if sent.strip() and _unsupported_skills(sent, have, plain, lacks)]
+def _drop_flagged_sentences(text: str, flagged) -> tuple[str, list[str]]:
+    """Drop every sentence of `text` for which `flagged(sentence)` is true. Whole sentences only, never rewritten;
+    the salutation and paragraph breaks are units of their own and the separators around kept text stay. Text
+    that would be left with fewer than 2 sentences, or with a fragment, is returned unchanged so the gate reports
+    it. Returns (new_text, dropped_sentences)."""
+    sentences, seps = _split_cover(text)   # seps[k] sits before sentences[k + 1]
+    drop = [k for k, sent in enumerate(sentences) if sent.strip() and flagged(sent)]
     kept = [k for k in range(len(sentences)) if k not in drop and sentences[k].strip()]
     if not drop or len(kept) < 2:
-        return []
-    for k in drop:                     # a drop that would leave a fragment: keep the letter so the gate reports it
+        return text, []
+    for k in drop:                     # a drop that would leave a fragment: keep the text so the gate reports it
         before = max((j for j in kept if j < k), default=None)
         after = min((j for j in kept if j > k), default=None)
         if before is not None and not _ends_cleanly(sentences[before], seps[before]):
-            return []
+            return text, []
         if after is not None and sentences[after].lstrip()[:1].islower():
-            return []
+            return text, []
     out = sentences[kept[0]]
     for prev, k in zip(kept, kept[1:]):
         gap = seps[prev:k]                     # the separators across the dropped units
         # a paragraph break anywhere in the gap survives (the dropped sentence may end its paragraph)
         out += next((g for g in gap if "\n" in g), gap[0]) + sentences[k]
-    artifact.cover_letter = out
-    return [sentences[k].strip() for k in drop]
+    return out, [sentences[k].strip() for k in drop]
+
+
+def _strip_unsupported_cover_sentences(persona, artifact: TailorOutput,
+                                       lacks: frozenset[str] | set[str] = frozenset()) -> list[str]:
+    """Drop every cover-letter sentence that _unsupported_skills flags (the gate's own predicate, `lacks`
+    included) via _drop_flagged_sentences. Returns the dropped sentences."""
+    if not isinstance(persona, PersonaIn) or not artifact.cover_letter:
+        return []
+    have, plain = persona_keywords(persona), persona_plain_text(persona)
+    artifact.cover_letter, dropped = _drop_flagged_sentences(
+        artifact.cover_letter, lambda sent: bool(_unsupported_skills(sent, have, plain, lacks)))
+    return dropped
+
+
+# A comma/'and' list inside one sentence: ', ', ', and ', ' and ' (a trailing . ! ? stays out of the items).
+_PROSE_LIST_SEP = re.compile(r"\s*,\s*(?:(?:and|&)\s+)?|\s+(?:and|&)\s+", re.I)
+_PROSE_TAIL = re.compile(r"[.!?]+\s*$")
+_ITEM_PREPOSITION = re.compile(r"\b(?:with|in|for|on|of|using|by|at|to|via|from)\b", re.I)
+# A list item after the first never opens with a preposition/conjunction/relative word, or with a verb: that is a
+# new clause, not a noun-list member.
+_ITEM_CLAUSE_START = re.compile(
+    r"^(?:(?:with|plus|while|including|for|to|in|on|of|across|using|by|at|via|from|as|but|or|then|which|that|who|"
+    r"where|when|whereas|after|before|so|yet|like|such|within|without|through|over|under|into|during|"
+    r"built|led|ran|wrote|made|drove|grew)\b|\w{3,}ed\b|\w+ing\s)", re.I)
+# The first 'item' is the lead-in plus the first member ('Experienced in agent systems'); a clean noun-list tail has a
+# lead-in word before the list. 'Built agents, Kafka and Python' is a verb phrase and is not one.
+_LEAD_IN = re.compile(r"\b(?:in|of|with|including|across|using|on|for|like|as|spanning|around|from|via|through)\b", re.I)
+
+
+def _drop_list_items(sentence: str, flagged) -> tuple[str, list[str]]:
+    """Remove flagged skill items from a comma/'and' list that forms the tail of `sentence` and rejoin the rest
+    grammatically ('a, b, and c' -> 'a and c'). Only a short, non-leading item without a preposition counts as a
+    list item, and only a clean noun-list tail is touched: the sentence is returned unchanged (for the sentence
+    drop or the gate to decide) when it has parentheses or a semicolon, when the lead-in has no preposition, or
+    when any later item is longer than _LIST_ITEM_WORDS, opens with a preposition/conjunction or is a verb phrase.
+    Returns (new_sentence, removed_items)."""
+    tail = _PROSE_TAIL.search(sentence)
+    body, end = (sentence[:tail.start()], tail.group(0)) if tail else (sentence, "")
+    # A thousands comma ('10,000 users') is not a list separator: splitting there would rewrite the figure.
+    if re.search(r"[();]|\d,\d", body):
+        return sentence, []
+    items, last, oxford = [], 0, False
+    for m in _PROSE_LIST_SEP.finditer(body):
+        items.append(body[last:m.start()])
+        # The serial comma follows the list's final separator ('a, b and c, and d' -> 'a, c, and d').
+        oxford = bool(re.fullmatch(r"\s*,\s*(?:and|&)\s+", m.group(0), re.I))
+        last = m.end()
+    items.append(body[last:])
+    if len(items) < 2 or not _LEAD_IN.search(items[0]):
+        return sentence, []
+    if any(len(i.split()) > _LIST_ITEM_WORDS or _ITEM_CLAUSE_START.match(i.strip()) for i in items[1:]):
+        return sentence, []
+    drop = [k for k, item in enumerate(items) if k > 0 and item.strip() and flagged(item)
+            and not _ITEM_PREPOSITION.search(item)]
+    if not drop:
+        return sentence, []
+    kept = [item.strip() for k, item in enumerate(items) if k not in drop]
+    if len(kept) == 1:
+        joined = kept[0]
+    elif len(kept) == 2:
+        joined = f"{kept[0]} and {kept[1]}"
+    else:
+        joined = ", ".join(kept[:-1]) + (", and " if oxford else " and ") + kept[-1]
+    return joined + end, [items[k].strip() for k in drop]
+
+
+def _strip_unsupported_summary(persona, resume) -> list[str]:
+    """Strip unsupported skill claims from the summary prose, by the gate's own predicate (_unsupported_skills, no
+    `lacks`: prose-exempt words are not claims there either). A flagged item of a clean noun-list tail goes alone
+    and the list is re-joined ('in agent systems, observability, and RAG' -> 'in agent systems and RAG'); any
+    other flagged sentence goes whole (_drop_flagged_sentences, so a summary left with fewer than 2 sentences is
+    kept for the gate to report). The headline is never touched: it has to be the persona's real headline, which
+    the gate (check d2) and the retry enforce. Returns the removed items and sentences."""
+    if not isinstance(persona, PersonaIn):
+        return []
+    have, plain, removed = persona_keywords(persona), persona_plain_text(persona), []
+
+    def flagged(text: str) -> bool:
+        return bool(text.strip()) and bool(_unsupported_skills(text, have, plain))
+
+    if resume.summary and flagged(resume.summary):
+        units, seps = _split_cover(resume.summary)
+        fixed = []
+        for unit in units:
+            new, items = _drop_list_items(unit, flagged) if flagged(unit) else (unit, [])
+            fixed.append(new)
+            removed += items
+        text = fixed[0] + "".join(sep + unit for sep, unit in zip(seps, fixed[1:]))
+        resume.summary, dropped = _drop_flagged_sentences(text, flagged)
+        removed += dropped
+    return removed
+
+
+def _strip_unsupported_bullets(persona, resume) -> list[str]:
+    """Drop Experience/Projects/etc. bullets and body lines that carry an unsupported skill claim (the gate's
+    predicate; the gate scans `block.body` too), only when the block keeps at least 2 non-blank lines; the Skills
+    block is _strip_unsupported_skills' job. A line is never rewritten. Returns the dropped lines."""
+    if not isinstance(persona, PersonaIn):
+        return []
+    have, plain, removed = persona_keywords(persona), persona_plain_text(persona), []
+
+    def bad(text: str) -> bool:
+        return bool(text.strip()) and bool(_unsupported_skills(text, have, plain))
+
+    for block in resume.blocks:
+        if (block.heading or "").strip().lower() == "skills":
+            continue
+        body_lines = block.body.split("\n") if block.body else []
+        flagged_lines = [b for b in [*block.bullets, *body_lines] if bad(b)]
+        total = sum(1 for b in [*block.bullets, *body_lines] if b.strip())
+        if flagged_lines and total - len(flagged_lines) >= 2:
+            block.bullets = [b for b in block.bullets if not bad(b)]
+            if block.body:
+                block.body = "\n".join(b for b in body_lines if not bad(b)).strip() or None
+            removed += flagged_lines
+    return removed
 
 
 async def tailor_with_critic(
@@ -699,6 +810,14 @@ async def tailor_with_critic(
         if stripped_cover:
             log.info("tailor_unsupported_cover_sentences_stripped", user_id=user_id, job_id=job_id, attempt=attempt,
                      removed=stripped_cover)
+        stripped_summary = _strip_unsupported_summary(persona, artifact.resume)
+        if stripped_summary:
+            log.info("tailor_unsupported_summary_stripped", user_id=user_id, job_id=job_id, attempt=attempt,
+                     removed=stripped_summary)
+        stripped_bullets = _strip_unsupported_bullets(persona, artifact.resume)
+        if stripped_bullets:
+            log.info("tailor_unsupported_bullets_stripped", user_id=user_id, job_id=job_id, attempt=attempt,
+                     removed=stripped_bullets)
         # Deterministic ATS gate before the critic: cheap, and no LLM call is spent on a resume
         # that already fails the keyword check while a retry is still available.
         failures = _validate_artifact(persona, artifact, company=job.company, jd_description=job.description,

@@ -6,8 +6,9 @@ short answer per question, grounded in the candidate's persona + tailored
 artifact.
 
 Each answer is style-guarded; on a violation we regenerate with a guardrail
-note. If the regeneration ALSO fails, we fall back to a short canned answer
-to avoid blocking the submission.
+note. A question the model did not answer, answered UNKNOWN, or kept answering
+with banned phrases gets None, so the caller blocks on that single question
+instead of submitting a made-up canned answer.
 
 Common screening question patterns we explicitly recognize:
   - "Years of experience with X" → numeric extracted from persona experiences
@@ -17,14 +18,81 @@ Common screening question patterns we explicitly recognize:
 """
 from __future__ import annotations
 
-from typing import Iterable
+import re
+from typing import Any, Iterable
 
 from hunt.apply.models import TailoredResume
 from hunt.llm import extract_json
 from hunt.persona.models import PersonaIn
 from hunt.submit.safety.style_guard import is_clean
 
+# Kept only so callers can still recognise (and refuse) the old canned text; no longer returned.
 _CANNED_FALLBACK = "I am keen on this role and meet the listed requirements."
+
+_LEADING_NUMBER = re.compile(r"^\s*\(?\d{1,3}\s*[.)]\s+")
+_NON_WORD = re.compile(r"[^\w]+", re.UNICODE)
+
+
+def _norm(text: Any) -> str:
+    """Casefold, drop a leading '1.' marker, punctuation (incl. trailing '*' / '?') and extra whitespace."""
+    t = _LEADING_NUMBER.sub("", str(text or ""))
+    return " ".join(_NON_WORD.sub(" ", t.casefold().replace("_", " ")).split())
+
+
+def _entry_index(entry: dict, count: int) -> int | None:
+    """0-based question index from an LLM entry's 'index' / 'number' field, or None."""
+    for key in ("index", "number"):
+        raw = entry.get(key)
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.strip().isdigit()):
+            i = int(raw) - 1
+            if 0 <= i < count:
+                return i
+    return None
+
+
+def _match_entries(entries: Any, questions: list[str]) -> dict[int, dict]:
+    """Map question position -> LLM entry. The prompt numbers the questions, so the index is used, but it is
+    cross-checked against the echoed question: an echo that matches a different question than the index means the
+    model mis-numbered, so the entry is dropped rather than attached to the wrong question. With no index the echo
+    is matched verbatim, then by a normalised form that must identify exactly one question. Unmatched or
+    conflicting entries are dropped."""
+    out: dict[int, dict] = {}
+    if not isinstance(entries, list):
+        return out
+    by_norm: dict[str, list[int]] = {}
+    for i, q in enumerate(questions):
+        by_norm.setdefault(_norm(q), []).append(i)
+
+    def echo_matches(echoed: str) -> tuple[list[int], bool]:
+        """Question positions the echo names, and whether that match was verbatim."""
+        if not echoed.strip():
+            return [], False
+        exact = [i for i, q in enumerate(questions) if q == echoed]
+        if exact:
+            return exact, True
+        n = _norm(echoed)
+        return (by_norm.get(n, []) if n else []), False
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        echoed = str(entry.get("question") or "")
+        matches, verbatim = echo_matches(echoed)
+        idx = _entry_index(entry, len(questions))
+        if idx is not None:
+            if matches and idx not in matches:
+                continue  # echo names another question: the model mis-numbered, never guess
+        else:
+            if verbatim:
+                free = [c for c in matches if c not in out]
+                idx = free[0] if free else None
+            elif len(matches) == 1:
+                idx = matches[0]  # normalised echo only counts when it names a single question
+        if idx is not None and idx not in out:
+            out[idx] = entry
+    return out
 
 _SYSTEM = """You answer short screening questions on a job application form.
 
@@ -39,12 +107,13 @@ Constraints (HARD):
 - For numeric questions ("years of X"), answer with a single number followed by a
   one-sentence context if relevant.
 
-Return ONLY valid JSON of shape:
+The questions are numbered. Return ONLY valid JSON of shape:
 {
   "answers": [
-    {"question": "<verbatim question>", "answer": "<answer>"}
+    {"index": <question number>, "question": "<verbatim question>", "answer": "<answer>"}
   ]
 }
+If the persona gives no honest basis for an answer, set "answer" to "UNKNOWN".
 """
 
 
@@ -83,12 +152,13 @@ async def answer_questions(
     jd_description: str,
     questions: Iterable[str],
     max_retries: int = 1,
-) -> dict[str, str]:
-    """Return {question: answer} for each input question.
+) -> dict[str, str | None]:
+    """Return {question: answer} for each input question; the value is None when the model gave no usable answer.
 
-    Style guard catches obvious AI-tells. Retries once with a guardrail nudge.
-    If the second attempt also fails, falls back to a canned short answer for
-    the affected questions only — never blocks the whole batch.
+    Answers are matched to questions by the number in the prompt (falling back to a normalised match of the
+    echoed question). Style guard catches obvious AI-tells; retries once with a guardrail nudge. A question
+    that is missing, UNKNOWN or still dirty after the retry maps to None so the caller can block on that
+    single question only.
     """
     qs = list(questions)
     if not qs:
@@ -104,21 +174,22 @@ async def answer_questions(
     )
 
     attempts = 0
-    result: dict[str, str] = {}
+    clean: dict[int, str] = {}
     user_content = base_user_content
     while attempts <= max_retries:
         data = await extract_json(system_prompt=_SYSTEM, user_content=user_content)
-        answers = data.get("answers") or []
-        dirty: list[str] = []
-        result = {}
-        for entry in answers:
-            q = entry.get("question") or ""
-            a = (entry.get("answer") or "").strip()
+        matched = _match_entries(data.get("answers") if isinstance(data, dict) else None, qs)
+        dirty_idx: list[int] = []
+        for i, entry in matched.items():
+            a = str(entry.get("answer") or "").strip()
+            if not a or _norm(a) == "unknown":
+                continue
             ok, _ = is_clean(a)
             if not ok:
-                dirty.append(q)
+                dirty_idx.append(i)
                 continue
-            result[q] = a
+            clean[i] = a
+        dirty = [qs[i] for i in dirty_idx if i not in clean]
 
         if not dirty:
             break
@@ -131,12 +202,12 @@ async def answer_questions(
         )
         user_content = base_user_content + guard_note
 
-    # Any question that never produced a clean answer falls back to canned text.
-    for q in qs:
-        if q not in result:
-            result[q] = _CANNED_FALLBACK
-
-    return result
+    # Anything without a clean, known answer is None: the caller blocks on that question alone.
+    out: dict[str, str | None] = {}
+    for i, q in enumerate(qs):
+        if out.get(q) is None:
+            out[q] = clean.get(i)
+    return out
 
 
 _CHOICE_SYSTEM = """You pick answers for multiple-choice questions on a job application form.
@@ -149,8 +220,8 @@ Rules (HARD):
 - For demographic / EEO questions (gender, race, veteran, disability), pick the decline-to-answer
   option if one is listed, else UNKNOWN.
 
-Return ONLY valid JSON of shape:
-{"choices": [{"question": "<verbatim question>", "choice": "<verbatim option or UNKNOWN>"}]}
+The questions are numbered. Return ONLY valid JSON of shape:
+{"choices": [{"index": <question number>, "question": "<verbatim question>", "choice": "<verbatim option or UNKNOWN>"}]}
 """
 
 
@@ -178,10 +249,21 @@ async def choose_options(
         + "\n".join(f"{i+1}. {q}\n   Options: " + " | ".join(opts) for i, (q, opts) in enumerate(questions))
     )
     data = await extract_json(system_prompt=_CHOICE_SYSTEM, user_content=user_content, temperature=0.1)
-    picked = {str(e.get("question") or ""): str(e.get("choice") or "").strip()
-              for e in (data.get("choices") or []) if isinstance(e, dict)}
+    qlist = [q for q, _ in questions]
+    matched = _match_entries(data.get("choices") if isinstance(data, dict) else None, qlist)
     out: dict[str, str | None] = {}
-    for q, opts in questions:
-        wanted = picked.get(q, "").casefold()
-        out[q] = next((o for o in opts if o.strip().casefold() == wanted), None) if wanted else None
+    for i, (q, opts) in enumerate(questions):
+        out[q] = _pick_option(str(matched[i].get("choice") or ""), opts) if i in matched else None
     return out
+
+
+def _pick_option(choice: str, options: list[str]) -> str | None:
+    """The offered option the LLM named: exact casefold match first, else a unique normalised match."""
+    wanted = choice.strip().casefold()
+    if not wanted or _norm(choice) == "unknown":
+        return None
+    exact = next((o for o in options if o.strip().casefold() == wanted), None)
+    if exact is not None:
+        return exact
+    hits = [o for o in options if _norm(o) == _norm(choice) and _norm(o)]
+    return hits[0] if len(hits) == 1 else None

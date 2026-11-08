@@ -291,6 +291,25 @@ async def test_screening_questions_are_answered(form_fill_mode, monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_single_page_flow_never_types_an_unanswered_screening_question(form_fill_mode, monkeypatch, blank):
+    """answer_questions maps a question it could not answer to None: the single-page flow must stop, like the wizard."""
+    page = _mock_page(success=True, questions=["Years of Python?", "Notice period?"])
+
+    async def fake_answer(**_kw):
+        return {"Years of Python?": "4 years.", "Notice period?": blank}
+
+    monkeypatch.setattr("hunt.submit.platforms._shared.answer_questions", fake_answer)
+    monkeypatch.setattr(
+        "hunt.submit.platforms._shared.PersonaRepo",
+        MagicMock(return_value=MagicMock(fetch=lambda: MagicMock())),
+    )
+    result = await NaukriSubmitter().submit(user_id="u1", job=_job(), artifact=_artifact(), page=page)
+    assert result.status == SubmitStatus.FAILED and result.error == "screening_answer_requires_review"
+    page.keyboard.type.assert_not_called()          # not even the answered question is typed into a form that cannot be completed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome,expected", [("success", SubmitStatus.SUBMITTED), ("failure", SubmitStatus.FAILED), ("timeout", SubmitStatus.READY_FOR_SUBMIT)])
 async def test_human_handoff_waits_without_submit_click(form_fill_mode, monkeypatch, outcome, expected):
     from hunt.config import get_settings
@@ -506,6 +525,7 @@ async def test_hosted_ats_real_local_browser_without_db(monkeypatch,tmp_path,pro
     monkeypatch.setattr(User,'get',owner_get)
     monkeypatch.setattr(PersonaRepo,'fetch',lambda self:SimpleNamespace(full_name='Fixture Applicant'))
     settings=get_settings();monkeypatch.setattr(settings,'submit_mode','auto_submit');monkeypatch.setattr(settings,'submit_handoff_seconds',1)
+    monkeypatch.setattr(settings,'applicant_phone','')   # the required_phone scenario is a phone nobody configured
     handoff=asyncio.Event()
     async def emit(**kwargs):handoff.set()
     monkeypatch.setattr(event_bus,'emit',emit)
@@ -1045,10 +1065,15 @@ async def test_ashby_auto_submit_answers_phone_choices_and_yes_no(monkeypatch, t
                 assert 'Indian citizen' in facts_seen[0] and job.location in facts_seen[0]
             else:
                 assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
-                assert await page.evaluate('window.posted ?? null') is None
-                assert await page.locator('#phone').input_value() == ''        # parked forms stay untouched
+                assert await page.evaluate('window.posted ?? null') is None        # never submitted
+                if scenario == 'no_phone':
+                    assert await page.locator('#phone').input_value() == ''        # a phone is never generated
+                else:  # the phone comes from settings even when another question parks the form
+                    assert await page.locator('#phone').input_value() == '+91 9000000000'
                 if scenario in ('no_phone', 'link_question'):
-                    assert asked_text == [] and asked_choice == []          # parked before any LLM call
+                    # an unanswerable phone/link already parks the form: the LLM is not spent on the open question beside it
+                    assert asked_text == [] and asked_choice == []
+                    assert await page.locator('#why').input_value() == ''
         finally:
             await browser.close()
 
@@ -1210,7 +1235,7 @@ async def _run_hosted(monkeypatch, tmp_path, *, provider, url, html, location='B
     monkeypatch.setattr(settings, 'submit_mode', 'auto_submit'); monkeypatch.setattr(settings, 'submit_handoff_seconds', 0)
     monkeypatch.setattr(settings, 'ats_auto_submit', True)
     monkeypatch.setattr(settings, 'applicant_phone', phone); monkeypatch.setattr(settings, 'applicant_linkedin_url', linkedin)
-    asked = {'text': [], 'choice': []}
+    asked = {'text': [], 'choice': [], 'events': []}
     async def answer(*, questions, **kwargs):
         asked['text'].extend(questions)
         return {q: (answers or {}).get(q, 'I would bring my agent platform experience.') for q in questions}
@@ -1219,7 +1244,7 @@ async def _run_hosted(monkeypatch, tmp_path, *, provider, url, html, location='B
         return {q: (choices or {}).get(q) for q, _ in questions}
     monkeypatch.setattr(screening_qa, 'answer_questions', answer)
     monkeypatch.setattr(screening_qa, 'choose_options', choose)
-    async def emit(**kwargs): pass
+    async def emit(**kwargs): asked['events'].append(kwargs)
     monkeypatch.setattr(event_bus, 'emit', emit)
     monkeypatch.setattr(platforms, 'take_confirmation_screenshot', AsyncMock(return_value=tmp_path / 'proof.png'))
     async with async_playwright() as pw:
@@ -1351,18 +1376,44 @@ async def test_greenhouse_react_select_comboboxes_use_fixed_facts_or_park(monkey
         if scenario == 'academic_parks': assert 'q_math' not in seen and asked['choice'] == []
 
 
+def _loopback_board(delay=0.0):
+    """A local stand-in for the board the redirect lands on. Playwright does not route the hop that follows a
+    fulfilled 302, so a redirect to a real host would reach the live network; the Location must be a loopback."""
+    import threading, time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if delay: time.sleep(delay)
+            try:
+                body = b'<h1>careers</h1>'
+                self.send_response(200); self.send_header('Content-Type', 'text/html'); self.send_header('Content-Length', str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+            except Exception:
+                pass
+        def log_message(self, *args): pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
 @pytest.mark.asyncio
 async def test_greenhouse_closed_posting_redirect_is_reported_as_closed(monkeypatch, tmp_path):
     calls = []
+    board = _loopback_board()
     async def route(route_):
         calls.append(route_.request.url)
-        if 'job-boards.greenhouse.io/acme/jobs/42' in route_.request.url:
-            await route_.fulfill(status=302, headers={'Location': 'https://job-boards.greenhouse.io/acme?error=true'}); return True
-        if 'greenhouse.io/acme?error=true' in route_.request.url:
-            await route_.fulfill(status=302, headers={'Location': 'https://careers.acme.test/'}); return True
+        if 'job-boards.greenhouse.io/acme/jobs/42' in route_.request.url:  # the 302 chain ends on a local board: no live network
+            await route_.fulfill(status=302, headers={'Location': f'http://127.0.0.1:{board.server_port}/acme?error=true'}); return True
         return False
-    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html='<h1>careers</h1>', route=route)
+    try:
+        result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html='<h1>careers</h1>', route=route)
+    finally:
+        board.shutdown(); board.server_close()
     assert result.status == SubmitStatus.FAILED and result.error == 'ats_job_closed', (result.error, calls)
+    assert not any('greenhouse.io/acme?error=true' in c for c in calls)   # nothing was left for the real greenhouse.io
 
 
 # Ashby (REMAX / Level AI markup): _systemfield_* names, UUID custom fields, "legal name" labels, a Location autocomplete.
@@ -1485,9 +1536,11 @@ async def test_lever_star_glyph_phone_comes_from_settings_and_custom_question_us
 
 @pytest.mark.asyncio
 async def test_lever_star_glyph_phone_unset_parks_and_is_never_generated(monkeypatch, tmp_path):
-    result, _, asked = await _run_hosted(monkeypatch, tmp_path, provider='lever', url=_LEVER_URL, html=_lever_page(), phone='')
+    result, posted, asked = await _run_hosted(monkeypatch, tmp_path, provider='lever', url=_LEVER_URL, html=_lever_page(), phone='',
+                                              after=lambda page: page.locator('[name=phone]').input_value())
     assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
-    assert asked['text'] == []
+    assert posted == ''                                                    # the phone is never generated
+    assert asked['text'] == []                                             # the parked phone already blocks the form: no LLM quota spent
 
 
 @pytest.mark.asyncio
@@ -1550,21 +1603,15 @@ async def test_greenhouse_closed_posting_that_then_hangs_is_still_reported_as_cl
     import asyncio
     from hunt.submit import platforms
     monkeypatch.setattr(platforms, '_GOTO_TIMEOUT_MS', 1500)
+    board = _loopback_board(delay=8)   # the final hop accepts the connection and never answers within the goto timeout
     async def route(route_):
-        url = route_.request.url
-        if 'job-boards.greenhouse.io/acme/jobs/42' in url:
-            await route_.fulfill(status=302, headers={'Location': 'https://job-boards.greenhouse.io/acme?error=true'}); return True
-        if 'greenhouse.io/acme?error=true' in url:
-            await route_.fulfill(status=302, headers={'Location': 'https://careers.acme.test/'}); return True
-        if 'careers.acme.test' in url:
-            try:
-                await asyncio.sleep(10)
-                await route_.abort()
-            except Exception:
-                pass
-            return True
+        if 'job-boards.greenhouse.io/acme/jobs/42' in route_.request.url:
+            await route_.fulfill(status=302, headers={'Location': f'http://127.0.0.1:{board.server_port}/acme?error=true'}); return True
         return False
-    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html='<h1>x</h1>', route=route)
+    try:
+        result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html='<h1>x</h1>', route=route)
+    finally:
+        board.shutdown(); board.server_close()
     assert result.status == SubmitStatus.FAILED and result.error == 'ats_job_closed', (result.error,)
 
 
@@ -1771,3 +1818,418 @@ async def test_lever_persistent_resume_input_still_verified_by_name(monkeypatch,
     bad, posted, _ = await _run_hosted(monkeypatch, tmp_path, provider='lever', url=_LEVER_URL, html=_lever_page(), phone='+91 9000000000',
                                        answers={'# of years of end-to-end experience building agents': '4'}, after=lambda page: page.evaluate('window.posted'))
     assert bad.status == SubmitStatus.FAILED and bad.error == 'ats_resume_cleared_after_fill' and posted is None
+
+
+# ---- Phone, partial fill, sponsorship wording, Ashby confirmation, 404 and Workday requisitions (2026-11-08) ----
+
+@pytest.mark.parametrize('actual,expected,match', [
+    ('+91 90000 00000', '+91 9000000000', True),      # reformatted
+    ('9000000000', '+91 9000000000', True),           # the dial code lives in a separate country select
+    ('+919000000000', '9000000000', True),            # the widget added the dial code
+    ('90000-00000', '+91 9000000000', True),
+    ('9000000001', '+91 9000000000', False),          # a different number
+    ('', '+91 9000000000', False), ('+91', '+91 9000000000', False), ('123456', '+91 9000000000', False),
+    ('9000000000', '', False),
+    ('000000000', '9000000000', False),               # lost its leading digit: not a country-code difference
+    ('000000000', '+91 9000000000', False),
+    ('9000000000', '919000000000', True),             # only a genuine country-code prefix is tolerated
+    ('919000000000', '9000000000', True),
+    ('09000000000', '9000000000', False),             # a 0 is a trunk prefix, never a country code
+    ('449000000000', '+91 9000000000', False)])       # same tail, different country code: not the stored number
+def test_phone_readback_compares_digits_only(actual, expected, match):
+    from hunt.submit.platforms import _phone_matches
+    assert _phone_matches(actual, expected) is match
+
+
+@pytest.mark.parametrize('question,country,expected', [
+    ('Do you need a work visa?', 'india', 'no'),
+    ('Do you need a work visa?', 'abroad', 'yes'),
+    ('Will you require a visa / work permit to work in Germany?', 'india', 'yes'),
+    ('Will you require a visa or work permit to work in India?', 'abroad', 'no'),
+    ('Will you require a visa / work permit to work in the country where this role is located?', 'india', 'no'),
+    ('Do you need a work visa?', None, 'park'),
+    ("I don't need a work visa", 'india', 'park'),
+    ('I don’t need a work visa', 'india', 'park'),      # curly apostrophe is the same negation
+    ('I don’t require sponsorship', 'abroad', 'park'),
+    ('Do you need a work visa to work in Kenya?', 'india', 'park')])    # a country we cannot vouch for
+def test_work_visa_wording_is_the_sponsorship_question(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+_GH_PHONE_REFORMAT = ('const ph=document.getElementById("phone");ph.addEventListener("blur",()=>{const d=ph.value.replace(/\\D/g,"");'
+                      'ph.value=d.replace(/^91/,"+91 ").replace(/(\\d{5})(\\d+)$/,"$1 $2");});')
+_GH_PHONE_DIAL_SELECT = ('const ph=document.getElementById("phone");'
+                         'ph.addEventListener("input",()=>{ph.value=ph.value.replace(/^\\+?91\\s*/,"");});')
+_GH_PHONE_SCRAMBLE = 'const ph=document.getElementById("phone");ph.addEventListener("input",()=>{ph.value="123456";});'
+_GH_PHONE_POST = 'window.postedPhone=document.getElementById("phone").value;'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('widget', ['plain_tel', 'reformats', 'dial_code_select', 'text_mobile_label', 'phone_unset'])
+async def test_greenhouse_optional_phone_is_typed_and_read_back_by_digits(monkeypatch, tmp_path, widget):
+    field = {'text_mobile_label': '<label for="phone">Mobile number<input id="phone" type="text"></label>'}.get(
+        widget, '<label for="phone">Phone<input id="phone" type="tel"></label>')
+    tail = {'reformats': _GH_PHONE_REFORMAT, 'dial_code_select': _GH_PHONE_DIAL_SELECT}.get(widget, '')
+    result, phone, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='' if widget == 'phone_unset' else '+91 9000000000',
+        html=_gh_page(extra=field, hydrate_ms=300, script=_GH_PHONE_POST, tail_script=tail),
+        after=lambda page: page.evaluate('window.postedPhone'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    if widget == 'phone_unset':
+        assert phone == ''                                  # nothing configured: nothing typed, nothing invented
+    else:
+        import re
+        assert re.sub(r'\D', '', phone) in ('919000000000', '9000000000'), phone
+
+
+_GH_PHONE_OPT = '<label for="phone">Phone<input id="phone" type="tel"></label>'
+_GH_PHONE_REQ = '<label for="phone">Phone<input id="phone" type="tel" aria-required="true"></label>'
+_GH_PHONE_REJECT = 'const ph=document.getElementById("phone");ph.addEventListener("blur",()=>{ph.value="";});'   # the widget drops what was typed
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_required_phone_that_cannot_be_read_back_fails_instead_of_sending_a_wrong_number(monkeypatch, tmp_path):
+    result, posted, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='+91 9000000000',
+        html=_gh_page(extra=_GH_PHONE_REQ, hydrate_ms=300, tail_script=_GH_PHONE_REJECT),
+        after=lambda page: page.locator('#application_confirmation').count())
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_field_readback_failed', (result.error,)
+    assert posted == 0
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_optional_phone_that_cannot_be_read_back_is_cleared_and_skipped(monkeypatch, tmp_path):
+    from structlog.testing import capture_logs
+    with capture_logs() as logs:
+        result, seen, _ = await _run_hosted(
+            monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='+91 9000000000',
+            html=_gh_page(extra=_GH_PHONE_OPT, hydrate_ms=300, script=_GH_PHONE_POST, tail_script=_GH_PHONE_REJECT),
+            after=lambda page: page.evaluate('window.postedPhone'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)    # an optional field never fails the application
+    assert seen == ''                                                   # and no half-typed number is sent
+    skipped = [e for e in logs if e['event'] == 'ats_optional_phone_skipped']
+    assert skipped and all('9000000000' not in str(e) for e in skipped)   # the number itself is never logged
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_optional_phone_that_will_not_clear_still_fails_rather_than_send_a_wrong_number(monkeypatch, tmp_path):
+    result, posted, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='+91 9000000000',
+        html=_gh_page(extra=_GH_PHONE_OPT, hydrate_ms=300, tail_script=_GH_PHONE_SCRAMBLE),
+        after=lambda page: page.locator('#application_confirmation').count())
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_field_readback_failed', (result.error,)
+    assert posted == 0
+
+
+def _change_phone_before_strict(monkeypatch):
+    from hunt.submit import platforms
+    original = platforms.HostedATSSubmitter._fill_identity
+    async def change_phone_before_strict(self, page, form, identity, **kwargs):
+        if kwargs.get('mode') == 'strict':
+            await page.evaluate('() => { document.getElementById("phone").value = "+1 555"; }')
+        return await original(self, page, form, identity, **kwargs)
+    monkeypatch.setattr(platforms.HostedATSSubmitter, '_fill_identity', change_phone_before_strict)
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_required_phone_changed_after_fill_is_caught_by_the_strict_last_look(monkeypatch, tmp_path):
+    _change_phone_before_strict(monkeypatch)
+    result, posted, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='+91 9000000000',
+        html=_gh_page(extra=_GH_PHONE_REQ, hydrate_ms=300),
+        after=lambda page: page.locator('#application_confirmation').count())
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_values_reverted_after_fill', (result.error,)
+    assert posted == 0
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_optional_phone_changed_after_fill_is_cleared_at_the_strict_last_look(monkeypatch, tmp_path):
+    _change_phone_before_strict(monkeypatch)
+    result, seen, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='+91 9000000000',
+        html=_gh_page(extra=_GH_PHONE_OPT, hydrate_ms=300, script=_GH_PHONE_POST), after=lambda page: page.evaluate('window.postedPhone'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert seen == ''                                                   # the wrong value ("+1 555") is not what was sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', ['Preferred phone', 'Preferred phone number', 'Apparent phone', 'Preference: mobile'])
+async def test_greenhouse_labels_that_merely_contain_a_non_applicant_word_are_his_own_phone(monkeypatch, tmp_path, label):
+    field = f'<label for="phone">{label}<input id="phone" type="tel"></label>'
+    result, seen, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='+91 9000000000',
+        html=_gh_page(extra=field, hydrate_ms=300, script=_GH_PHONE_POST), after=lambda page: page.evaluate('window.postedPhone'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert seen == '+91 9000000000'
+
+
+@pytest.mark.parametrize('text,expected', [
+    ('Emergency contact phone', True), ('Reference phone number', True), ('Referee phone', True), ('Manager phone', True),
+    ('Guardian mobile', True), ('referee_phone', True), ('emergency_contact_phone', True), ('Alternate phone', True),
+    ('Employer phone number', True), ('Previous employer phone', True), ('Recruiter phone', True), ('Next of kin phone', True),
+    ('Friend phone', True), ('Colleague mobile', True), ('Phone number of your employer', True), ('Contact number for your friend', True),
+    ('Father phone', True), ('Spouse phone', True), ('HR phone', True), ('Relative phone number', True),
+    ('Preferred phone', False), ('Preferred phone number', False), ('Apparent phone', False), ('Preference mobile', False),
+    ('Phone', False), ('Mobile number', False), ('Skinner phone', False), ('Hrithik phone', False), ('Kindly enter phone', False),
+    ('Phone number for your application', False), ('Phone number for your interview', False), ('Your own phone', False)])
+def test_non_applicant_phone_words_need_a_word_start(text, expected):
+    from hunt.submit.platforms import _NOT_APPLICANT_PHONE
+    assert bool(_NOT_APPLICANT_PHONE.search(text)) is expected
+
+
+@pytest.mark.parametrize('question,input_type', [
+    ('Emergency contact phone', 'tel'), ('Emergency contact phone', 'text'), ('Reference phone number', 'text'),
+    ('Referee mobile', 'text'), ("Manager's mobile number", 'tel'), ('Guardian phone *', 'text'),
+    ('Employer phone number', 'tel'), ('Previous employer phone', 'tel'), ('Recruiter phone', 'tel'), ('Next of kin phone', 'tel'),
+    ('Friend phone', 'tel'), ('Employer phone number', 'text'), ('Phone number of your employer', 'text'), ('Friend phone', 'text')])
+def test_contact_answer_never_returns_his_phone_for_somebody_elses_number(question, input_type):
+    from types import SimpleNamespace
+    from hunt.submit.platforms import _contact_answer
+    assert _contact_answer(question, input_type, SimpleNamespace(applicant_phone='PHONE', applicant_linkedin_url='LI')) == ''
+
+
+@pytest.mark.parametrize('question,input_type,expected', [
+    ('Preferred phone', 'tel', 'PHONE'), ('Preferred phone number', 'tel', 'PHONE'), ('Apparent phone', 'tel', 'PHONE'),
+    ('Would your manager contact you by phone?', 'text', None)])    # a question that merely mentions the words is not a phone field
+def test_contact_answer_keeps_his_phone_for_his_own_fields(question, input_type, expected):
+    from types import SimpleNamespace
+    from hunt.submit.platforms import _contact_answer
+    assert _contact_answer(question, input_type, SimpleNamespace(applicant_phone='PHONE', applicant_linkedin_url='LI')) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('field_type', ['tel', 'text'])
+async def test_greenhouse_required_emergency_phone_is_a_blocker_and_never_typed_with_his_number(monkeypatch, tmp_path, field_type):
+    from structlog.testing import capture_logs
+    extra = (f'<label for="other">Emergency contact phone<input id="other" type="{field_type}" aria-required="true"></label>'
+             + _GH_PHONE_OPT)
+    with capture_logs() as logs:
+        result, seen, asked = await _run_hosted(
+            monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='+91 9000000000', html=_gh_page(extra=extra, hydrate_ms=300),
+            after=lambda page: page.evaluate('({other: document.getElementById("other").value, phone: document.getElementById("phone").value,'
+                                             ' confirmed: !!document.getElementById("application_confirmation")})'))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    assert seen['other'] == '' and seen['confirmed'] is False
+    assert asked['text'] == []                                          # somebody else's number is never invented by the LLM either
+    review = [e for e in asked['events'] if e['kind'] == 'submit_manual_review']
+    assert [b['question'] for b in review[0]['payload']['blockers']] == ['Emergency contact phone']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', ['Emergency contact phone', 'Reference phone number', 'Referee phone', 'Manager phone', 'Guardian mobile',
+                                   'Employer phone number', 'Previous employer phone', 'Recruiter phone', 'Next of kin phone', 'Friend phone'])
+async def test_greenhouse_non_applicant_phone_is_never_typed_with_his_number(monkeypatch, tmp_path, label):
+    extra = (f'<label for="other">{label}<input id="other" type="tel"></label><label for="phone">Phone<input id="phone" type="tel"></label>')
+    result, seen, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='+91 9000000000', html=_gh_page(extra=extra, hydrate_ms=300, script=
+            'window.seen={other:document.getElementById("other").value,phone:document.getElementById("phone").value};'),
+        after=lambda page: page.evaluate('window.seen'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert seen == {'other': '', 'phone': '+91 9000000000'}
+
+
+@pytest.mark.asyncio
+async def test_ashby_systemfield_phone_is_typed_even_when_optional_and_labelled_oddly(monkeypatch, tmp_path):
+    blocks = [_ashby_text('_systemfield_name', 'Full Name'), _ashby_text('_systemfield_email', 'Email', 'email'),
+              '<div class="ashby-application-form-field-entry"><label ' + _ASHBY_REQ + ' for="_systemfield_resume">Resume</label>'
+              '<input type="file" id="_systemfield_resume" required></div>',
+              '<div class="ashby-application-form-field-entry"><label for="_systemfield_phone">How can we call you?</label>'
+              '<input id="_systemfield_phone" name="_systemfield_phone" type="text"></div>']
+    html = ('<div id="form" role="tabpanel">' + ''.join(blocks) + '<button>Submit Application</button></div><script>'
+            "[...document.querySelectorAll('button')].find(b => /Submit Application/.test(b.textContent)).onclick = () => {"
+            "window.posted = document.querySelector('#_systemfield_phone').value;"
+            "document.querySelector('#form').innerHTML = '<div class=ashby-application-form-success>Thanks</div>'; };</script>")
+    result, posted, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=html, phone='+91 9000000000',
+                                          after=lambda page: page.evaluate('window.posted'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert posted == '+91 9000000000'
+
+
+@pytest.mark.asyncio
+async def test_a_hard_park_skips_the_llm_but_still_fills_every_fixed_answer(monkeypatch, tmp_path):
+    from structlog.testing import capture_logs
+    extra = ('<label for="notice">Notice period<input id="notice" type="text" aria-required="true"></label>'
+             '<label for="why">Why do you want to work here?<input id="why" type="text" aria-required="true"></label>'
+             '<label for="addr">Current address<input id="addr" type="text" aria-required="true"></label>'
+             '<label for="blog">Link to your blog<input id="blog" type="text" aria-required="true"></label>')
+    values = ('({notice: document.getElementById("notice").value, why: document.getElementById("why").value,'
+              ' addr: document.getElementById("addr").value, blog: document.getElementById("blog").value,'
+              ' confirmed: !!document.getElementById("application_confirmation")})')
+    with capture_logs() as logs:
+        result, seen, asked = await _run_hosted(
+            monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=_gh_page(extra=extra, hydrate_ms=300),
+            answers={'Why do you want to work here?': 'Because of the agent platform.'}, after=lambda page: page.evaluate(values))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    # The form parks anyway (an address and a link are never generated), so the LLM is not spent on "why": the fixed
+    # notice answer is still typed for the reviewer.
+    assert seen == {'notice': '30 days', 'why': '', 'addr': '', 'blog': '', 'confirmed': False}
+    assert asked['text'] == [] and asked['choice'] == []
+    parks = {e['question']: e for e in logs if e['event'] == 'ats_park'}
+    assert set(parks) == {'Current address', 'Link to your blog', 'Why do you want to work here?'}
+    assert all(e['kind'] == 'text' and e['reason'] and e['log_level'] == 'warning' for e in parks.values())
+    assert 'not asked' in parks['Why do you want to work here?']['reason']
+    review = [e for e in asked['events'] if e['kind'] == 'submit_manual_review']
+    assert len(review) == 1
+    assert sorted(b['question'] for b in review[0]['payload']['blockers']) == [
+        'Current address', 'Link to your blog', 'Why do you want to work here?']
+    assert any(e['event'] == 'ats_manual_review' for e in logs)
+
+
+@pytest.mark.asyncio
+async def test_a_hard_park_also_skips_the_choice_llm(monkeypatch, tmp_path):
+    extra = ('<label for="addr">Current address<input id="addr" type="text" aria-required="true"></label>'
+             + _react_select('q_auth', 'Are you legally authorized to work in India?', ['Yes', 'No'])
+             + _react_select('q_tools', 'Which cloud do you prefer?', ['AWS', 'GCP']))
+    html = _gh_page(extra=extra, hydrate_ms=300) + '<script>' + _RS_SCRIPT + '</script>'
+    result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html,
+                                            choices={'Which cloud do you prefer?': 'AWS'}, after=lambda page: page.evaluate('window.picked || {}'))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    assert asked['choice'] == [] and 'q_tools' not in seen        # the address can never be answered: no quota spent on the cloud question
+    assert seen == {'q_auth': 'Yes'}                              # the fixed fact is still filled for the reviewer
+
+
+@pytest.mark.asyncio
+async def test_a_react_select_that_will_not_open_blocks_only_that_control(monkeypatch, tmp_path):
+    from structlog.testing import capture_logs
+    from hunt.submit import platforms
+    original = platforms.HostedATSSubmitter._combobox_options
+    calls = []
+    async def flaky(self, form, node):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError('overlay in the way')
+        return await original(self, form, node)
+    monkeypatch.setattr(platforms.HostedATSSubmitter, '_combobox_options', flaky)
+    extra = (_react_select('q_auth', 'Are you legally authorized to work in India?', ['Yes', 'No'])
+             + _react_select('q_gender', 'Gender', ['Female', 'Male', 'Prefer not to say']))
+    html = _gh_page(extra=extra, hydrate_ms=300) + '<script>' + _RS_SCRIPT + '</script>'
+    with capture_logs() as logs:
+        result, seen, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html,
+                                            after=lambda page: page.evaluate('window.picked || {}'))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    assert seen == {'q_gender': 'Prefer not to say'}                # the other control was still filled
+    park = next(e for e in logs if e['event'] == 'ats_park')
+    assert park['question'] == 'Are you legally authorized to work in India?' and 'RuntimeError' in park['reason']
+
+
+@pytest.mark.asyncio
+async def test_a_control_that_will_not_take_its_answer_blocks_only_that_control(monkeypatch, tmp_path):
+    # "Why" is removed from the DOM the moment it is typed into; "notice" next to it is still filled.
+    extra = ('<label for="why">Why do you want to work here?<input id="why" type="text" aria-required="true"></label>'
+             '<label for="notice">Notice period<input id="notice" type="text" aria-required="true"></label>')
+    tail = 'document.getElementById("why").addEventListener("input",e=>e.target.remove());'
+    result, seen, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=_gh_page(extra=extra, hydrate_ms=300, tail_script=tail),
+        after=lambda page: page.evaluate('({notice: document.getElementById("notice").value, confirmed: !!document.getElementById("application_confirmation")})'))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    assert seen == {'notice': '30 days', 'confirmed': False}
+
+
+def _ashby_minimal_page(on_submit):
+    blocks = [_ashby_text('_systemfield_name', 'Full Name'), _ashby_text('_systemfield_email', 'Email', 'email'),
+              '<div class="ashby-application-form-field-entry"><label ' + _ASHBY_REQ + ' for="_systemfield_resume">Resume</label>'
+              '<input type="file" id="_systemfield_resume" required></div>']
+    return ('<div id="form" role="tabpanel">' + ''.join(blocks) + '<button>Submit Application</button></div><script>'
+            "[...document.querySelectorAll('button')].find(b => /Submit Application/.test(b.textContent)).onclick = () => {" + on_submit + "};</script>")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('confirmation', [
+    '<div class="ashby-application-form-success-container">Done</div>',
+    '<p>Your application was successfully submitted.</p>',
+    '<h2>Thank you for applying to Acme</h2>',
+    '<p>Application submitted</p>'])
+async def test_ashby_real_confirmation_markup_counts_as_submitted(monkeypatch, tmp_path, confirmation):
+    html = _ashby_minimal_page(f"document.querySelector('#form').innerHTML = {confirmation!r};")
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=html)
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+
+
+@pytest.mark.asyncio
+async def test_ashby_confirmation_wording_on_a_page_that_still_has_the_form_is_not_a_submission(monkeypatch, tmp_path):
+    # The submit button vanishes for a re-render and the description says "Thank you for applying", but the form is still
+    # there and a failure banner follows: the wording alone must not be taken for a submission.
+    on_submit = ("const b = [...document.querySelectorAll('button')].find(b => /Submit Application/.test(b.textContent)); b.remove();"
+                 "const d = document.createElement('div'); d.className = 'ashby-application-form-failure-container';"
+                 "setTimeout(() => { d.textContent = 'Your application submission was flagged as possible spam.';"
+                 "document.querySelector('#form').appendChild(d); }, 300);")
+    html = _ashby_minimal_page(on_submit).replace('<div id="form"', '<p>Thank you for applying starts with the form below.</p><div id="form"', 1)
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=html)
+    assert result.status == SubmitStatus.FAILED, (result.error,)
+    assert result.error.startswith('ats_submit_validation_failed') and 'flagged as possible spam' in result.error, (result.error,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('banner', [
+    '<div class="ashby-application-form-failure-container">Your application submission was flagged as possible spam.</div>',
+    '<div role="alert" aria-live="assertive" data-highlight="negative">Your application submission was flagged as possible spam.</div>'])
+async def test_ashby_failure_banner_after_click_is_a_validation_failure_carrying_its_text(monkeypatch, tmp_path, banner):
+    html = _ashby_minimal_page(f"document.querySelector('#form').insertAdjacentHTML('beforeend', {banner!r});")
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=html)
+    assert result.status == SubmitStatus.FAILED, (result.error,)
+    assert result.error.startswith('ats_submit_validation_failed') and 'flagged as possible spam' in result.error, (result.error,)
+
+
+@pytest.mark.parametrize('raw,expected', [
+    ('flagged as spam', 'flagged as spam'),
+    ('flagged\x07 as\x00 spam\x1b[31m\u0085', 'flagged as spam [31m'),
+    ('line one\r\nline two\t\ttabbed', 'line one line two tabbed'),
+    ('x' * 500, 'x' * 200), ('\x07\x01 ', ''), (None, '')])
+def test_banner_text_is_control_free_and_capped(raw, expected):
+    from hunt.submit.platforms import _banner_text
+    assert _banner_text(raw) == expected
+
+
+@pytest.mark.asyncio
+async def test_ashby_failure_banner_with_control_characters_is_cleaned_before_it_reaches_the_error(monkeypatch, tmp_path):
+    on_submit = ("const d = document.createElement('div'); d.className = 'ashby-application-form-failure-container';"
+                 "d.textContent = 'Flagged\\u0007 as\\u0000 spam ' + 'z'.repeat(400); document.querySelector('#form').appendChild(d);")
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=_ashby_minimal_page(on_submit))
+    assert result.status == SubmitStatus.FAILED, (result.error,)
+    prefix = 'ats_submit_validation_failed: '
+    assert result.error.startswith(prefix + 'Flagged as spam'), (result.error,)
+    assert len(result.error) <= len(prefix) + 200
+    assert not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in result.error)
+
+
+@pytest.mark.asyncio
+async def test_ashby_hidden_failure_container_is_not_a_failure(monkeypatch, tmp_path):
+    html = _ashby_minimal_page("document.querySelector('#form').innerHTML = '<div class=ashby-application-form-success-container>Done</div>';")
+    html = html.replace('<button>Submit', '<div class="ashby-application-form-failure-container" style="display:none">old error</div><button>Submit', 1)
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=html)
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [404, 410])
+@pytest.mark.parametrize('provider,url', [('ashby', _ASHBY_URL), ('greenhouse', _GH_URL)])
+async def test_unhosted_posting_status_is_reported_before_waiting_for_a_form(monkeypatch, tmp_path, provider, url, status):
+    async def route(route_):
+        await route_.fulfill(status=status, body='<html><body><div id="app"></div></body></html>', content_type='text/html'); return True
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider=provider, url=url, html='', route=route)
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_job_not_hosted', (result.error,)
+
+
+@pytest.mark.asyncio
+async def test_form_that_never_renders_is_unverified_not_a_browser_error(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_FORM_WAIT_MS', 1500)
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html='<div id="app">empty shell</div>')
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_application_form_unverified', (result.error,)
+
+
+@pytest.mark.parametrize('url,expected', [
+    ('https://mastercard.wd1.myworkdayjobs.com/en-US/CorporateCareers/job/Pune/Senior-AI-Engineer_R-294112',
+     ('mastercard.wd1.myworkdayjobs.com', 'CorporateCareers', 'R294112')),
+    ('https://mastercard.wd1.myworkdayjobs.com/CorporateCareers/job/Pune-India/Senior-AI-Engineer_R-294103-1/apply',
+     ('mastercard.wd1.myworkdayjobs.com', 'CorporateCareers', 'R294103')),
+    ('https://mastercard.wd1.myworkdayjobs.com/CorporateCareers/job/Pune/Senior-AI-Engineer_R294112',
+     ('mastercard.wd1.myworkdayjobs.com', 'CorporateCareers', 'R294112')),
+    ('https://x.wd5.myworkdayjobs.com/Site/job/Bengaluru/AI-Engineer_JR-12345-2', ('x.wd5.myworkdayjobs.com', 'Site', 'JR12345')),
+    ('https://x.wd5.myworkdayjobs.com/Site/job/Bengaluru/AI_JR12345', ('x.wd5.myworkdayjobs.com', 'Site', 'JR12345')),
+    ('https://x.wd5.myworkdayjobs.com/Site/job/Bengaluru/Senior-AI-Engineer', None),
+    ('https://x.wd5.myworkdayjobs.com/Site/job/Bengaluru/Senior-AI-Engineer_R-12', None)])
+def test_workday_requisition_ids_with_a_hyphen_bind_the_posting(url, expected):
+    from hunt.submit.platforms import WorkdaySubmitter
+    assert WorkdaySubmitter().posting_identity(url) == expected

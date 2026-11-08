@@ -1115,3 +1115,180 @@ def test_cover_strip_keeps_the_letter_when_a_drop_would_leave_a_fragment():
         assert _strip_unsupported_cover_sentences(_gate_persona(), out) == []
         assert out.cover_letter == cover
         assert _fails(_gate_persona(), out)                                       # so the gate reports it
+
+
+# --- summary / headline / bullet strips: the gate's unsupported-skill predicate, applied to prose -------------
+
+_OBS_SUMMARY = "Proven track record in scalable agent systems, observability, and retrieval-augmented generation."
+
+
+def test_summary_list_item_with_unsupported_skill_is_removed_and_grammar_fixed():
+    from hunt.apply.orchestrator import _strip_unsupported_summary
+    out = _out(summary=_OBS_SUMMARY)
+    assert any("observability" in f for f in _fails(_gate_persona(), out))      # the real failing case
+    removed = _strip_unsupported_summary(_gate_persona(), out.resume)
+    assert out.resume.summary == "Proven track record in scalable agent systems and retrieval-augmented generation."
+    assert removed == ["observability"]
+    assert _fails(_gate_persona(), out) == []                                  # strip and gate agree
+
+
+def test_summary_list_keeps_oxford_comma_with_three_or_more_items_left():
+    from hunt.apply.orchestrator import _strip_unsupported_summary
+    out = _out(summary="Experienced in agent systems, Python, observability, and FastAPI.")
+    assert _strip_unsupported_summary(_gate_persona(), out.resume) == ["observability"]
+    assert out.resume.summary == "Experienced in agent systems, Python, and FastAPI."
+    out = _out(summary="Experienced in agent systems, Kafka, observability, and Python.")
+    assert _strip_unsupported_summary(_gate_persona(), out.resume) == ["Kafka", "observability"]
+    assert out.resume.summary == "Experienced in agent systems and Python."
+    out = _out(summary="Python engineer. Strong in agent systems and Kafka. Builds LangGraph agents.")
+    _strip_unsupported_summary(_gate_persona(), out.resume)
+    assert out.resume.summary == "Python engineer. Strong in agent systems. Builds LangGraph agents."
+
+
+def test_summary_sentence_outside_a_list_is_dropped_whole_when_two_remain():
+    from hunt.apply.orchestrator import _strip_unsupported_summary
+    out = _out(summary="Python engineer. I run Kafka clusters daily. Builds LangGraph agents.")
+    removed = _strip_unsupported_summary(_gate_persona(), out.resume)
+    assert out.resume.summary == "Python engineer. Builds LangGraph agents."
+    assert removed == ["I run Kafka clusters daily."]
+    assert _fails(_gate_persona(), out) == []
+
+
+def test_summary_is_kept_when_a_drop_would_leave_fewer_than_two_sentences():
+    from hunt.apply.orchestrator import _strip_unsupported_summary
+    for summary in ("I run Kafka clusters daily.", "Python engineer. I run Kafka clusters daily."):
+        out = _out(summary=summary)
+        assert _strip_unsupported_summary(_gate_persona(), out.resume) == []
+        assert out.resume.summary == summary
+        assert _fails(_gate_persona(), out)                                     # so the gate still reports it
+    clean = _out(summary="Python engineer. Builds LangGraph agents.")
+    assert _strip_unsupported_summary(_gate_persona(), clean.resume) == []
+
+
+def test_headline_is_never_rewritten_it_is_left_to_the_gate():
+    from hunt.apply.orchestrator import _strip_unsupported_summary
+    for headline in ("AI Engineer, Kafka and Python", "Kafka | AI Engineer"):
+        out = _out(headline=headline)
+        assert _strip_unsupported_summary(_gate_persona(), out.resume) == []
+        assert out.resume.headline == headline
+        assert _fails(_gate_persona(), out)                                     # so the gate still reports it
+
+
+# Sentences whose list is not a clean noun-list tail: left unchanged (a one-sentence summary cannot be dropped
+# either), so the gate still reports them.
+_NOT_A_CLEAN_TAIL = [
+    "Deep expertise in agent systems and Kafka, with 3 years building production LLM apps.",   # trailing clause
+    "Built agent systems (LangGraph, Kafka), and Python services.",                           # parentheses
+    "Experienced in agent systems and Kafka, plus Python.",                                  # 'plus' is not an item
+    "Agent systems, Kafka, and Python; shipped to 10K students.",                            # semicolon clause
+    "Built agents, Kafka and Python.",                                                       # verb-phrase lead
+    "Experienced in agent systems, Kafka, and delivering Python services.",                  # verb-phrase item
+    "Experienced in agent systems, Kafka, and Python pipelines for large teams.",            # long item
+]
+
+
+@pytest.mark.parametrize("summary", _NOT_A_CLEAN_TAIL)
+def test_summary_list_that_is_not_a_clean_noun_tail_is_left_unchanged_and_the_gate_reports_it(summary):
+    from hunt.apply.orchestrator import _drop_list_items, _strip_unsupported_summary
+    out = _out(summary=summary)
+    assert _strip_unsupported_summary(_gate_persona(), out.resume) == []
+    assert out.resume.summary == summary
+    assert any("kafka" in f for f in _fails(_gate_persona(), out))
+    assert _drop_list_items(summary, lambda t: "Kafka" in t) == (summary, [])
+
+
+def test_thousands_comma_in_a_list_sentence_is_never_split_into_items():
+    from hunt.apply.orchestrator import _drop_list_items
+    s = "Experienced in agent systems, Kafka, and 10,000 users."
+    assert _drop_list_items(s, lambda t: "Kafka" in t) == (s, [])
+    assert _drop_list_items("Experienced in agent systems, Kafka, 1,200,000 records.",
+                            lambda t: "Kafka" in t) == ("Experienced in agent systems, Kafka, 1,200,000 records.", [])
+    # decimals and a comma NOT between digits still work
+    assert _drop_list_items("Experienced in agent systems, Kafka, and Python 3.11.",
+                            lambda t: "Kafka" in t) == ("Experienced in agent systems and Python 3.11.", ["Kafka"])
+
+
+def test_oxford_comma_follows_the_final_separator_of_a_mixed_list():
+    from hunt.apply.orchestrator import _drop_list_items
+    out, removed = _drop_list_items("Experienced in agent systems, Kafka and FastAPI, and AWS.",
+                                    lambda t: "Kafka" in t)
+    assert removed == ["Kafka"] and out == "Experienced in agent systems, FastAPI, and AWS."
+    out, removed = _drop_list_items("Experienced in agent systems, FastAPI, Kafka, and AWS.",
+                                    lambda t: "Kafka" in t)
+    assert removed == ["Kafka"] and out == "Experienced in agent systems, FastAPI, and AWS."
+
+
+def test_summary_unclean_sentence_is_dropped_whole_when_two_other_sentences_remain():
+    from hunt.apply.orchestrator import _strip_unsupported_summary
+    out = _out(summary="Python engineer. Built agents, Kafka and Python. Builds LangGraph agents.")
+    assert _strip_unsupported_summary(_gate_persona(), out.resume) == ["Built agents, Kafka and Python."]
+    assert out.resume.summary == "Python engineer. Builds LangGraph agents."
+    assert _fails(_gate_persona(), out) == []
+
+
+def test_bullet_with_unsupported_skill_is_dropped_only_when_two_bullets_remain():
+    from hunt.apply.orchestrator import _strip_unsupported_bullets
+    out = _out(bullets=["Built LangGraph agents with Python", "Deployed on Kubernetes",
+                        "Cut latency by 40% for 10K students using FastAPI at Acme Corp"])
+    assert _strip_unsupported_bullets(_gate_persona(), out.resume) == ["Deployed on Kubernetes"]
+    assert out.resume.blocks[0].bullets == ["Built LangGraph agents with Python",
+                                            "Cut latency by 40% for 10K students using FastAPI at Acme Corp"]
+    out = _out(bullets=["Built LangGraph agents with Python", "Deployed on Kubernetes"])
+    assert _strip_unsupported_bullets(_gate_persona(), out.resume) == []        # only 1 would remain
+    assert len(out.resume.blocks[0].bullets) == 2 and _fails(_gate_persona(), out)
+    only = _out(bullets=["Deployed on Kubernetes"])
+    assert _strip_unsupported_bullets(_gate_persona(), only.resume) == []
+
+
+def test_blank_bullets_do_not_count_toward_the_two_bullet_minimum():
+    from hunt.apply.orchestrator import _strip_unsupported_bullets
+    out = _out(bullets=["Built LangGraph agents with Python", "", "  ", "Deployed on Kubernetes"])
+    assert _strip_unsupported_bullets(_gate_persona(), out.resume) == []        # only 1 real bullet would remain
+    assert len(out.resume.blocks[0].bullets) == 4 and _fails(_gate_persona(), out)
+
+
+def test_bullet_strip_handles_block_body_like_the_gate():
+    from hunt.apply.orchestrator import _strip_unsupported_bullets
+    out = _out(bullets=["Built LangGraph agents with Python", "Served agents with FastAPI"])
+    out.resume.blocks[0].body = "Ran Kafka clusters"
+    assert any("kafka" in f for f in _fails(_gate_persona(), out))              # the gate scans the body
+    assert _strip_unsupported_bullets(_gate_persona(), out.resume) == ["Ran Kafka clusters"]
+    assert out.resume.blocks[0].body is None
+    assert _fails(_gate_persona(), out) == []
+    multi = _out(bullets=["Built LangGraph agents with Python"])
+    multi.resume.blocks[0].body = "Served agents with FastAPI\nRan Kafka clusters"
+    assert _strip_unsupported_bullets(_gate_persona(), multi.resume) == ["Ran Kafka clusters"]
+    assert multi.resume.blocks[0].body == "Served agents with FastAPI"
+    trailing = _out(bullets=["Built LangGraph agents with Python", "Served agents with FastAPI"])
+    trailing.resume.blocks[0].body = "Ran Kafka clusters\n"                       # trailing blank line
+    assert _strip_unsupported_bullets(_gate_persona(), trailing.resume) == ["Ran Kafka clusters"]
+    assert trailing.resume.blocks[0].body is None                                  # not a whitespace-only "\n"
+    short = _out(bullets=["Built LangGraph agents with Python"])
+    short.resume.blocks[0].body = "Ran Kafka clusters"                          # only 1 line would remain
+    assert _strip_unsupported_bullets(_gate_persona(), short.resume) == []
+    assert short.resume.blocks[0].body == "Ran Kafka clusters" and _fails(_gate_persona(), short)
+
+
+def test_core_stack_strip_runs_first_and_the_summary_strip_composes_with_it():
+    # tailor_with_critic order: _strip_unsupported_skills (Skills block + 'Core stack:' lines, with `lacks`) runs
+    # before _strip_unsupported_summary, so the summary strip only sees what the skills strip left behind.
+    from hunt.apply.orchestrator import _strip_unsupported_skills, _strip_unsupported_summary
+    out = _out(summary="Python engineer. Core stack: Python, Kafka, LangGraph. "
+                       "Proven track record in agent systems, observability, and FastAPI.")
+    assert _strip_unsupported_skills(_gate_persona(), out.resume) == ["Kafka"]
+    assert _strip_unsupported_summary(_gate_persona(), out.resume) == ["observability"]
+    assert out.resume.summary == ("Python engineer. Core stack: Python, LangGraph. "
+                                  "Proven track record in agent systems and FastAPI.")
+    assert _fails(_gate_persona(), out) == []
+
+
+@pytest.mark.asyncio
+async def test_tailor_flow_strips_unsupported_summary_skill_before_the_gate(monkeypatch):
+    from hunt.apply.models import CriticVerdict
+    out = _out(summary=_OBS_SUMMARY)
+    ok = CriticVerdict(verdict="pass", score=.9, issues=[])
+    tailor, critic, stored = await _run_flow(monkeypatch, _gate_persona(), [out], [ok], "Python LangGraph role")
+    assert tailor.await_count == 1 and critic.await_count == 1
+    assert stored["validation_issues"] == []
+    assert stored["resume"].summary == "Proven track record in scalable agent systems and retrieval-augmented generation."
+    assert stored["critic_verdict"].verdict == "pass"

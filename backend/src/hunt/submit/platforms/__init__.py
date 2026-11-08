@@ -4,8 +4,12 @@ from pathlib import Path
 import asyncio
 import re
 
+import structlog
+
 from hunt.submit.platforms.base import PlatformSubmitter, SubmitResult, take_confirmation_screenshot
 from hunt.submit.models import SubmitStatus
+
+log = structlog.get_logger(__name__)
 
 
 def hosted_ats_platform(url: str) -> str | None:
@@ -196,8 +200,9 @@ _AGE_QUESTION = re.compile(r'\b(at least|over|older than)\s+(18|eighteen)\b|\b(1
                            r'|^are you (18|eighteen) years (of age|old)\??$|\blegal (working )?age\b', re.I)
 _AGE_NEGATED = re.compile(r'\b(under|below|younger|less than)\b', re.I)
 _AUTHORIZED_QUESTION = re.compile(r'authori[sz]ed to work|right to work|eligible to work|legally (able|permitted) to work', re.I)
-_NEEDS_SPONSOR_QUESTION = re.compile(r'\b(require|need)\w*\b.{0,60}\bsponsor', re.I)
-_NEGATED_NEED = re.compile(r"\b(not|n't|never)\b.{0,15}\b(require|need)", re.I)
+# "Do you need a work visa?" / "Will you require a visa or work permit to work in <country>?" are the sponsorship question.
+_NEEDS_SPONSOR_QUESTION = re.compile(r'\b(require|need)\w*\b.{0,60}\b(sponsor|visa|work\s+permit)', re.I)
+_NEGATED_NEED = re.compile(r"(\bnot\b|n't\b|\bnever\b).{0,15}\b(require|need)", re.I)
 _WORK_STATUS = re.compile(r'authori[sz]|sponsor|visa|citizen|work permit|right to work|eligible to work|u\.?s\.? person', re.I)
 _INDIA_LOCATION = re.compile(
     r'\bindia\b|\b(bengaluru|bangalore|blr|mumbai|delhi|new delhi|ncr|noida|gurgaon|gurugram|hyderabad|pune|chennai|'
@@ -244,6 +249,7 @@ def _question_country(question: str, job_country: str | None) -> str | None:
 def _yes_no_fact(question: str, job_country: str | None) -> str | None:
     """'yes' / 'no' for questions settled by fixed facts, 'park' for a work-status question that cannot
     be answered for sure, None for a question these facts do not cover."""
+    question = question.replace('’', "'").replace('‘', "'")  # "don’t" negates exactly like "don't"
     authorized = bool(_AUTHORIZED_QUESTION.search(question))
     needs_sponsor = bool(_NEEDS_SPONSOR_QUESTION.search(question)) and not re.search(r'\bwithout\b', question, re.I)
     if authorized or needs_sponsor:
@@ -264,6 +270,8 @@ def _contact_answer(question: str, input_type: str, settings) -> str | None:
     """The configured phone/LinkedIn for a contact field, '' when that field is asked but not configured
     (or is any other link), None when the question is not a contact field."""
     q = _REQ_MARK.sub('', question).strip()
+    if _NOT_APPLICANT_PHONE.search(q) and (input_type == 'tel' or _PHONE_TAIL.search(q)):
+        return ''  # an emergency contact / referee / manager phone: never his number, never invented
     if input_type == 'tel' or _PHONE_FIELD.match(q):
         return settings.applicant_phone.strip()
     if _PHONE_ASK.search(q):
@@ -273,6 +281,51 @@ def _contact_answer(question: str, input_type: str, settings) -> str | None:
     if input_type == 'url' or _LINK_QUESTION.search(q):
         return ''
     return None
+
+
+# Phones that are not the applicant's own (emergency contact, referee, manager ...): never typed with his number.
+# The word must START a word: "Preferred phone" contains "referr" and "Apparent" contains "parent", and are his own.
+# Other people named outright (employer, recruiter, friend, next of kin ...) must match a whole word; "of/for your <person>" names one too.
+_NOT_APPLICANT_PHONE = re.compile(
+    r'(?<![a-z])(emergency|referen|referee|referr|manager|guardian|parent|supervisor|spouse|alternat|secondary)'
+    r'|(?<![a-z])(employers?|recruiters?|friends?|colleagues?|co-?workers?|team-?mates?|relatives?|kin|fathers?|mothers?|'
+    r'siblings?|brothers?|sisters?|partner|husband|wife|nominee|hr)(?![a-z])'
+    r'|(of|for)\s+(your|his|her|their)\s+(?!own|application|interview)[a-z]', re.I)
+# A label that ends in a phone word ("Emergency contact phone", "Referee mobile number"): the field itself, not a
+# question that merely mentions one.
+_PHONE_TAIL = re.compile(rf'\b({_PHONE_WORD})(\s+(number|no\.?|#))?\s*(\(.*\))?\s*:?$', re.I)
+_SUCCESS_TEXT_JS = """p => !!document.body
+    && ![...document.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea, select')]
+        .some(el => el.getClientRects().length)
+    && new RegExp(p, 'i').test(document.body.innerText)"""
+_MIN_NATIONAL_DIGITS = 10  # the shortest national number (India: 10) a dial-code-less widget may show on its own
+
+
+def _digits(value) -> str:
+    return re.sub(r'\D', '', value or '')
+
+
+def _phone_matches(actual, expected) -> bool:
+    """Digits-only phone comparison: intl-tel-input and Ashby reformat what is typed (spaces, dashes, +91). A widget with a
+    separate dial-code select (+91) shows only the national number, so the digits may also differ from the stored number
+    by a genuine country-code prefix: 1-3 digits, not starting with 0 (a trunk prefix), in front of a national number of
+    at least 10 digits. A number that merely lost a digit ('000000000' for '9000000000') never matches."""
+    a, e = _digits(actual), _digits(expected)
+    if not e or not a:
+        return False
+    if a == e:
+        return True
+    shorter, longer = sorted((a, e), key=len)
+    prefix = len(longer) - len(shorter)
+    return (len(shorter) >= _MIN_NATIONAL_DIGITS and longer.endswith(shorter) and 1 <= prefix <= 3
+            and not longer.startswith('0'))
+
+
+def _banner_text(found) -> str:
+    """A page's failure banner as it may be stored and shown: no control characters, one line, at most 200 characters."""
+    if not isinstance(found, str):
+        return ''
+    return re.sub(r'\s+', ' ', re.sub(r'[\x00-\x1f\x7f-\x9f]+', ' ', found)).strip()[:200].rstrip()
 
 
 def _fixed_option(question: str, options: list[str], job_country: str | None) -> str | None:
@@ -370,8 +423,13 @@ _CAPTCHA_PRESENT = ('input[autocomplete="one-time-code"], '
 _CHALLENGE_SHOWN = ('iframe[src*="bframe"]:visible, iframe[src*="hcaptcha.com"][src*="challenge"]:visible, '
                     'iframe[title*="challenge" i]:visible, iframe[src*="challenges.cloudflare.com"]:visible')
 # After the automated click: the form is still there and says something is required/invalid.
+# Returns false, true (a field is invalid / says it is required), or the text of a visible Ashby failure banner
+# (e.g. "flagged as possible spam"), which carries no required/invalid wording and is an error whatever it says.
 _VALIDATION_ERRORS_JS = r"""() => {
   const shown = n => n.getClientRects().length > 0;
+  const banner = [...document.querySelectorAll('.ashby-application-form-failure-container, div[role="alert"][data-highlight="negative"]')]
+    .find(n => shown(n));
+  if (banner) return String(banner.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200) || true;
   const form = document.querySelector('#form[role="tabpanel"], form');
   if (!form) return false;
   if ([...form.querySelectorAll('[aria-invalid="true"], input:invalid, textarea:invalid, select:invalid')].some(shown)) return true;
@@ -383,10 +441,11 @@ _VALIDATION_ERRORS_JS = r"""() => {
 # After a resume upload the page may re-render and wipe what was typed (autofill, parse, hydration). Poll the
 # text/email values until they have not changed for _SETTLE_QUIET_S, but never longer than _SETTLE_MAX_S.
 _SETTLE_POLL_S, _SETTLE_QUIET_S, _SETTLE_MAX_S = .5, 2.0, 6.0
-_FIELD_VALUES_JS = """el => [...el.querySelectorAll('input')].filter(i => ['text', 'email'].includes(i.type)
+_FIELD_VALUES_JS = """el => [...el.querySelectorAll('input')].filter(i => ['text', 'email', 'tel'].includes(i.type)
     && i.getClientRects().length).map(i => i.value)"""
 # The board answers a closed or unknown Greenhouse job with a redirect to the board index carrying ?error=true.
 _GOTO_TIMEOUT_MS = 30000
+_FORM_WAIT_MS = 15000
 
 
 def _closed_job_redirect(platform_name: str, hops) -> bool:
@@ -397,6 +456,7 @@ class HostedATSSubmitter(PlatformSubmitter):
     """Fill known identity fields and exact PDF; hand final submit to a human unless ATS auto-submit is on."""
     platform_name = 'hosted_ats'
     success_selector = ''
+    success_text = ''  # optional regex (case-insensitive) over the visible page text, a fallback when the markup is unknown
 
     def posting_identity(self, url):
         if hosted_ats_platform(url) != self.platform_name:
@@ -415,25 +475,39 @@ class HostedATSSubmitter(PlatformSubmitter):
         return None
 
     async def _fill_identity(self, page, form, identity, *, email, name, mode):
-        """Fill the name/e-mail/legal-name fields; returns a failure reason or None.
+        """Fill the name/e-mail/legal-name/phone fields; returns a failure reason or None.
 
         mode 'initial' always types the value; 'refill' retypes only a field that no longer holds it (the page
         re-rendered after the resume upload); 'strict' fails instead of retyping, as the last look before the
         automated click."""
+        from hunt.config import get_settings
         parts = name.split()
+        phone = get_settings().applicant_phone.strip()  # his own number only; unset = the field stays empty (never invented)
         fields = await form.locator('input:visible').all()
         for field in fields:
             if self.posting_identity(page.url) != identity:
                 return 'ats_redirect_unsupported'
             metadata = await field.evaluate("""el => ({type:el.type, name:el.name, id:el.id,
-                label:[...(el.labels||[])].map(x=>x.textContent).join(' '), aria:el.getAttribute('aria-label')||''})""", timeout=5000)
-            if metadata['type'] not in ('text', 'email'):
+                label:[...(el.labels||[])].map(x=>x.textContent).join(' '), aria:el.getAttribute('aria-label')||'',
+                required: !!el.required || el.getAttribute('aria-required')==='true'
+                    || [...(el.labels||[])].some(x=>/_required_/.test(x.className||''))})""", timeout=5000)
+            if metadata['type'] not in ('text', 'email', 'tel'):
                 continue
-            label = re.sub(r'\s+', ' ', _REQ_MARK.sub('', ' '.join((metadata['label'], metadata['aria'])))).strip().lower()
+            raw_label = ' '.join((metadata['label'], metadata['aria']))
+            label = re.sub(r'\s+', ' ', _REQ_MARK.sub('', raw_label)).strip().lower()
+            required = bool(metadata.get('required')) or bool(_REQ_MARK.search(raw_label))
             key = (metadata['name'] or metadata['id']).lower()
             first, last = _FIRST_NAME_LABEL.match(label), _LAST_NAME_LABEL.match(label)
             value = None
-            if label in ('email', 'email address') or key in ('email', 'email_address', '_systemfield_email'):
+            is_phone = False
+            if metadata['type'] in ('text', 'tel') and (
+                    metadata['type'] == 'tel' or key == '_systemfield_phone' or _PHONE_FIELD.match(label)
+                    or _PHONE_FIELD.match(re.sub(r'[_-]+', ' ', key).strip())):
+                if _NOT_APPLICANT_PHONE.search(f'{label} {key}'):
+                    continue  # an emergency contact / referee / manager phone is somebody else's number
+                is_phone = True
+                value = phone or None
+            elif label in ('email', 'email address') or key in ('email', 'email_address', '_systemfield_email'):
                 value = str(email)
             elif label in ('full name', 'name') or key in ('name', 'full_name', '_systemfield_name'):
                 value = name
@@ -444,19 +518,40 @@ class HostedATSSubmitter(PlatformSubmitter):
                 legal = last and last.group(1)
                 value = parts[-1] if legal and len(parts) > 1 else name.split(maxsplit=1)[1] if len(parts) > 1 else None
             if value:
+                # Widgets (intl-tel-input, Ashby) reformat a phone as it is typed: compare its digits only.
+                same = (lambda a: _phone_matches(a, value)) if is_phone else (lambda a: a == value)
                 if await field.is_disabled(timeout=5000) or await field.get_attribute('readonly', timeout=5000) is not None:
-                    if await field.input_value(timeout=5000) != value:
+                    if not same(await field.input_value(timeout=5000)):
                         return 'ats_prefilled_identity_mismatch'
                     continue
-                if mode != 'initial' and await field.input_value(timeout=5000) == value:
+                if mode != 'initial' and same(await field.input_value(timeout=5000)):
                     continue
+                # An optional phone the widget rejects or reverts is emptied and skipped; a required one fails the run.
+                optional_phone = is_phone and not required
                 if mode == 'strict':
+                    if optional_phone and await self._clear_optional_phone(field, 'reverted_after_fill'):
+                        continue
                     return 'ats_values_reverted_after_fill'
                 await field.fill(value, timeout=5000)
                 await field.blur(timeout=5000)
-                if await field.input_value(timeout=5000) != value:
+                if not same(await field.input_value(timeout=5000)):
+                    if optional_phone and await self._clear_optional_phone(field, 'readback_failed'):
+                        continue
                     return 'ats_field_readback_failed'
         return None
+
+    async def _clear_optional_phone(self, field, why: str) -> bool:
+        """Empty an optional phone box the widget would not keep our number in, so no wrong or half-typed number is
+        sent. True only when the box is really empty afterwards (a widget that refills it leaves the failure standing)."""
+        try:
+            await field.fill('', timeout=5000)
+            await field.blur(timeout=5000)
+            cleared = not _digits(await field.input_value(timeout=5000))
+        except Exception:
+            cleared = False
+        if cleared:
+            log.warning('ats_optional_phone_skipped', reason=why, platform=self.platform_name)
+        return cleared
 
     async def _wait_form_settled(self, form) -> None:
         """Wait until the form's text/email values stop changing (bounded), so a late wipe is seen by the refill."""
@@ -487,85 +582,131 @@ class HostedATSSubmitter(PlatformSubmitter):
         await form.page.keyboard.press('Escape')
         return [o for o in listed if o]
 
-    async def _answer_required(self, form, *, job, artifact, persona) -> bool:
-        """Answer every required empty question, or fill nothing and return False (the job parks).
+    async def _answer_required(self, form, *, job, artifact, persona, blockers: list | None = None) -> bool:
+        """Answer every required empty question it can; True only when nothing was left unanswered.
 
         Fixed facts first (contact fields from settings, outward quotes, age/authorisation/sponsorship);
-        then the LLM for open text and for choosing among listed options. Links, secrets, comboboxes and
-        anything the LLM is unsure about park the form."""
+        then the LLM for open text and for choosing among listed options. A question it must not answer
+        (links, secrets, personal data, EEO, unknown facts, an unsure LLM) or a control that will not take its
+        answer is a blocker: it is logged (`ats_park`), appended to `blockers` as {question, kind, reason}, and
+        left empty while every other question is still answered. `_READY_JS` stays the gate before any click."""
         from hunt.config import get_settings
         from hunt.submit import screening_qa
+        found: list[dict] = []
+
+        def park(q, reason):
+            item = {'question': (q or {}).get('question') or '', 'kind': (q or {}).get('kind') or '', 'reason': reason}
+            found.append(item)
+            log.warning('ats_park', **item)
+
+        def finish() -> bool:
+            if blockers is not None:
+                blockers.extend(found)
+            return not found
+
         questions = await _eval_retry(form, _REQUIRED_QUESTIONS_JS)
         if not questions:
-            return False
-        try:  # a react-select lists its options only once opened
-            for i, q in enumerate(questions):
-                if q['kind'] == 'combobox' and q['question']:
+            park(None, 'no required question could be collected (a control type HUNT cannot see)')
+            return finish()
+        parked: set[int] = set()
+        for i, q in enumerate(questions):  # a react-select lists its options only once opened
+            if q['kind'] == 'combobox' and q['question']:
+                try:
                     q['options'] = await self._combobox_options(form, form.locator(f'[data-hunt-q="{i}"]'))
-        except Exception:
-            return False
+                except Exception as exc:
+                    parked.add(i)
+                    park(q, f'could not open the dropdown: {type(exc).__name__}')
+                    try:
+                        await form.page.keyboard.press('Escape')
+                    except Exception:
+                        pass
         settings = get_settings()
         job_country = _job_country(job.location)
         answers: dict[int, str] = {}
         open_text, open_choice = [], []
         for i, q in enumerate(questions):
+            if i in parked:
+                continue
             text, kind = q['question'], q['kind']
-            if not text or kind == 'unsupported' or _PARK_QUESTION.search(text) or _ACADEMIC_FACT.search(text):
-                return False
+            if not text or kind == 'unsupported':
+                park(q, 'a control HUNT cannot fill' if text else 'the question has no readable label')
+                continue
+            if _PARK_QUESTION.search(text) or _ACADEMIC_FACT.search(text):
+                park(q, 'personal data or a fact only a record can settle')
+                continue
             if kind == 'text' and _EEO_QUESTION.search(text):
-                return False  # a demographic is never typed for him, and never left to the LLM
+                park(q, 'demographic (EEO) question')  # never typed for him, and never left to the LLM
+                continue
             if kind == 'autocomplete':  # Ashby location: his own city from the persona, never a guess
-                if not _LOCATION_QUESTION.search(text) or not (getattr(persona, 'location', None) or '').strip():
-                    return False
-                answers[i] = persona.location.strip()
+                if not _LOCATION_QUESTION.search(text):
+                    park(q, 'autocomplete that is not a location')
+                elif not (getattr(persona, 'location', None) or '').strip():
+                    park(q, 'no location in the persona')
+                else:
+                    answers[i] = persona.location.strip()
             elif kind == 'checkbox':
                 if not _CONSENT_QUESTION.search(text) or _FACT_CLAIM.search(text):
-                    return False
-                answers[i] = 'checked'
+                    park(q, 'checkbox that is not a plain acknowledgement')
+                else:
+                    answers[i] = 'checked'
             elif kind == 'text':
                 value = _contact_answer(text, q['type'], settings)
                 if value is None:
                     fact = _yes_no_fact(text, job_country)
                     if fact == 'park':
-                        return False
+                        park(q, 'work-status question that fixed facts cannot settle')
+                        continue
                     value = fact.capitalize() if fact else next(
                         (v for pattern, v in _FIXED_ANSWERS if pattern.search(text)), None)
                     if value is None:
                         open_text.append(i)
                         continue
                 if not value:
-                    return False
+                    park(q, 'contact or link field with no configured value')
+                    continue
                 answers[i] = value
             else:  # radio / yesno / select / combobox
                 if not q['options']:
-                    return False
+                    park(q, 'no listed options to choose from')
+                    continue
                 option = _fixed_option(text, q['options'], job_country)
                 if option == 'park':
-                    return False
-                if option:
+                    park(q, 'work-status or demographic question that fixed facts cannot settle')
+                elif option:
                     answers[i] = option
                 else:
                     open_choice.append(i)
         common = dict(persona=persona, resume=artifact.resume, jd_title=job.title, jd_company=job.company,
                       jd_description=job.description)
+        if found:
+            # Every blocker so far (unsupported control, personal data, EEO, link, unknown fact, work status, a dropdown that
+            # would not open) is one no LLM answer can resolve: the form is parked whatever it says, so spend no quota on it.
+            # The deterministic answers (phone, fixed facts) are still filled below for the reviewer.
+            for i in open_text + open_choice:
+                park(questions[i], 'not asked: another required question already needs review')
+            open_text, open_choice = [], []
         if open_text:
             generated = await screening_qa.answer_questions(**common, questions=[questions[i]['question'] for i in open_text])
             for i in open_text:
                 value = (generated.get(questions[i]['question']) or '').strip()
                 if not value or value == screening_qa._CANNED_FALLBACK or _EVASIVE_ANSWER.search(value):
-                    return False
-                answers[i] = value
+                    park(questions[i], 'the LLM had no confident answer')
+                else:
+                    answers[i] = value
         if open_choice:
             picked = await screening_qa.choose_options(**common, candidate_facts=_candidate_facts(persona, job),
                 questions=[(questions[i]['question'], questions[i]['options']) for i in open_choice])
             for i in open_choice:
                 value = picked.get(questions[i]['question'])
                 if not value or value not in questions[i]['options']:
-                    return False
-                answers[i] = value
-        try:
-            for i, q in enumerate(questions):
-                node, value = form.locator(f'[data-hunt-q="{i}"]'), answers[i]
+                    park(questions[i], 'the LLM was unsure which option to choose')
+                else:
+                    answers[i] = value
+        for i, q in enumerate(questions):
+            if i not in answers:
+                continue
+            node, value = form.locator(f'[data-hunt-q="{i}"]'), answers[i]
+            try:
                 if q['kind'] == 'text':
                     await node.fill(value, timeout=5000)
                     ok = (await node.input_value(timeout=5000)).strip() == value
@@ -584,7 +725,8 @@ class HostedATSSubmitter(PlatformSubmitter):
                     listed = [t.lower() for t in await options.all_text_contents()]
                     pick = next((n for n, t in enumerate(listed) if place in t), None)
                     if pick is None:  # no suggestion in his own state/country: park rather than take the first one
-                        return False
+                        park(q, 'no suggestion in his own state or country')
+                        continue
                     await options.nth(pick).click(timeout=5000)
                     ok = bool((await node.input_value(timeout=5000)).strip())
                 elif q['kind'] == 'select':
@@ -607,10 +749,14 @@ class HostedATSSubmitter(PlatformSubmitter):
                         await radio.check(timeout=5000)
                     ok = await radio.is_checked(timeout=5000)
                 if not ok:
-                    return False
-        except Exception:  # a control that would not take the answer parks the job, never crashes it
-            return False
-        return True
+                    park(q, 'the control did not keep the answer')
+            except Exception as exc:  # a control that would not take the answer blocks only itself, never crashes the run
+                park(q, f'filling failed: {type(exc).__name__}')
+                try:
+                    await form.page.keyboard.press('Escape')  # an open dropdown would swallow the next control's clicks
+                except Exception:
+                    pass
+        return finish()
 
     async def submit(self, *, user_id, job, artifact, page):
         from hunt.auth.models import User
@@ -665,11 +811,18 @@ class HostedATSSubmitter(PlatformSubmitter):
                 if _closed_job_redirect(self.platform_name, hops):
                     return failure('ats_job_closed')
                 return failure('ats_redirect_unsupported')
+            # A redirect to another page (or Greenhouse's ?error=true) was classified above; a 404/410 on the posting's own URL is final.
+            if response is not None and response.status in (404, 410):
+                return failure('ats_job_not_hosted')  # e.g. Cursor on Ashby: listed in the API, but no hosted application page
             if await page.locator(_CAPTCHA_PRESENT).count():
                 return SubmitResult(status=SubmitStatus.CAPTCHA, platform=self.platform_name, error='ats_captcha_or_otp_requires_human')
             root_selector = '#form[role="tabpanel"]:visible, form:visible' if self.platform_name == 'ashby' else 'form:visible'
             form = page.locator(root_selector)
-            await form.first.wait_for(state='visible',timeout=15000)
+            from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+            try:
+                await form.first.wait_for(state='visible', timeout=_FORM_WAIT_MS)
+            except PlaywrightTimeoutError:
+                return failure('ats_application_form_unverified')
             if await form.count() != 1:
                 return failure('ats_application_form_unverified')
             form = form.first
@@ -768,18 +921,24 @@ class HostedATSSubmitter(PlatformSubmitter):
             from hunt.submit.models import SubmitMode
             from hunt.submit.platforms._shared import current_submit_mode
             auto = get_settings().ats_auto_submit and current_submit_mode() == SubmitMode.AUTO_SUBMIT
-            if auto and not ready and await self._answer_required(form, job=job, artifact=artifact, persona=persona):
+            blockers: list[dict] = []
+            if auto and not ready and await self._answer_required(form, job=job, artifact=artifact, persona=persona, blockers=blockers):
                 ready = await _eval_retry(form, _READY_JS) and await terminal.is_enabled(timeout=5000)
+            if auto and not ready:
+                log.warning('ats_manual_review', platform=self.platform_name, job_id=str(job.id), url=page.url,
+                            blockers=[f"{b['question'] or '?'} [{b['kind']}]: {b['reason']}" for b in blockers])
             seconds = get_settings().submit_handoff_seconds
             try:
                 await asyncio.wait_for(event_bus.emit(user_id=user_id,
                     kind='submit_ready' if ready else 'submit_manual_review', agent='submitter',
                     summary=f'{job.company}: review application' if ready else f'{job.company}: required fields need your input',
-                    payload={'job_id':str(job.id),'platform':self.platform_name,'form_url':page.url,'handoff_seconds':seconds}),timeout=2)
+                    payload={'job_id':str(job.id),'platform':self.platform_name,'form_url':page.url,'handoff_seconds':seconds,
+                             **({'blockers': blockers} if blockers and not ready else {})}),timeout=2)
             except Exception:
                 pass
             # Automated final click only with ATS_AUTO_SUBMIT and SUBMIT_MODE=auto_submit; otherwise a human clicks.
             outcome = 'timeout'
+            validation_text = ''  # a visible failure banner's own words (Ashby: "flagged as possible spam")
             clicked = False
             if auto and ready:
                 if self.posting_identity(page.url) != identity:
@@ -803,15 +962,21 @@ class HostedATSSubmitter(PlatformSubmitter):
                             ticks += 1
                             try:
                                 success = await page.locator(self.success_selector).evaluate_all('els => els.some(el => el.getClientRects().length)')
+                                if not success and self.success_text:  # a confirmation page whose markup we do not know: its wording
+                                    # Only once the form itself is gone: a description saying "thank you for applying" above a form that is
+                                    # still on screen (a re-render that hides the submit button) is not a confirmation.
+                                    success = await page.evaluate(_SUCCESS_TEXT_JS, self.success_text)
                                 if human_submitted and success and not await terminal.count():
                                     outcome = 'success' if self.posting_identity(page.url) == identity else 'unknown_redirect'
                                     break
                                 if clicked and ticks % 3 == 0 and await page.locator(_CHALLENGE_SHOWN).count():
                                     outcome = 'captcha'  # a challenge opened over the form: only a person can solve it
                                     break
-                                if clicked and ticks % 10 == 0 and await page.evaluate(_VALIDATION_ERRORS_JS):
-                                    outcome = 'validation'
-                                    break
+                                if clicked and ticks % 10 == 0:
+                                    found = await page.evaluate(_VALIDATION_ERRORS_JS)
+                                    if found:
+                                        outcome, validation_text = 'validation', _banner_text(found)
+                                        break
                             except PlaywrightError as exc:
                                 if 'Execution context was destroyed, most likely because of a navigation' not in str(exc):
                                     raise
@@ -822,7 +987,9 @@ class HostedATSSubmitter(PlatformSubmitter):
                     pass
             if clicked and outcome == 'timeout':
                 try:
-                    outcome = 'validation' if await page.evaluate(_VALIDATION_ERRORS_JS) else outcome
+                    found = await page.evaluate(_VALIDATION_ERRORS_JS)
+                    if found:
+                        outcome, validation_text = 'validation', _banner_text(found)
                 except Exception:
                     pass
             screenshot = await take_confirmation_screenshot(page,user_id=user_id,job_id=str(job.id),platform=self.platform_name)
@@ -833,7 +1000,9 @@ class HostedATSSubmitter(PlatformSubmitter):
                 SubmitStatus.READY_FOR_SUBMIT if ready and not auto else SubmitStatus.FAILED,
                 platform=self.platform_name, confirmation_url=page.url,
                 confirmation_screenshot_path=str(screenshot),
-                error=None if outcome=='success' else 'ats_submit_validation_failed' if outcome=='validation'
+                error=None if outcome=='success' else (
+                        f'ats_submit_validation_failed: {validation_text}' if validation_text else 'ats_submit_validation_failed')
+                    if outcome=='validation'
                     else 'ats_auto_submit_unconfirmed' if ready and auto
                     else 'ats_handoff_timeout' if ready else 'ats_required_fields_need_review')
         except Exception as exc:
@@ -858,7 +1027,9 @@ class LeverSubmitter(HostedATSSubmitter):
 
 class AshbySubmitter(HostedATSSubmitter):
     platform_name = 'ashby'
-    success_selector = '[data-testid="application-success"], .ashby-application-form-success'
+    success_selector = ('[data-testid="application-success"], .ashby-application-form-success, '
+                        '.ashby-application-form-success-container')
+    success_text = r'application (was )?(successfully )?submitted|thank you for applying'
 
 
 class WorkdaySubmitter(PlatformSubmitter):
@@ -890,10 +1061,12 @@ class WorkdaySubmitter(PlatformSubmitter):
             job_parts = job_parts[:-1]
         if len(job_parts) < 2:
             return None
-        match = re.search(r'(?:^|_)([A-Za-z]{1,8}[0-9]{4,})(?:-[0-9]+)?$', job_parts[-1])
+        # R294112, JR-12345, Senior-AI-Engineer_R-294103-1 (a trailing -N is the posting's variant, not part of the id).
+        match = re.search(r'(?:^|_)((?:[A-Za-z]{1,8}-[0-9]{4,})|(?:[A-Za-z]{1,8}[0-9]{4,}))(?:-[0-9]+)?$', job_parts[-1])
         if not match:
             return None
-        return (parsed.hostname, parts[0], match.group(1).upper())
+        # The hyphen is cosmetic: R-294112 and R294112 are the same requisition.
+        return (parsed.hostname, parts[0], match.group(1).replace('-', '').upper())
 
     async def _step(self, page):
         markers = page.locator('[data-automation-id="progressBarActiveStep"]:visible, '

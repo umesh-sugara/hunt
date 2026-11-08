@@ -257,6 +257,11 @@ class T1EasyApplyFlow(PlatformSubmitter):
                         jd_description=job.description,
                         questions=questions,
                     )
+                    # answer_questions maps a question it could not answer to None: never type a blank or canned answer.
+                    from hunt.submit.screening_qa import _CANNED_FALLBACK
+                    if any(not screening_answers.get(q) or screening_answers[q] == _CANNED_FALLBACK for q in questions):
+                        return SubmitResult(status=SubmitStatus.FAILED, platform=self.platform_name, error="screening_answer_requires_review")
+                    screening_answers = {q: screening_answers[q] for q in questions}
                     await self._fill_answers(page, screening_answers)
 
         mode = current_submit_mode()
