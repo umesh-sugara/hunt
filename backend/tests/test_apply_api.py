@@ -593,9 +593,94 @@ def test_unsupported_senior_is_stripped_before_the_gate():
     kept = _out(headline="Senior AI Engineer")
     _strip_unsupported_seniority(_gate_persona().model_copy(update={"headline": "Senior AI Engineer"}), kept.resume)
     assert kept.resume.headline == "Senior AI Engineer"
-    lead = _out(headline="Lead AI Engineer")
-    _strip_unsupported_seniority(_gate_persona(), lead.resume)
-    assert lead.resume.headline == "Lead AI Engineer"   # other words still go to the gate
+    arch = _out(headline="Architect AI Engineer")
+    _strip_unsupported_seniority(_gate_persona(), arch.resume)
+    assert arch.resume.headline == "Architect AI Engineer"   # other words still go to the gate
+
+
+def test_unsupported_lead_is_stripped_from_headline_and_summary():
+    # qwen3 writes 'Lead AI Engineer'; the gate flags 'lead' (not in any real title), so every attempt failed.
+    from hunt.apply.orchestrator import _strip_unsupported_seniority
+    out = _out(headline="Lead AI Engineer", summary="A Lead AI engineer building agents. Staff Python developer.")
+    _strip_unsupported_seniority(_gate_persona(), out.resume)
+    assert out.resume.headline == "AI Engineer"
+    assert out.resume.summary == "An AI engineer building agents. Python developer."
+    assert not any("seniority" in f for f in _fails(_gate_persona(), out))
+    kept = _out(headline="Lead AI Engineer")
+    _strip_unsupported_seniority(_gate_persona().model_copy(update={"headline": "Lead AI Engineer"}), kept.resume)
+    assert kept.resume.headline == "Lead AI Engineer"
+    other = _out(headline="Principal AI Engineer")
+    _strip_unsupported_seniority(_gate_persona().model_copy(update={"headline": "Lead AI Engineer"}), other.resume)
+    assert other.resume.headline == "AI Engineer"   # a persona 'lead' never excuses 'principal'
+
+
+@pytest.mark.parametrize("text", [
+    "Led a team of 5 engineers.", "Leading the agent platform.", "Lead the migration to LangGraph.",
+    "Senior/Lead AI Engineer", "Team of engineers; staff of ten.",
+])
+def test_lead_strip_leaves_verbs_and_glued_forms(text):
+    from hunt.apply.orchestrator import _strip_unsupported_seniority
+    out = _out(summary=text)
+    _strip_unsupported_seniority(_gate_persona(), out.resume)
+    assert out.resume.summary == text
+
+
+def test_experience_bullets_are_never_touched_by_the_seniority_strip():
+    from hunt.apply.orchestrator import _strip_unsupported_seniority
+    out = _out(bullets=["Led a team of 5 on LangGraph agents", "Worked as Lead AI Engineer"])
+    _strip_unsupported_seniority(_gate_persona(), out.resume)
+    assert out.resume.blocks[0].bullets == ["Led a team of 5 on LangGraph agents", "Worked as Lead AI Engineer"]
+
+
+def _skills_out(skills=None, core=None, bullets=None, summary="Python and LangGraph engineer."):
+    from hunt.apply.models import ResumeBlock
+    out = _out(summary=summary, bullets=bullets)
+    skill_bullets = ([f"Core stack: {core}"] if core else []) + (skills or [])
+    out.resume.blocks = [ResumeBlock(heading="Skills", bullets=skill_bullets), *out.resume.blocks]
+    return out
+
+
+def test_unsupported_skills_are_stripped_from_skills_and_core_stack():
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _skills_out(core="Python, observability, LangGraph, Java",
+                      skills=["Languages: Python, Java, FastAPI", "Observability, Kafka", "Frameworks: Kubernetes"])
+    assert any("skill" in f for f in _fails(_gate_persona(), out))
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert out.resume.blocks[0].bullets == ["Core stack: Python, LangGraph", "Languages: Python, FastAPI"]
+    assert not any("skill" in f for f in _fails(_gate_persona(), out))
+
+
+def test_strip_unsupported_skills_handles_body_summary_core_and_and():
+    from hunt.apply.models import ResumeBlock
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _out(summary="Builds agents. Core stack: Python, Kafka and LangGraph. Ships fast.")
+    out.resume.blocks = [ResumeBlock(heading="Skills", body="Python, Java, Cloud (FastAPI, LangGraph)"),
+                         ResumeBlock(heading="Experience", bullets=["Built LangGraph agents with Python"])]
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert out.resume.summary == "Builds agents. Core stack: Python and LangGraph. Ships fast."
+    assert out.resume.blocks[0].body == "Python, Cloud (FastAPI, LangGraph)"
+    gone = _out(summary="Builds agents. Core stack: Java. Ships fast.")
+    _strip_unsupported_skills(_gate_persona(), gone.resume)
+    assert gone.resume.summary == "Builds agents. Ships fast."
+
+
+def test_supported_skills_stay_untouched():
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _skills_out(core="Python, LangGraph, FastAPI", skills=["Languages: Python", "Agents; Prompt design"])
+    before = [list(b.bullets) for b in out.resume.blocks]
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert [list(b.bullets) for b in out.resume.blocks] == before
+
+
+def test_skills_strip_never_rewrites_experience_or_prose_skill_lines():
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _skills_out(core="Python", skills=["Deployed models on Kubernetes, Docker and Kafka at scale"],
+                      bullets=["Deployed on Kubernetes with Kafka, Java"])
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert out.resume.blocks[1].bullets == ["Deployed on Kubernetes with Kafka, Java"]
+    assert out.resume.blocks[0].bullets[1] == "Deployed models on Kubernetes, Docker and Kafka at scale"
+    fails = " ".join(_fails(_gate_persona(), out)).lower()
+    assert "kubernetes" in fails and "kafka" in fails and "java" in fails   # the gate still catches them
 
 
 def test_core_stack_block_folds_into_skills():
@@ -637,3 +722,164 @@ def test_senior_strip_keeps_text_well_formed(text, expected):
     out = _out(summary=text)
     _strip_unsupported_seniority(_gate_persona(), out.resume)
     assert out.resume.summary == expected
+
+
+# --- seniority strip is limited to the candidate's OWN title adjective (2026-11-08) ---
+
+@pytest.mark.parametrize("text", [
+    "Built a lead scoring model.", "Tech Lead Python Developer", "Team Lead AI Engineer", "Technical Lead ML Engineer",
+    "Worked with the lead engineer.", "Built lead generation tooling with the lead gen analyst.",
+    "Cut lead time for the data engineer.", "Applied principal component analysis as a data scientist.",
+    "Ran a staff augmentation programme with a staff developer.", "Mentored the principal engineer.",
+    "Lead scoring engineer building models.", "Lead generation specialist.", "Lead gen analyst.",
+    "Lead time analyst.", "Principal component analyst.", "Staff augmentation consultant.",
+])
+def test_non_title_lead_principal_staff_phrases_stay_untouched(text):
+    from hunt.apply.orchestrator import _strip_unsupported_seniority
+    for field in ("summary", "headline"):
+        out = _out()
+        setattr(out.resume, field, text)
+        _strip_unsupported_seniority(_gate_persona(), out.resume)
+        assert getattr(out.resume, field) == text
+
+
+def test_rank_strip_applies_only_at_title_position():
+    from hunt.apply.orchestrator import _strip_unsupported_seniority
+    out = _out(headline="Lead AI Engineer", summary="Lead AI Engineer with 4 years of Python. Built a lead scoring model.")
+    _strip_unsupported_seniority(_gate_persona(), out.resume)
+    assert out.resume.headline == "AI Engineer"
+    assert out.resume.summary == "AI Engineer with 4 years of Python. Built a lead scoring model."
+    sentence = _out(summary="A lead ML engineer who ships agents. Worked with the lead engineer. Principal Data Scientist.")
+    _strip_unsupported_seniority(_gate_persona(), sentence.resume)
+    assert sentence.resume.summary == "An ML engineer who ships agents. Worked with the lead engineer. Data Scientist."
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Lead Gen AI Engineer", "Gen AI Engineer"),
+    ("Lead AI/ML Engineer", "AI/ML Engineer"),
+    ("Lead C++ Developer", "C++ Developer"),
+    ("Principal Data Scientist", "Data Scientist"),
+    ("Staff Backend Software Engineer", "Backend Software Engineer"),
+    ("Lead the engineer team.", "Lead the engineer team."),
+    ("Lead data analyst training for new hires.", "Lead data analyst training for new hires."),
+    ("Principal data scientist.", "Principal data scientist."),
+    ("Lead Gen analyst", "Gen analyst"),
+    ("Lead gen analyst", "Lead gen analyst"),
+])
+def test_rank_strip_requires_title_case_words_before_the_role_noun(text, expected):
+    from hunt.apply.orchestrator import _strip_unsupported_seniority
+    for field in ("summary", "headline"):
+        out = _out()
+        setattr(out.resume, field, text)
+        _strip_unsupported_seniority(_gate_persona(), out.resume)
+        assert getattr(out.resume, field) == expected
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("A lead UI engineer", "A UI engineer"),
+    ("A lead UX designer", "A UX designer"),
+    ("A lead US Cloud developer", "A US Cloud developer"),
+    ("A lead ML engineer", "An ML engineer"),
+    ("A lead LLM engineer", "An LLM engineer"),
+    ("A lead SRE engineer", "An SRE engineer"),
+    ("A lead MLOps engineer", "An MLOps engineer"),
+    ("A lead NLP engineer", "An NLP engineer"),
+    ("A lead R&D engineer", "An R&D engineer"),
+    ("A lead AI engineer", "An AI engineer"),
+    ("An lead Data engineer", "A Data engineer"),
+    ("A lead Embedded engineer", "An Embedded engineer"),
+    ("A lead Python Developer", "A Python Developer"),
+    ("A Lead European Software Engineer", "A European Software Engineer"),
+    ("An lead European Data Engineer", "A European Data Engineer"),
+])
+def test_article_after_rank_strip(text, expected):
+    from hunt.apply.orchestrator import _strip_unsupported_seniority
+    out = _out()
+    out.resume.summary = text
+    _strip_unsupported_seniority(_gate_persona(), out.resume)
+    assert out.resume.summary == expected
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("a UI", "a"), ("a use", "a"), ("an umbrella", "an"), ("a unit", "a"),
+    ("a European", "a"), ("an Euro", "a"), ("an engineer", "an"),
+])
+def test_article_helper(text, expected):
+    from hunt.apply.orchestrator import _article_for
+    assert _article_for(text.split(" ", 1)[1]) == expected
+
+
+def test_skills_strip_splits_slash_but_keeps_known_tokens():
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _skills_out(skills=["Languages: Python/Java", "Practices: TCP/IP, A/B testing", "Tools: CI/CD"])
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert out.resume.blocks[0].bullets[0] == "Languages: Python"
+    assert out.resume.blocks[0].bullets[1] == "Practices: TCP/IP, A/B testing"   # known slash tokens stay whole
+    assert out.resume.blocks[0].bullets[2:] == []                                # CI/CD is one unsupported item
+
+
+def test_skills_label_with_slash_is_a_label_and_values_are_kept():
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _skills_out(skills=["CI/CD: Python, FastAPI", "Frontend/Backend: React, Python", "Languages: Python"])
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert out.resume.blocks[0].bullets == ["Python, FastAPI", "Frontend/Backend: Python", "Languages: Python"]
+
+
+def test_skills_strip_filters_inside_parentheses():
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _skills_out(skills=["Cloud (FastAPI, Kafka)", "Cloud (Kafka)", "Cloud (FastAPI, LangGraph, Python)"])
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert out.resume.blocks[0].bullets == ["Cloud (FastAPI)", "Cloud", "Cloud (FastAPI, LangGraph, Python)"]
+    assert not any("skill" in f for f in _fails(_gate_persona(), out))
+    bad_outer = _skills_out(skills=["Kubernetes (Python)"])
+    _strip_unsupported_skills(_gate_persona(), bad_outer.resume)
+    assert bad_outer.resume.blocks[0].bullets == []
+
+
+def test_unsupported_label_is_dropped_and_the_kept_items_stay_as_a_bare_list():
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _skills_out(skills=["Observability: LangGraph, Python", "Observability: Kafka"])
+    assert any("skill" in f for f in _fails(_gate_persona(), out))
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert out.resume.blocks[0].bullets == ["LangGraph, Python"]
+    assert not any("skill" in f for f in _fails(_gate_persona(), out))
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("Kafka: 8 years, Python: 3 years", ["Python: 3 years"]),     # inline 'Skill: qualifier': the whole segment goes
+    ("Python: 3 years, Kafka: 8 years", ["Python: 3 years"]),
+    ("Kafka: 8 years", []),                                        # qualifier-only value: drop the bullet
+    ("Kafka: expert", []),
+    ("Led Kafka migration: saved 40% cost", []),
+    ("Observability: LangGraph, Python", ["LangGraph, Python"]),   # every kept item is a recognised skill: kept
+    ("Observability: 5 years, Python", []),                        # digit-led kept item: drop the bullet
+    ("Observability: Python, advanced", []),                       # qualifier-only kept item: drop the bullet
+])
+def test_flagged_label_keeps_values_only_when_every_item_is_a_skill(line, expected):
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _skills_out(skills=[line])
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert out.resume.blocks[0].bullets == expected
+
+
+def test_every_core_stack_line_is_cleaned():
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _skills_out(core="Python, Java", skills=["Core stack: Kafka, LangGraph"],
+                      summary="Core stack: Java, Python. Builds agents. CORE STACK: LangGraph, Kafka. Ships fast.")
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert out.resume.summary == "Core stack: Python. Builds agents. CORE STACK: LangGraph. Ships fast."
+    assert out.resume.blocks[0].bullets == ["Core stack: Python", "Core stack: LangGraph"]
+    assert not any("skill" in f for f in _fails(_gate_persona(), out))
+    gone = _out(summary="Core stack: Java. Builds agents. Core stack: Kafka. Ships fast.")
+    _strip_unsupported_skills(_gate_persona(), gone.resume)
+    assert gone.resume.summary == "Builds agents. Ships fast."
+
+
+def test_core_stack_inside_parentheses_ends_at_the_closing_paren():
+    from hunt.apply.orchestrator import _strip_unsupported_skills
+    out = _out(summary="Builds agents (core stack: Python, Java) daily.")
+    _strip_unsupported_skills(_gate_persona(), out.resume)
+    assert out.resume.summary == "Builds agents (core stack: Python) daily."
+    gone = _out(summary="Builds agents (core stack: Java) daily.")
+    _strip_unsupported_skills(_gate_persona(), gone.resume)
+    assert gone.resume.summary == "Builds agents daily."

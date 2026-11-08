@@ -71,6 +71,13 @@ ALLOWED_HEADINGS = frozenset({"skills", "experience", "projects", "education", "
 RESUME_WORD_MAX = 600
 
 
+def _unsupported_skills(text: str, have: set[str], plain: str) -> list[str]:
+    """Skill terms in text the persona does not evidence: vocabulary terms first (sorted), then ambiguous
+    words that fail their context check. The single predicate behind both the gate and the skills strip."""
+    terms = sorted((skill_terms(text) - have) - GATE_EXEMPT_TERMS)
+    return terms + [label for label, pat in _CONTEXT_CHECKS if pat.search(text) and not pat.search(plain)]
+
+
 def _resume_parts(artifact: TailorOutput) -> list[str]:
     """Resume body parts. The name and contact line are excluded (their digits and separators are not claims)."""
     r = artifact.resume
@@ -138,12 +145,8 @@ def _validate_artifact(persona, artifact: TailorOutput, company: str | None = No
     failures: list[str] = []
 
     # a. skill terms the persona does not evidence (plain prose words are exempt; ambiguous ones go by context)
-    unsupported = sorted((skill_terms(text) - persona_keywords(persona)) - GATE_EXEMPT_TERMS)
-    failures += [f"skill '{t}' is not in the persona" for t in unsupported]
-    plain = persona_plain_text(persona)
-    for label, pat in _CONTEXT_CHECKS:
-        if pat.search(text) and not pat.search(plain):
-            failures.append(f"skill '{label}' is not in the persona")
+    failures += [f"skill '{t}' is not in the persona"
+                 for t in _unsupported_skills(text, persona_keywords(persona), persona_plain_text(persona))]
 
     # b. employers / institutions that are not the persona's (or the target company)
     orgs = [o.lower() for o in (
@@ -298,34 +301,225 @@ def _fold_core_stack_block(resume) -> None:
 _SENIOR_CLAIM = re.compile(r"(?<![\w/(-])(?:(\b[Aa]n?)\s+)?(?:senior-level|senior|sr\.|sr)(?![\w/)-])\s*", re.I)
 
 
+# 'Lead', 'Principal', 'Staff' as the title adjective of the candidate's OWN title: only at the start of the
+# headline / summary / a summary sentence (optionally after a/an), followed by 0-3 Title-Case or ALL-CAPS words
+# and then a role noun. Any lowercase word between ('the', 'data', a verb object) means it is not a title, so
+# 'Lead the engineer team', 'Lead data analyst training', 'Built a lead scoring model', 'Tech Lead Python
+# Developer' and 'Worked with the lead engineer' are never touched, nor are the compounds lead scoring /
+# generation / time, principal component(s) and staff augmentation.
+_ROLE_NOUN = (r"(?i:(?:engineer|developer|scientist|architect|analyst|manager|consultant|programmer|specialist|"
+              r"researcher|designer))")
+_TITLE_WORD = r"(?-i:[A-Z0-9][A-Za-z0-9/+#.&-]*)"
+_RANK_COMPOUND = r"(?!(?:scoring|generation|time)\b|components?\b|augmentation\b)"
+_RANK_CLAIMS = {
+    word: re.compile(
+        rf"(?:^|(?<=[.!?]\s))(?:(\b[Aa]n?)\s+)?{word}\s+{_RANK_COMPOUND}"
+        rf"(?=(?:{_TITLE_WORD}\s+){{0,3}}{_ROLE_NOUN}\b)", re.I | re.M)
+    for word in ("lead", "principal", "staff")
+}
+_ACRONYM = re.compile(r"[A-Z][A-Z&]+")
+_AN_ACRONYM_LETTERS = "AEFHILMNORSX"      # letter names that start with a vowel sound: ef, el, em, en, ess, ex...
+_YOO_WORD = re.compile(r"(?:use|usa|uti|uni|eu)", re.I)
+
+
+def _article_for(following: str) -> str:
+    """'a' or 'an' for the word that starts `following`: by letter name for an acronym (an ML, an SRE, an R&D,
+    a UI), otherwise by first letter with the 'yoo' words (use-, uni-, eu-) taking 'a'."""
+    m = re.match(r"[A-Za-z0-9&+#]+", following)
+    word = m.group(0) if m else ""
+    if not word:
+        return "a"
+    acronym = _ACRONYM.match(word)
+    if acronym and (len(word) == 1 or not word[1].islower()):
+        return "an" if word[0] in _AN_ACRONYM_LETTERS else "a"
+    if _YOO_WORD.match(word):           # 'yoo' words (use-, uni-, eu-) take 'a' before the vowel rule
+        return "a"
+    return "an" if word[0].lower() in "aeiou" else "a"
+
+
 def _strip_unsupported_seniority(persona, resume) -> None:
-    """Drop 'Senior'/'Sr.' from the headline and summary when no real title of the persona carries it.
-    Deleting an unsupported adjective keeps the text truthful, so the model's habit never fails the gate."""
+    """Drop 'Senior'/'Sr.' and 'Lead'/'Principal'/'Staff' from the headline and summary when no real title of
+    the persona carries that word. Deleting an unsupported adjective keeps the text truthful, so the model's
+    habit never fails the gate (the gate's _SENIORITY_WORDS check is the source of these words)."""
     if not isinstance(persona, PersonaIn):
         return
     titles = " ".join([persona.headline or "", *(e.title for e in persona.experiences)]).lower()
-    if re.search(r"\b(?:senior|sr)\b", titles):
+    claims = [] if re.search(r"\b(?:senior|sr)\b", titles) else [_SENIOR_CLAIM]
+    claims += [pat for word, pat in _RANK_CLAIMS.items() if not re.search(rf"\b{word}\b", titles)]
+    if not claims:
         return
 
-    def fix(text):
-        if not text or not _SENIOR_CLAIM.search(text):
-            return text
-
+    def drop_claim(pat, text):
         def drop(m):
             article = m.group(1)
             if not article:
                 return ""
-            nxt = text[m.end():m.end() + 1]
-            word = ("an" if nxt.lower() in "aeiou" and nxt else "a")
+            word = _article_for(text[m.end():])
             return (word.capitalize() if article[0].isupper() else word) + " "
+        return pat.sub(drop, text)
 
-        out = _SENIOR_CLAIM.sub(drop, text)
+    def fix(text):
+        if not text or not any(pat.search(text) for pat in claims):
+            return text
+        out = text
+        for pat in claims:
+            out = drop_claim(pat, out)
         out = re.sub(r"[ \t]{2,}", " ", out)
         out = re.sub(r"[ \t]+([.,;:!?])", r"\1", out).strip()
         out = re.sub(r"(^|[.!?]\s+)([a-z])", lambda m: m.group(1) + m.group(2).upper(), out)
         return out
 
     resume.headline, resume.summary = fix(resume.headline), fix(resume.summary)
+
+
+# Skill lists: items split on , ; | / middle-dot and 'and'/'&' (never inside parentheses, and never inside a
+# known slash token such as CI/CD).
+_LIST_SEP = re.compile(r"\s*[,;|·/]\s*|\s+(?:and|&)\s+", re.I)
+_LIST_LABEL = re.compile(r"^(\s*[^,;|·:()]{1,40}:\s*)(.*)$")
+_LIST_ITEM_WORDS = 3   # longer 'items' mean the line is prose, which is left to the gate
+_SLASH_TOKENS = re.compile(r"\b(?:ci/cd|tcp/ip|udp/ip|a/b|i/o|ui/ux|pl/sql|ai/ml|ml/ai|and/or)\b", re.I)
+_PAREN_ITEM = re.compile(r"^([^()]*?)\s*\(([^()]*)\)\s*([^()]*)$")
+_CORE_STACK = re.compile(r"core stack:", re.I)
+_QUALIFIER_ONLY = re.compile(
+    r"^(?:[\d%+.\s-]|years?|yrs?|months?|expert|advanced|intermediate|basic|beginner|proficient|strong|"
+    r"fluent|experienced|familiar|extensive|of|experience)+$", re.I)
+
+
+def _mask_parens(text: str) -> str:
+    depth, out = 0, []
+    for ch in text:
+        depth += ch == "("
+        out.append("x" if depth else ch)
+        depth = max(0, depth - (ch == ")"))
+    return _SLASH_TOKENS.sub(lambda m: "x" * len(m.group(0)), "".join(out))
+
+
+def _split_list(text: str) -> tuple[list[str], list[str], bool]:
+    """(items, separators, is_prose). separators[k] sits before items[k + 1]; a line with an 'item' of more than
+    _LIST_ITEM_WORDS words (parenthetical content not counted) is prose."""
+    items, seps, pos = [], [], 0
+    for m in _LIST_SEP.finditer(_mask_parens(text)):
+        items.append(text[pos:m.start()].strip())
+        seps.append(m.group(0))
+        pos = m.end()
+    items.append(text[pos:].strip())
+    prose = any(len(re.sub(r"\([^)]*\)", "()", i).split()) > _LIST_ITEM_WORDS for i in items)
+    return items, seps, prose
+
+
+def _filter_skill_list(text: str, fix_item) -> str | None:
+    """Clean a separator-delimited list. `fix_item(item)` returns the item unchanged, a rewritten item, or None to
+    drop it. Returns the text unchanged when nothing changes or it is not list-like, None when every item goes,
+    else the list with the kept items and their original separators."""
+    items, seps, prose = _split_list(text)
+    if prose:
+        return text
+    fixed = {k: fix_item(i) for k, i in enumerate(items) if i}
+    if all(v == items[k] for k, v in fixed.items()):
+        return text
+    keep = [k for k, v in fixed.items() if v is not None]
+    if not keep:
+        return None
+    return fixed[keep[0]] + "".join(seps[k - 1] + fixed[k] for k in keep[1:])
+
+
+def _strip_unsupported_skills(persona, resume) -> list[str]:
+    """Remove skill items the persona does not evidence from the Skills section and every 'Core stack:' line,
+    using the same predicate as the gate (_unsupported_skills). An item goes whole, except 'Word (a, b)', where
+    the inner list is filtered and the outer word stays when it is supported or neutral (the parentheses go when
+    the inner list empties). A 'Label:' prefix stays unless the bullet ends up empty or the label itself is
+    flagged, in which case the label goes and the kept items stay as a bare list. Experience/Projects text is
+    never touched: removing words there could change its meaning, so the gate still reports it. Returns the
+    removed items."""
+    if not isinstance(persona, PersonaIn):
+        return []
+    have, plain, removed = persona_keywords(persona), persona_plain_text(persona), []
+
+    def flagged(text: str) -> bool:
+        return bool(text.strip()) and bool(_unsupported_skills(text, have, plain))
+
+    def fix_item(item: str) -> str | None:
+        m = _PAREN_ITEM.match(item)
+        if not m:
+            if flagged(item):
+                removed.append(item)
+                return None
+            return item
+        outer, inner, trail = m.group(1).strip(), m.group(2), m.group(3).strip()
+        if flagged(f"{outer} {trail}"):
+            removed.append(item)
+            return None
+        kept = _filter_skill_list(inner, fix_item)
+        if kept == inner:
+            if flagged(inner):          # prose inside the parentheses: drop the item as before
+                removed.append(item)
+                return None
+            return item
+        if kept is None:
+            return f"{outer} {trail}".strip() or None
+        return item[:m.start(2)] + kept + item[m.end(2):]
+
+    def fix_qualified(item: str) -> str | None:
+        # inline 'Skill: qualifier' item: a flagged one goes whole, so its qualifier never outlives the skill
+        if ":" in item and flagged(item):
+            removed.append(item)
+            return None
+        return fix_item(item)
+
+    def all_skills(kept: str) -> bool:
+        # kept values of a flagged label must be bare skills; anything else (years, 'expert', '40%') described it
+        items = [i for i in _split_list(kept)[0] if i]
+        return bool(items) and all(skill_terms(i) and not i[0].isdigit() and not _QUALIFIER_ONLY.match(i)
+                                   for i in items)
+
+    def line(text: str) -> str | None:
+        m = _LIST_LABEL.match(text)
+        label, rest = (m.group(1), m.group(2)) if m else ("", text)
+        label_flagged = bool(m) and flagged(label.rstrip(": \t")) and not _split_list(rest)[2]
+        if label_flagged:
+            items, _, prose = _split_list(text)
+            if not prose and sum(":" in i for i in items) >= 2:      # 'Kafka: 8 years, Python: 3 years'
+                kept = _filter_skill_list(text, fix_qualified)
+                return None if kept is None else kept.strip() or None
+        kept = _filter_skill_list(rest, fix_item)
+        if label_flagged:
+            removed.append(label.strip(": \t"))
+            if kept is None or not all_skills(kept):
+                return None
+            return kept.strip() or None
+        return None if kept is None else (text if kept == rest else label + kept)
+
+    for block in resume.blocks:
+        if (block.heading or "").strip().lower() != "skills":
+            continue
+        block.bullets = [new for b in block.bullets if (new := line(b)) is not None]
+        if block.body:
+            block.body = "\n".join(new for b in block.body.split("\n") if (new := line(b)) is not None) or None
+
+    # Every 'Core stack:' line in the summary, last to first so earlier offsets stay valid.
+    summary = resume.summary or ""
+    for hit in reversed(list(_CORE_STACK.finditer(summary))):
+        at, start = hit.start(), hit.end()
+        rest = summary[start:]
+        end = _CORE_END.search(rest)
+        stop = end.start() if end else len(rest)
+        in_paren = summary[:at].count("(") > summary[:at].count(")")
+        close = rest.find(")") if in_paren else -1
+        if 0 <= close < stop:        # a hit inside '(' ends at its ')', not at the sentence end
+            stop = close
+        seg = rest[:stop]
+        kept = _filter_skill_list(seg.strip(), fix_item)
+        if kept is None:
+            head, tail = summary[:at], rest[stop + (1 if stop < len(rest) and rest[stop] in ".!?" else 0):]
+            if stop == close and head.rstrip().endswith("("):     # the whole '(core stack: ...)' goes
+                head, tail = head.rstrip()[:-1].rstrip(), tail[1:] if tail.startswith(")") else tail
+                tail = tail if tail[:1] in ".,;:!?" else " " + tail.lstrip()
+            summary = re.sub(r"[ 	]{2,}", " ", head + tail.lstrip(" 	") if stop != close else head + tail).strip()
+        elif kept != seg.strip():
+            summary = summary[:start] + seg[:len(seg) - len(seg.lstrip())] + kept + rest[len(seg):]
+    if resume.summary:
+        resume.summary = summary
+    return removed
 
 
 async def tailor_with_critic(
@@ -367,6 +561,10 @@ async def tailor_with_critic(
         _normalize_separators(artifact.resume)
         _strip_unsupported_seniority(persona, artifact.resume)
         _fold_core_stack_block(artifact.resume)
+        stripped_skills = _strip_unsupported_skills(persona, artifact.resume)
+        if stripped_skills:
+            log.info("tailor_unsupported_skills_stripped", user_id=user_id, job_id=job_id, attempt=attempt,
+                     removed=stripped_skills)
         # Deterministic ATS gate before the critic: cheap, and no LLM call is spent on a resume
         # that already fails the keyword check while a retry is still available.
         failures = _validate_artifact(persona, artifact, company=job.company, jd_description=job.description)

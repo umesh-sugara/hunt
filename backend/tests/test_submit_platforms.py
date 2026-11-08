@@ -1243,7 +1243,7 @@ _GH_URL = 'https://job-boards.greenhouse.io/acme/jobs/42'
 _GH_OK = ("form.remove();document.body.insertAdjacentHTML('beforeend','<div id=\"application_confirmation\">Thanks</div>');")
 
 
-def _gh_page(*, extra='', badge=True, hydrate_ms=1200, script='', badge_query='&size=invisible'):
+def _gh_page(*, extra='', badge=True, hydrate_ms=1200, script='', badge_query='&size=invisible', resume=None, tail_script=''):
     """job-boards.greenhouse.io markup: Remix app, aria-required (no native required), controlled inputs that a late
     hydration resets to empty, and the invisible reCAPTCHA Enterprise badge iframe."""
     iframe = (f'<iframe src="https://www.recaptcha.net/recaptcha/enterprise/anchor?ar=1&k=abc{badge_query}" title="reCAPTCHA" '
@@ -1252,15 +1252,15 @@ def _gh_page(*, extra='', badge=True, hydrate_ms=1200, script='', badge_query='&
             '<label for="first_name">First Name<input id="first_name" type="text" aria-required="true"></label>'
             '<label for="last_name">Last Name<input id="last_name" type="text" aria-required="true"></label>'
             '<label for="email">Email<input id="email" type="text" aria-required="true"></label>'
-            + extra + '<label for="resume">Attach<input id="resume" type="file"></label>'
+            + extra + (resume or '<label for="resume">Attach<input id="resume" type="file"></label>') +
             '<button type="submit" class="btn--pill">Submit application</button></form>' + iframe +
             '<script>const form=document.querySelector("form");window.posted=null;'
             f'setTimeout(()=>{{form.querySelectorAll("input").forEach(i=>{{i.value="";i["__reactProps$x"]={{}};}});window.hydrated=true;}},{hydrate_ms});'
             'form.addEventListener("submit",e=>{e.preventDefault();if(!window.hydrated)return;'
             'const miss=["first_name","last_name","email"].filter(id=>!document.getElementById(id).value);'
-            'if(miss.length||!document.getElementById("resume").files.length){'
+            'if(miss.length||!(window.resumeAttached||document.getElementById("resume")?.files.length)){'
             'form.insertAdjacentHTML("beforeend","<div role=\\"alert\\" class=\\"field-error\\">First Name is required</div>");return;}'
-            + script + _GH_OK + '});</script>')
+            + script + _GH_OK + '});' + tail_script + '</script>')
 
 
 @pytest.mark.asyncio
@@ -1578,6 +1578,23 @@ async def test_greenhouse_free_text_demographic_question_parks_and_is_never_gene
 
 
 @pytest.mark.asyncio
+async def test_required_question_input_removed_after_fill_parks_fast_without_a_click(monkeypatch, tmp_path):
+    # The page drops the question's input the moment it is typed into: every post-upload locator call must use a
+    # short timeout, so the run parks well under 15 s instead of hanging 30 s on the default wait.
+    import time
+    extra = '<label for="why">Why do you want to work here?<input id="why" type="text" aria-required="true"></label>'
+    tail = 'document.getElementById("why").addEventListener("input",e=>e.target.remove());'
+    started = time.monotonic()
+    result, confirmed, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL,
+        html=_gh_page(extra=extra, hydrate_ms=300, tail_script=tail),
+        after=lambda page: page.locator('#application_confirmation').count())
+    assert time.monotonic() - started < 15
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    assert confirmed == 0                                  # Submit was never pressed
+
+
+@pytest.mark.asyncio
 async def test_greenhouse_auto_click_is_blocked_when_the_resume_input_holds_another_file(monkeypatch, tmp_path):
     from hunt.submit import platforms
     original = platforms.HostedATSSubmitter._fill_identity
@@ -1608,3 +1625,149 @@ async def test_ashby_email_is_recognised_by_its_systemfield_name_whatever_its_la
                                               after=lambda page: page.evaluate('window.posted'))
     assert result.status == SubmitStatus.SUBMITTED, (result.error,)
     assert posted == {'name': 'Fixture Applicant', 'email': 'fixture@test.co'} and asked['text'] == []
+
+
+# ---- Greenhouse job-boards swaps the resume <input> for a filename chip ~1s after a successful upload ----
+_GH_RESUME_GROUP = ('<div id="resume-group"><label id="upload-label-resume" class="upload-label">Resume/CV</label>'
+                    '<div class="file-upload"><input id="resume" type="file"></div></div>')
+_GH_COVER_CHIP_GROUP = ('<div id="cover-group"><label id="upload-label-cover_letter" class="upload-label">Cover Letter</label>'
+                        '<div class="file-upload"><div class="file-upload__filename"><p>artifact.pdf</p></div></div></div>')
+_GH_CHIP_SWAP = ("const inp=document.getElementById('resume');inp.addEventListener('change',()=>{const n=inp.files[0].name;"
+                 "setTimeout(()=>{window.resumeAttached=true;document.querySelector('#upload-label-resume').parentElement"
+                 ".querySelector('.file-upload').innerHTML='<div class=\"file-upload__filename\"><p>'+n+'</p></div>"
+                 "<button type=\"button\">Remove file</button>';},700);});")
+_GH_UPLOAD_ERROR = ("window.changes=0;const inp=document.getElementById('resume');inp.addEventListener('change',()=>{if(inp.files.length)window.changes++;"
+                    "setTimeout(()=>{const l=document.getElementById('upload-label-resume');l.classList.add('upload-label--error');"
+                    "l.insertAdjacentHTML('afterend','<span>Cannot read properties of undefined (reading uploadFile)</span>');},200);});")
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_resume_input_replaced_by_filename_chip_is_a_successful_upload(monkeypatch, tmp_path):
+    import time
+    started = time.monotonic()
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, timeout=25,
+                                     html=_gh_page(hydrate_ms=300, resume=_GH_RESUME_GROUP + _GH_COVER_CHIP_GROUP, tail_script=_GH_CHIP_SWAP))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert time.monotonic() - started < 20          # no 30s locator.evaluate timeout on the vanished input
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_uploader_error_keeps_the_input_but_is_never_accepted_and_is_retried(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_RESUME_RETRY_PAUSE', .3)
+    result, seen, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=_gh_page(hydrate_ms=300, resume=_GH_RESUME_GROUP, tail_script=_GH_UPLOAD_ERROR),
+        after=lambda page: page.evaluate('({changes: window.changes, confirmed: !!document.querySelector("#application_confirmation")})'))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_resume_readback_failed', (result.error,)
+    assert seen == {'changes': 3, 'confirmed': False}   # first upload + 2 retries, never clicked
+
+
+# First upload errors; the retry succeeds ~1s after it is made. The error class and text stay until that success.
+_GH_ERROR_THEN_SLOW_SUCCESS = (
+    "window.changes=0;const inp=document.getElementById('resume');const lab=document.getElementById('upload-label-resume');"
+    "inp.addEventListener('change',()=>{if(!inp.files.length)return;window.changes++;const n=inp.files[0].name;"
+    "if(window.changes===1){setTimeout(()=>{lab.classList.add('upload-label--error');"
+    "lab.insertAdjacentHTML('afterend','<span id=\"up-err\">Cannot read properties of undefined (reading uploadFile)</span>');},200);return;}"
+    "setTimeout(()=>{lab.classList.remove('upload-label--error');document.getElementById('up-err')?.remove();window.resumeAttached=true;"
+    "lab.parentElement.querySelector('.file-upload').innerHTML='<div class=\"file-upload__filename\"><p>'+n+'</p></div>';},1000);});")
+# First upload errors, then the uploader swaps the input for the chip while the retry is paused; the stale error stays.
+_GH_ERROR_THEN_CHIP_DURING_PAUSE = (
+    "window.changes=0;const inp=document.getElementById('resume');const lab=document.getElementById('upload-label-resume');"
+    "inp.addEventListener('change',()=>{if(!inp.files.length)return;window.changes++;const n=inp.files[0].name;"
+    "setTimeout(()=>{lab.classList.add('upload-label--error');},200);"
+    "setTimeout(()=>{window.resumeAttached=true;lab.parentElement.querySelector('.file-upload').innerHTML="
+    "'<div class=\"file-upload__filename\"><p>'+n+'</p></div>';},900);});")
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_stale_error_after_a_reupload_does_not_spend_the_retry_on_a_good_upload(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_RESUME_RETRY_PAUSE', .3)
+    result, seen, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, timeout=25,
+        html=_gh_page(hydrate_ms=300, resume=_GH_RESUME_GROUP, tail_script=_GH_ERROR_THEN_SLOW_SUCCESS),
+        after=lambda page: page.evaluate('({changes: window.changes, confirmed: !!document.querySelector("#application_confirmation")})'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert seen == {'changes': 2, 'confirmed': True}      # first upload + exactly one re-upload
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_input_vanishing_during_the_retry_pause_is_not_reuploaded_and_does_not_stall(monkeypatch, tmp_path):
+    import time
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_RESUME_RETRY_PAUSE', 1.5)
+    started = time.monotonic()
+    result, seen, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, timeout=25,
+        html=_gh_page(hydrate_ms=300, resume=_GH_RESUME_GROUP, tail_script=_GH_ERROR_THEN_CHIP_DURING_PAUSE),
+        after=lambda page: page.evaluate('window.changes'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert seen == 1                                      # the vanished input was never re-uploaded
+    assert time.monotonic() - started < 12                # includes browser launch (~8s); two 3s set_input_files stalls would exceed it
+
+
+# Upload errors (class stays), the input is removed, and the chip only shows up ~5s in.
+_GH_ERROR_INPUT_GONE_LATE_CHIP = (
+    "window.changes=0;const inp=document.getElementById('resume');const lab=document.getElementById('upload-label-resume');"
+    "inp.addEventListener('change',()=>{if(!inp.files.length)return;window.changes++;const n=inp.files[0].name;"
+    "setTimeout(()=>{lab.classList.add('upload-label--error');},200);"
+    "setTimeout(()=>{lab.parentElement.querySelector('.file-upload').innerHTML='';},400);"
+    "setTimeout(()=>{window.resumeAttached=true;lab.parentElement.querySelector('.file-upload').innerHTML="
+    "'<div class=\"file-upload__filename\"><p>'+n+'</p></div>';},5000);});")
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_gone_input_with_stale_error_polls_until_the_late_chip_without_reupload(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_RESUME_RETRY_PAUSE', .3)
+    result, seen, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, timeout=25,
+        html=_gh_page(hydrate_ms=300, resume=_GH_RESUME_GROUP, tail_script=_GH_ERROR_INPUT_GONE_LATE_CHIP),
+        after=lambda page: page.evaluate('({changes: window.changes, confirmed: !!document.querySelector("#application_confirmation")})'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert seen == {'changes': 1, 'confirmed': True}      # the vanished input spent no retry and was never re-uploaded
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_chip_in_the_cover_letter_group_does_not_count_as_the_resume(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_RESUME_READBACK_SECONDS', 1.5)
+    result, confirmed, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=_gh_page(hydrate_ms=300, resume=_GH_RESUME_GROUP + _GH_COVER_CHIP_GROUP),
+        after=lambda page: page.locator('#application_confirmation').count())
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_resume_readback_failed', (result.error,)
+    assert confirmed == 0
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_chip_removed_before_the_click_blocks_the_submit(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    original = platforms.HostedATSSubmitter._fill_identity
+    async def drop_chip_before_strict(self, page, form, identity, **kwargs):
+        if kwargs.get('mode') == 'strict':
+            await page.evaluate('() => { document.querySelector("#resume-group .file-upload__filename").remove(); window.resumeAttached = false; }')
+        return await original(self, page, form, identity, **kwargs)
+    monkeypatch.setattr(platforms.HostedATSSubmitter, '_fill_identity', drop_chip_before_strict)
+    result, confirmed, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=_gh_page(hydrate_ms=300, resume=_GH_RESUME_GROUP, tail_script=_GH_CHIP_SWAP),
+        after=lambda page: page.locator('#application_confirmation').count())
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_resume_cleared_after_fill', (result.error,)
+    assert confirmed == 0
+
+
+@pytest.mark.asyncio
+async def test_lever_persistent_resume_input_still_verified_by_name(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    ok, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='lever', url=_LEVER_URL, html=_lever_page(), phone='+91 9000000000',
+                                 answers={'# of years of end-to-end experience building agents': '4'})
+    assert ok.status == SubmitStatus.SUBMITTED, (ok.error,)
+    original = platforms.HostedATSSubmitter._fill_identity
+    async def swap_file_before_strict(self, page, form, identity, **kwargs):
+        if kwargs.get('mode') == 'strict':
+            await page.evaluate("() => { const dt = new DataTransfer(); dt.items.add(new File(['x'], 'other.pdf'));"
+                                " document.getElementById('resume-upload-input').files = dt.files; }")
+        return await original(self, page, form, identity, **kwargs)
+    monkeypatch.setattr(platforms.HostedATSSubmitter, '_fill_identity', swap_file_before_strict)
+    bad, posted, _ = await _run_hosted(monkeypatch, tmp_path, provider='lever', url=_LEVER_URL, html=_lever_page(), phone='+91 9000000000',
+                                       answers={'# of years of end-to-end experience building agents': '4'}, after=lambda page: page.evaluate('window.posted'))
+    assert bad.status == SubmitStatus.FAILED and bad.error == 'ats_resume_cleared_after_fill' and posted is None

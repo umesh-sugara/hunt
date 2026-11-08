@@ -299,11 +299,45 @@ async def _eval_retry(locator, js, tries=3):
     from playwright.async_api import Error as PlaywrightError
     for attempt in range(tries):
         try:
-            return await locator.evaluate(js)
+            return await locator.evaluate(js, timeout=5000)
         except PlaywrightError as exc:
             if attempt == tries - 1 or not re.search(r'Execution context was destroyed|not attached|detached', str(exc)):
                 raise
             await asyncio.sleep(.3)
+
+
+_RESUME_READBACK_SECONDS = 8
+_RESUME_RETRY_PAUSE = 2
+_RESUME_UPLOAD_RETRIES = 2
+_RESUME_REUPLOAD_SETTLE = 1.5  # after a re-upload, let the uploader finish before judging, so a stale error can't burn the next retry
+_RESUME_GROUP_JS = """(form, name) => {
+    const label = document.getElementById('upload-label-resume');
+    const group = label && label.parentElement;
+    if (!group) return 'none';
+    const chips = [...group.querySelectorAll('.file-upload__filename')];
+    const same = chip => (chip.textContent || '').trim() === name || [...chip.querySelectorAll('p')].some(p => (p.textContent || '').trim() === name);
+    if (chips.some(same)) return 'ok';  // a matching chip is success, whatever stale error class is still on the group
+    if (group.querySelector('.upload-label--error') || label.classList.contains('upload-label--error')
+        || /Cannot read properties/i.test(group.textContent || '')) return 'error';
+    return 'missing';
+}"""
+
+
+async def _resume_attached(form, upload, name) -> str:
+    """'ok' | 'error' | 'missing': is the resume really attached? Greenhouse removes the file input after a good upload and
+    shows a filename chip in the resume group; an input that merely holds the file is never proof there (it may carry an
+    uploader error). Lever/Ashby keep the input, so there its files are checked directly."""
+    from playwright.async_api import Error as PlaywrightError
+    try:
+        state = await form.evaluate(_RESUME_GROUP_JS, name, timeout=5000)
+        if state != 'none':
+            return state
+        if await upload.count() != 1:
+            return 'missing'
+        ok = await upload.evaluate('(el, n) => el.files.length === 1 && el.files[0].name === n', name, timeout=3000)
+        return 'ok' if ok else 'missing'
+    except PlaywrightError:
+        return 'missing'
 
 
 def _candidate_facts(persona, job) -> str:
@@ -392,7 +426,7 @@ class HostedATSSubmitter(PlatformSubmitter):
             if self.posting_identity(page.url) != identity:
                 return 'ats_redirect_unsupported'
             metadata = await field.evaluate("""el => ({type:el.type, name:el.name, id:el.id,
-                label:[...(el.labels||[])].map(x=>x.textContent).join(' '), aria:el.getAttribute('aria-label')||''})""")
+                label:[...(el.labels||[])].map(x=>x.textContent).join(' '), aria:el.getAttribute('aria-label')||''})""", timeout=5000)
             if metadata['type'] not in ('text', 'email'):
                 continue
             label = re.sub(r'\s+', ' ', _REQ_MARK.sub('', ' '.join((metadata['label'], metadata['aria'])))).strip().lower()
@@ -410,17 +444,17 @@ class HostedATSSubmitter(PlatformSubmitter):
                 legal = last and last.group(1)
                 value = parts[-1] if legal and len(parts) > 1 else name.split(maxsplit=1)[1] if len(parts) > 1 else None
             if value:
-                if await field.is_disabled() or await field.get_attribute('readonly') is not None:
-                    if await field.input_value() != value:
+                if await field.is_disabled(timeout=5000) or await field.get_attribute('readonly', timeout=5000) is not None:
+                    if await field.input_value(timeout=5000) != value:
                         return 'ats_prefilled_identity_mismatch'
                     continue
-                if mode != 'initial' and await field.input_value() == value:
+                if mode != 'initial' and await field.input_value(timeout=5000) == value:
                     continue
                 if mode == 'strict':
                     return 'ats_values_reverted_after_fill'
-                await field.fill(value)
-                await field.blur()
-                if await field.input_value() != value:
+                await field.fill(value, timeout=5000)
+                await field.blur(timeout=5000)
+                if await field.input_value(timeout=5000) != value:
                     return 'ats_field_readback_failed'
         return None
 
@@ -534,15 +568,15 @@ class HostedATSSubmitter(PlatformSubmitter):
                 node, value = form.locator(f'[data-hunt-q="{i}"]'), answers[i]
                 if q['kind'] == 'text':
                     await node.fill(value, timeout=5000)
-                    ok = (await node.input_value()).strip() == value
+                    ok = (await node.input_value(timeout=5000)).strip() == value
                 elif q['kind'] == 'combobox':
                     await node.click(timeout=5000)
                     await form.page.get_by_role('option', name=value, exact=True).first.click(timeout=5000)
-                    ok = await node.evaluate("f => {" + _COMBO_SELECTED_JS + " return selectedText(f); }") == value
+                    ok = await node.evaluate("f => {" + _COMBO_SELECTED_JS + " return selectedText(f); }", timeout=5000) == value
                 elif q['kind'] == 'autocomplete':
                     city = value.split(',')[0].strip()
                     await node.click(timeout=5000)
-                    await node.press_sequentially(city, delay=40)
+                    await node.press_sequentially(city, delay=40, timeout=5000)
                     options = form.page.locator('[role="option"]:visible')
                     await options.first.wait_for(state='visible', timeout=8000)
                     await asyncio.sleep(.4)  # the suggestion list can still be filling
@@ -552,17 +586,17 @@ class HostedATSSubmitter(PlatformSubmitter):
                     if pick is None:  # no suggestion in his own state/country: park rather than take the first one
                         return False
                     await options.nth(pick).click(timeout=5000)
-                    ok = bool((await node.input_value()).strip())
+                    ok = bool((await node.input_value(timeout=5000)).strip())
                 elif q['kind'] == 'select':
                     await node.select_option(label=value, timeout=5000)
-                    ok = await node.evaluate('s => s.selectedOptions[0]?.textContent.replace(/\\s+/g, " ").trim()') == value
+                    ok = await node.evaluate('s => s.selectedOptions[0]?.textContent.replace(/\\s+/g, " ").trim()', timeout=5000) == value
                 elif q['kind'] == 'checkbox':
                     await node.check(timeout=5000)
-                    ok = await node.is_checked()
+                    ok = await node.is_checked(timeout=5000)
                 elif q['kind'] == 'yesno':
                     button = node.locator(f'button[data-option="{value.lower()}"]')
                     await button.click(timeout=5000)
-                    ok = await button.get_attribute('aria-pressed') == 'true'
+                    ok = await button.get_attribute('aria-pressed', timeout=5000) == 'true'
                 else:  # radio: click its label like a person would; fall back to the input itself
                     tag = f'{i}-{q["options"].index(value)}'
                     label = form.locator(f'[data-hunt-lbl="{tag}"]')
@@ -571,7 +605,7 @@ class HostedATSSubmitter(PlatformSubmitter):
                         await label.first.click(timeout=5000)
                     else:
                         await radio.check(timeout=5000)
-                    ok = await radio.is_checked()
+                    ok = await radio.is_checked(timeout=5000)
                 if not ok:
                     return False
         except Exception:  # a control that would not take the answer parks the job, never crashes it
@@ -659,9 +693,39 @@ class HostedATSSubmitter(PlatformSubmitter):
                 pass
             if await upload.count() != 1:
                 return failure('ats_resume_control_unverified')
-            await upload.set_input_files(str(pdf))
-            selected = await upload.evaluate('el => ({count:el.files.length,name:el.files[0]?.name})')
-            if selected != {'count':1,'name':pdf.name}:
+            await upload.set_input_files(str(pdf), timeout=10000)
+            attached, retries = 'missing', 0
+            deadline = asyncio.get_running_loop().time() + _RESUME_READBACK_SECONDS
+            while True:  # Greenhouse swaps the input for a filename chip ~1s after a good upload, or flags an uploader error
+                attached = await _resume_attached(form, upload, pdf.name)
+                if attached == 'ok':
+                    break
+                if attached == 'error':
+                    if await upload.count() != 1:  # input gone: the chip may be on its way; no retry spent, keep polling to the deadline
+                        if asyncio.get_running_loop().time() >= deadline:
+                            break
+                        await asyncio.sleep(.5)
+                        continue
+                    if retries >= _RESUME_UPLOAD_RETRIES:
+                        break
+                    await asyncio.sleep(_RESUME_RETRY_PAUSE)  # the uploader was not ready: give it a moment, upload again
+                    if await _resume_attached(form, upload, pdf.name) == 'ok':  # it finished during the pause: nothing to redo
+                        attached = 'ok'
+                        break
+                    if await upload.count() == 1:  # a retry counts only when a real re-upload happens
+                        retries += 1
+                        try:  # clear first: re-selecting the identical file would fire no change event
+                            await upload.set_input_files([], timeout=3000)
+                            await upload.set_input_files(str(pdf), timeout=3000)
+                        except Exception:
+                            pass
+                        await asyncio.sleep(_RESUME_REUPLOAD_SETTLE)
+                        deadline = asyncio.get_running_loop().time() + _RESUME_READBACK_SECONDS
+                    continue
+                if asyncio.get_running_loop().time() >= deadline:
+                    break
+                await asyncio.sleep(.5)
+            if attached != 'ok':
                 return failure('ats_resume_readback_failed')
             if self.platform_name == 'lever':  # Lever parses the resume and autofills; wait it out, then restate identity
                 try:
@@ -693,19 +757,19 @@ class HostedATSSubmitter(PlatformSubmitter):
             await form.evaluate("""el => {
                 el.addEventListener('submit', event => {
                     if(event.isTrusted && el.checkValidity?.()) window.__hunt_ats_human_submit();
-                }, true); }""")
+                }, true); }""", timeout=5000)
             if self.platform_name in ('ashby', 'lever'):
                 await terminal.evaluate("""chosen => chosen.addEventListener('click', event => {
                     if(event.isTrusted && !chosen.disabled && event.target.closest('button,input')===chosen &&
                        (!chosen.form || chosen.form.checkValidity()))
                         window.__hunt_ats_human_submit();
-                }, true)""")
-            ready = await _eval_retry(form, _READY_JS) and await terminal.is_enabled()
+                }, true)""", timeout=5000)
+            ready = await _eval_retry(form, _READY_JS) and await terminal.is_enabled(timeout=5000)
             from hunt.submit.models import SubmitMode
             from hunt.submit.platforms._shared import current_submit_mode
             auto = get_settings().ats_auto_submit and current_submit_mode() == SubmitMode.AUTO_SUBMIT
             if auto and not ready and await self._answer_required(form, job=job, artifact=artifact, persona=persona):
-                ready = await _eval_retry(form, _READY_JS) and await terminal.is_enabled()
+                ready = await _eval_retry(form, _READY_JS) and await terminal.is_enabled(timeout=5000)
             seconds = get_settings().submit_handoff_seconds
             try:
                 await asyncio.wait_for(event_bus.emit(user_id=user_id,
@@ -724,9 +788,9 @@ class HostedATSSubmitter(PlatformSubmitter):
                 reason = await self._fill_identity(page, form, identity, email=owner.email, name=name, mode='strict')
                 if reason:
                     return failure(reason)
-                if not await upload.evaluate('(el, name) => el.files.length === 1 && el.files[0].name === name', pdf.name):
+                if await _resume_attached(form, upload, pdf.name) != 'ok':
                     return failure('ats_resume_cleared_after_fill')
-                await terminal.click()
+                await terminal.click(timeout=5000)
                 clicked = True
                 human_submitted = True
                 seconds = max(seconds, 60)
