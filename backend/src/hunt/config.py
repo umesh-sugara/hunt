@@ -51,6 +51,10 @@ class Settings(BaseSettings):
     # Fallback when Gemini is out of quota or down: a local (or Ollama-cloud) model; "" turns it off.
     ollama_model: str = Field("qwen3:8b", alias="OLLAMA_MODEL")
     ollama_url: str = Field("http://localhost:11434", alias="OLLAMA_URL")
+    # File-queue bridge: when set, Gemini-limit calls are written here as <id>.req.json and answered by a
+    # Claude Code session writing <id>.resp.json. Takes priority over Ollama and Anthropic.
+    llm_bridge_dir: str = Field("", alias="LLM_BRIDGE_DIR")
+    llm_bridge_timeout_seconds: float = Field(900.0, alias="LLM_BRIDGE_TIMEOUT_SECONDS")
 
     google_client_id: str = Field("", alias="GOOGLE_CLIENT_ID")
     google_client_secret: str = Field("", alias="GOOGLE_CLIENT_SECRET")

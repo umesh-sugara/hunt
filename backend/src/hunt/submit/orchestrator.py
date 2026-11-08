@@ -182,7 +182,8 @@ async def _flagged_job_ids(user_id: str) -> list:
 
 # LLM provider errors that say "later", never "this job is bad".
 _PROVIDER_LIMIT_ERRORS = {"ResourceExhausted", "ServiceUnavailable", "TooManyRequests", "DeadlineExceeded",
-                          "RateLimitError", "InternalServerError", "OverloadedError", "APIConnectionError"}
+                          "RateLimitError", "InternalServerError", "OverloadedError", "APIConnectionError",
+                          "LLMBridgeTimeout"}
 
 # Outcomes a continuous cycle must not retry on its own: they need a person or are final.
 _SETTLED_STATUSES = ["blacklisted", "failed", "blocked_by_critic", "captcha", "needs_human_review",
@@ -711,6 +712,13 @@ async def _execute_packet(*, user_id: str, job, artifact, platform: str, submitt
             pass
         raise
     except Exception as exc:
+        if type(exc).__name__ in _PROVIDER_LIMIT_ERRORS:
+            # An LLM quota or bridge timeout while filling the form (screening answers) comes before
+            # Submit is pressed, so nothing was sent: drop the claim and leave the job queued.
+            await Application.get_motor_collection().delete_one(
+                {"_id": claim.id, "attempt_token": claim.attempt_token, "status": "pending"})
+            log.warning("submit_paused_provider_limit", job_id=str(job.id), error=type(exc).__name__)
+            return None
         await mark_failure(f"Attempt failed ({type(exc).__name__})")
         return claim
 

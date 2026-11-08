@@ -166,7 +166,7 @@ async def test_gemini_quota_falls_back_to_anthropic_and_rests(monkeypatch):
         claude_calls.append(kw); return {"ok": True}
     monkeypatch.setattr(llm, "_gemini_deep", gemini)
     monkeypatch.setattr(llm, "_gemini_resting_until", 0.0)
-    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="k", ollama_model=""))
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(llm_bridge_dir="", anthropic_api_key="k", ollama_model=""))
     monkeypatch.setattr(claude, "extract_json", fake_claude)
     assert await llm.extract_json(system_prompt="s", user_content="u", temperature=0.1) == {"ok": True}
     assert await llm.extract_json(system_prompt="s", user_content="u") == {"ok": True}
@@ -182,7 +182,7 @@ async def test_gemini_bad_request_and_missing_key_do_not_fall_back(monkeypatch):
         raise ValueError("bad json")
     monkeypatch.setattr(llm, "_gemini_deep", gemini)
     monkeypatch.setattr(llm, "_gemini_resting_until", 0.0)
-    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="k", ollama_model="qwen3:8b"))
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(llm_bridge_dir="", anthropic_api_key="k", ollama_model="qwen3:8b"))
     with pytest.raises(ValueError):
         await llm.extract_json(system_prompt="s", user_content="u")
     class ResourceExhausted(Exception):
@@ -190,7 +190,7 @@ async def test_gemini_bad_request_and_missing_key_do_not_fall_back(monkeypatch):
     def exhausted(system, user, max_tokens, **kw):
         raise ResourceExhausted("429")
     monkeypatch.setattr(llm, "_gemini_deep", exhausted)
-    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="", ollama_model=""))
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(llm_bridge_dir="", anthropic_api_key="", ollama_model=""))
     with pytest.raises(ResourceExhausted):   # no fallback configured: the orchestrator pauses instead
         await llm.extract_json(system_prompt="s", user_content="u")
 
@@ -210,6 +210,84 @@ async def test_gemini_quota_falls_back_to_ollama_first(monkeypatch):
     monkeypatch.setattr(llm, "_gemini_deep", gemini)
     monkeypatch.setattr(llm, "_gemini_resting_until", 0.0)
     monkeypatch.setattr(llm, "_ollama_json", fake_ollama)
-    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(anthropic_api_key="", ollama_model="qwen3:8b"))
+    monkeypatch.setattr(llm, "get_settings", lambda: SimpleNamespace(llm_bridge_dir="", anthropic_api_key="", ollama_model="qwen3:8b"))
     assert await llm.extract_json(system_prompt="s", user_content="u", max_tokens=99) == {"via": "ollama"}
     assert seen == [("s", "u", 99, 0.4)]
+
+
+def _bridge_settings(tmp_path, timeout=5.0):
+    from types import SimpleNamespace
+    return SimpleNamespace(llm_bridge_dir=str(tmp_path), llm_bridge_timeout_seconds=timeout,
+                           anthropic_api_key="", ollama_model="qwen3:8b")
+
+
+@pytest.mark.asyncio
+async def test_gemini_quota_goes_to_the_bridge_before_ollama(monkeypatch, tmp_path):
+    """With LLM_BRIDGE_DIR set, a Gemini quota error writes a request file; whoever writes the matching
+    response file (a Claude Code session) answers the call, and both files are removed."""
+    import asyncio, json
+    import hunt.llm as llm
+    class ResourceExhausted(Exception):
+        pass
+    def gemini(system, user, max_tokens, **kw):
+        raise ResourceExhausted("429")
+    async def no_ollama(*a, **k):
+        raise AssertionError("ollama must not be used while a bridge is configured")
+    monkeypatch.setattr(llm, "_gemini_deep", gemini)
+    monkeypatch.setattr(llm, "_gemini_resting_until", 0.0)
+    monkeypatch.setattr(llm, "_ollama_json", no_ollama)
+    monkeypatch.setattr(llm, "_BRIDGE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(llm, "get_settings", lambda: _bridge_settings(tmp_path))
+
+    async def answer():
+        while not list(tmp_path.glob("*.req.json")):
+            await asyncio.sleep(0.01)
+        req = next(tmp_path.glob("*.req.json"))
+        body = json.loads(req.read_text(encoding="utf-8"))
+        assert body["system_prompt"] == "s" and body["user_content"] == "u"
+        assert body["max_tokens"] == 99 and body["temperature"] == 0.2
+        resp = req.with_name(req.name.replace(".req.json", ".resp.json"))
+        resp.write_text('{"via": "par', encoding="utf-8")  # a half-written file is not taken
+        await asyncio.sleep(0.05)
+        resp.write_text(json.dumps({"via": "bridge"}), encoding="utf-8")
+
+    task = asyncio.create_task(answer())
+    out = await llm.extract_json(system_prompt="s", user_content="u", max_tokens=99, temperature=0.2)
+    await task
+    assert out == {"via": "bridge"}
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_unanswered_bridge_request_times_out_as_a_provider_limit(monkeypatch, tmp_path):
+    import hunt.llm as llm
+    from hunt.submit.orchestrator import _PROVIDER_LIMIT_ERRORS
+    monkeypatch.setattr(llm, "_BRIDGE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(llm, "get_settings", lambda: _bridge_settings(tmp_path, timeout=0.05))
+    with pytest.raises(llm.LLMBridgeTimeout) as info:
+        await llm._bridge_json("s", "u", 10, 0.4)
+    assert type(info.value).__name__ in _PROVIDER_LIMIT_ERRORS
+    assert list(tmp_path.iterdir()) == []  # the stale request is withdrawn
+
+
+@pytest.mark.asyncio
+async def test_bridge_cleanup_error_does_not_lose_the_answer(monkeypatch, tmp_path):
+    """On Windows the session may still hold a file open; a failed unlink must not replace the answer."""
+    import asyncio, json, pathlib
+    import hunt.llm as llm
+    monkeypatch.setattr(llm, "_BRIDGE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(llm, "get_settings", lambda: _bridge_settings(tmp_path))
+    real_unlink = pathlib.Path.unlink
+    def locked(self, missing_ok=False):
+        if self.name.endswith(".resp.json"):
+            raise PermissionError("in use")
+        return real_unlink(self, missing_ok=missing_ok)
+    monkeypatch.setattr(pathlib.Path, "unlink", locked)
+    async def answer():
+        while not list(tmp_path.glob("*.req.json")):
+            await asyncio.sleep(0.01)
+        req = next(tmp_path.glob("*.req.json"))
+        req.with_name(req.name.replace(".req.json", ".resp.json")).write_text(json.dumps({"ok": 1}), encoding="utf-8")
+    task = asyncio.create_task(answer())
+    assert await llm._bridge_json("s", "u", 10, 0.4) == {"ok": 1}
+    await task

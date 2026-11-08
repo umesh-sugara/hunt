@@ -1076,3 +1076,32 @@ async def test_tailor_bug_is_recorded_so_it_is_not_retried(app, stub_active_hour
     await run_daily_submits(user_id="u1", target_total_today=5)
     apps = await Application.find(Application.user_id == "u1").to_list()
     assert len(apps) == 1 and apps[0].status == "failed" and apps[0].skip_reason == "tailor_failed:ValueError"
+
+
+@pytest.mark.asyncio
+async def test_llm_limit_while_filling_form_leaves_job_queued(app, monkeypatch):
+    """A screening-answer LLM call that hits quota or a bridge timeout comes before Submit: no
+    failed row, no held claim, and the job can be tried again next cycle."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+    from hunt.submit import orchestrator as flow
+    from hunt.submit.models import Application
+    from hunt.apply.models import TailoredArtifact, TailoredResume, CriticVerdict
+    job = await _make_job("u1", "greenhouse", "Acme", "bridge")
+    packet = TailoredArtifact(user_id="u1", job_id=str(job.id), resume=TailoredResume(
+        full_name="Fixture", headline="AI", summary="Fixture", blocks=[]), cover_letter="Fixture",
+        critic_verdict=CriticVerdict(verdict="pass", score=.9))
+    await packet.insert()
+    class LLMBridgeTimeout(Exception):
+        pass
+    class Submitter:
+        async def submit(self, **kwargs):
+            raise LLMBridgeTimeout("no session")
+    @asynccontextmanager
+    async def session(*args): yield object()
+    monkeypatch.setattr(flow, "PlaywrightSession", session)
+    monkeypatch.setattr(flow, "ensure_resume_pdf", AsyncMock())
+    out = await flow._execute_packet(user_id="u1", job=job, artifact=packet, platform="greenhouse",
+                                     submitter_cls=Submitter)
+    assert out is None
+    assert await Application.find({"user_id": "u1", "job_id": str(job.id)}).count() == 0

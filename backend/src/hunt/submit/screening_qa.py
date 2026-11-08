@@ -20,7 +20,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from hunt.apply.models import TailoredResume
-from hunt.llm.anthropic import extract_json
+from hunt.llm import extract_json
 from hunt.persona.models import PersonaIn
 from hunt.submit.safety.style_guard import is_clean
 
