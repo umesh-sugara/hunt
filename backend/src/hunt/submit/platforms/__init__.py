@@ -62,7 +62,7 @@ _READY_JS = "el => {" + _COMBO_SELECTED_JS + """
         const box = label.closest('fieldset, .ashby-application-form-field-entry');
         const combo = box && box.querySelector('input[role="combobox"]');
         if (combo) return !combo.value.trim();
-        return !(box && box.querySelector('input[type="radio"]:checked, button[data-option][aria-pressed="true"]'));
+        return !(box && box.querySelector('input[type="radio"]:checked, input[type="checkbox"]:checked, [role="checkbox"][aria-checked="true"], button[data-option][aria-pressed="true"]'));
     });
 }"""
 
@@ -86,7 +86,7 @@ _REQUIRED_QUESTIONS_JS = "el => {" + _COMBO_SELECTED_JS + r"""
   const labelOf = f => clean([...(f.labels || [])].map(x => x.textContent).join(' ') || labelledBy(f)
     || leverTitle(f) || f.getAttribute('aria-label') || f.placeholder);
   const required = f => f.required || f.getAttribute('aria-required') === 'true';
-  const out = [], radioNames = new Set();
+  const out = [], radioNames = new Set(), seenCheckbox = new Set();
   const add = (node, item) => { node.setAttribute('data-hunt-q', String(out.length)); out.push(item); };
   const optionLabel = r => r.closest('label') || (r.labels && r.labels[0]) || null;  // innermost label first
   const addRadios = (box, question, radios) => {
@@ -124,6 +124,17 @@ _REQUIRED_QUESTIONS_JS = "el => {" + _COMBO_SELECTED_JS + r"""
       if (!combo.value.trim()) add(combo, {kind: 'autocomplete', type: 'autocomplete', question, options: []});
       continue;
     }
+    // One checkbox under a required title (a certification / acknowledgement): the title and the box's own label are the question.
+    const boxes = [...box.querySelectorAll('input[type="checkbox"], [role="checkbox"]')];
+    if (boxes.length === 1) {
+      const c = boxes[0];
+      if (!(c.checked || c.getAttribute('aria-checked') === 'true')) {
+        const own = c.labels && c.labels[0] ? clean(c.labels[0].textContent) : '';
+        seenCheckbox.add(c);
+        add(c, {kind: 'checkbox', type: 'checkbox', question: clean(question + ' ' + own), options: []});
+      }
+      continue;
+    }
     add(box, {kind: 'unsupported', type: '', question, options: []});
   }
   for (const r of el.querySelectorAll('input[type="radio"]')) {
@@ -140,7 +151,7 @@ _REQUIRED_QUESTIONS_JS = "el => {" + _COMBO_SELECTED_JS + r"""
     add(s, {kind: 'select', type: 'select', question: labelOf(s), options: [...s.options].filter(o => o.value).map(o => clean(o.textContent))});
   }
   for (const c of el.querySelectorAll('input[type="checkbox"]')) {
-    if (c.checked || c.disabled || !required(c)) continue;
+    if (c.checked || c.disabled || !required(c) || seenCheckbox.has(c)) continue;
     if (!shown(c) && !(c.labels && shown(c.labels[0]))) continue;
     add(c, {kind: 'checkbox', type: 'checkbox', question: labelOf(c), options: []});
   }
@@ -175,6 +186,8 @@ _ROLE_REF = re.compile(r'\b(role|job|position|opening|vacancy|office|team|compan
 _EEO_QUESTION = re.compile(r'\b(gender|race|ethnic\w*|veteran|disabilit\w*|sexual orientation|pronouns?)\b', re.I)
 _DECLINE_OPTION = re.compile(r"prefer not|decline|do(?: not|n't) (?:wish|want)|rather not|not to (?:say|disclose)", re.I)
 _INDIA_OPTION = re.compile(r'\s*(india|indian)\s*', re.I)
+# A "location" question about willingness or preference, not about where he is: never typed into.
+_NOT_A_PLACE = re.compile(r'relocat|willing|open to|comfortable|prefer', re.I)
 _LOCATION_QUESTION = re.compile(r'locat|\bcity\b|where.{0,30}(based|live|reside)', re.I)
 # Contact fields answered only from settings (APPLICANT_PHONE / APPLICANT_LINKEDIN_URL); unset = park.
 # The label must BE the contact field ("Phone number", "LinkedIn profile"); a question that merely
@@ -204,6 +217,40 @@ _AUTHORIZED_QUESTION = re.compile(r'authori[sz]ed to work|right to work|eligible
 _NEEDS_SPONSOR_QUESTION = re.compile(r'\b(require|need)\w*\b.{0,60}\b(sponsor|visa|work\s+permit)', re.I)
 _NEGATED_NEED = re.compile(r"(\bnot\b|n't\b|\bnever\b).{0,15}\b(require|need)", re.I)
 _WORK_STATUS = re.compile(r'authori[sz]|sponsor|visa|citizen|work permit|right to work|eligible to work|u\.?s\.? person', re.I)
+# OCI / PIO / a foreign passport: he is an Indian citizen holding an Indian passport (D:/hunt/CLAUDE.md), so these are "No".
+# "Foreign national" is relative to the job's country, so it is answered only for a job in India. A negated question, or a
+# data field about the passport (number, expiry ...), is never answered blind.
+_FOREIGN_HOLDER = re.compile(r'overseas citizen(ship)? of india|\bpio\b|foreign passport', re.I)
+# "OCI" alone is also Oracle Cloud Infrastructure: it counts as the card only beside card/status wording, and never beside
+# cloud/skill wording (those questions go to the normal path, never to a blind "No").
+_OCI = re.compile(r'\boci\b', re.I)
+_OCI_CONTEXT = re.compile(r'\b(card\w*|holder\w*|status|overseas|citizen\w*|foreign\w*|passport\w*|pio|national\w*|renew\w*|valid|expired)\b', re.I)
+_OCI_NOT_A_CARD = re.compile(r'cloud|infrastructure|oracle|experience|years?\b|certif|proficien|compute|skill|hear about|'
+                             r'architect\w*|associate|admin\w*|developer\w*|engineer\w*|kubernetes|\boke\b|professional|'
+                             r'specialist|training|course|exam\w*|badge|credential\w*', re.I)
+# "hold OCI" / "applied for OCI" with no card wording and no cloud wording could be either sense: it parks, never a blind "No".
+_OCI_HOLD_OR_APPLY = re.compile(r'\b(hold\w*|appl(?:y|ied|ying))\b', re.I)
+# "Person of Indian origin" is a descent, not the card: he IS of Indian origin, so on its own it is never answered "No".
+_PIO_DESCENT = re.compile(r'person of indian origin', re.I)
+# What is left once the holder phrases are removed: any other status joined to them ("Indian citizen or OCI", "resident, citizen
+# or OCI", "OCI or a foreign national requiring a visa", "Indian passport or OCI") is a different question, so it parks.
+_HOLDER_PHRASES = re.compile(r'overseas citizen(ship)? of india|person of indian origin|foreign national|foreign passport|\boci\b|\bpio\b', re.I)
+_HOLDER_COMPOUND = re.compile(r'\b(or|and|citizen\w*|national\w*|resident\w*|visa|permit|authori[sz]\w*|sponsor\w*|eligib\w*|'
+                              r'passport|indian?|origin|nationality)\b|/', re.I)
+_FOREIGN_NATIONAL = re.compile(r'foreign national', re.I)
+_FOREIGN_NEGATED = re.compile(r"\bnon[- ]|\bnot\b|n't\b|\bwithout\b|\bother than\b|\bexcept\b", re.I)
+_FOREIGN_DATA_FIELD = re.compile(r'number|\bno\.|expir|issued|details|\bid\b|country of|\bwhich\b|\bwhat\b|specify|name of', re.I)
+# A history / validity / plan question about the card or passport is a fact that is not in his files: it parks.
+_FOREIGN_HISTORY = re.compile(r'\bever\b|applied|\bapply\b|\bplan\w*|\bvalid\w*|expired|\brenew\w*|previous\w*|former\w*|\bhad\b|\bheld\b', re.I)
+# A card/holder word: a "PIO" question without one may mean descent, not the card.
+_CARD_WORD = re.compile(r'\bcard\w*|\bholder\w*', re.I)
+
+
+def _foreign_holder(question: str) -> bool:
+    """True when the question asks about an OCI/PIO card or a foreign passport (not Oracle Cloud Infrastructure)."""
+    if _FOREIGN_HOLDER.search(question):
+        return True
+    return bool(_OCI.search(question) and _OCI_CONTEXT.search(question) and not _OCI_NOT_A_CARD.search(question))
 _INDIA_LOCATION = re.compile(
     r'\bindia\b|\b(bengaluru|bangalore|blr|mumbai|delhi|new delhi|ncr|noida|gurgaon|gurugram|hyderabad|pune|chennai|'
     r'kolkata|ahmedabad|thane|navi mumbai|kochi|cochin|coimbatore|jaipur|chandigarh|mohali|indore|vadodara|'
@@ -259,6 +306,18 @@ def _yes_no_fact(question: str, job_country: str | None) -> str | None:
         if country is None:
             return 'park'
         return ('yes' if country == 'india' else 'no') if authorized else ('no' if country == 'india' else 'yes')
+    holder, national = _foreign_holder(question), _FOREIGN_NATIONAL.search(question)
+    if (not holder and _OCI.search(question) and _OCI_HOLD_OR_APPLY.search(question)
+            and not _OCI_NOT_A_CARD.search(question)):
+        return 'park'  # "Do you hold an OCI?": the card or an Oracle Cloud Infrastructure credential, unknowable
+    if _PIO_DESCENT.search(question) and (not holder or not _CARD_WORD.search(question)):
+        return 'park'  # descent, not the card: he IS of Indian origin
+    if (holder or national) and _FOREIGN_HISTORY.search(question):
+        return 'park'  # ever held / applied for / valid / expired / renew: a history fact, not today's status
+    if (holder or national) and not _FOREIGN_DATA_FIELD.search(question):
+        if _FOREIGN_NEGATED.search(question) or _HOLDER_COMPOUND.search(_HOLDER_PHRASES.sub(' ', question)):
+            return 'park'
+        return 'no' if holder or job_country == 'india' else 'park'
     if _WORK_STATUS.search(question):
         return 'park'  # citizenship, visa, export-control status: never left to a guess
     if _AGE_QUESTION.search(question) and not _AGE_NEGATED.search(question):
@@ -290,7 +349,7 @@ _NOT_APPLICANT_PHONE = re.compile(
     r'(?<![a-z])(emergency|referen|referee|referr|manager|guardian|parent|supervisor|spouse|alternat|secondary)'
     r'|(?<![a-z])(employers?|recruiters?|friends?|colleagues?|co-?workers?|team-?mates?|relatives?|kin|fathers?|mothers?|'
     r'siblings?|brothers?|sisters?|partner|husband|wife|nominee|hr)(?![a-z])'
-    r'|(of|for)\s+(your|his|her|their)\s+(?!own|application|interview)[a-z]', re.I)
+    r'|\b(of|for)\s+(your|his|her|their)\s+(?!own\b|application\b|interview\b)[a-z]', re.I)
 # A label that ends in a phone word ("Emergency contact phone", "Referee mobile number"): the field itself, not a
 # question that merely mentions one.
 _PHONE_TAIL = re.compile(rf'\b({_PHONE_WORD})(\s+(number|no\.?|#))?\s*(\(.*\))?\s*:?$', re.I)
@@ -328,6 +387,126 @@ def _banner_text(found) -> str:
     return re.sub(r'\s+', ' ', re.sub(r'[\x00-\x1f\x7f-\x9f]+', ' ', found)).strip()[:200].rstrip()
 
 
+# A truthfulness certification ("I certify that the facts contained in this application are true and complete ...") states
+# nothing about him beyond honesty. It is recognised by a certify/confirm/agree verb plus a truth word, and only when EVERY
+# word is truthfulness vocabulary: any other content word ("5 years", "citizen", "degree", "18") is a fact claim, so it parks.
+_CERT_VERB = re.compile(r'\b(certif(y|ies|ication)|confirm\w*|attest\w*|declar(e|es|ation)|affirm\w*|acknowledg\w*|agree\w*)\b', re.I)
+_TRUTH_WORD = re.compile(r'\b(true|accurate|correct|complete|truthful|truthfully|accuracy)\b', re.I)
+_TRUTH_CONSEQUENCE = re.compile(r'\b(termination|dismissal|disqualification|rejection|withdrawal)\s+(of\s+)?(my\s+)?'
+                                r'(employment|application|candidacy|offer)\b')
+_TRUTH_VOCABULARY = frozenset('''
+    i we hereby do does am is are be been being was were will would may might can could shall should have has had that the this
+    these those my our all any each every and or of to in on at by for with as it its if upon which such also further a an yes
+    certify certifies certification confirm confirms attest attestation declare declaration affirm acknowledge acknowledges
+    acknowledgement acknowledgment agree agrees
+    facts fact information statements statement answers answer responses response details data contained provided given
+    submitted furnished made application applications resume cv attachments attachment documents document including included
+    herein above below following submission applicant
+    true accurate correct complete truthful truthfully accuracy completely correctly accurately honest honestly
+    best knowledge belief ability understand understanding false misleading incomplete inaccurate untrue omission omissions
+    misrepresentation misrepresentations misstatement result results grounds cause disqualification rejection dismissal
+    withdrawal consideration'''.split())
+
+
+def _truth_certification(label: str) -> bool:
+    """True for a checkbox that only certifies that the application is truthful."""
+    text = _REQ_MARK.sub(' ', label or '').lower().replace('\u2019', "'")
+    if not (_CERT_VERB.search(text) and _TRUTH_WORD.search(text)):
+        return False
+    text = _TRUTH_CONSEQUENCE.sub(' ', text)
+    return all(word in _TRUTH_VOCABULARY for word in re.findall(r"[a-z']+|\d+", text))
+
+
+# Persona location tokens that are not a city to type into a location box (region, work mode, state, country).
+_NON_CITY_PLACE = re.compile(
+    r'(ncr|national capital region|remote|hybrid|on-?site|anywhere|wfh|work from home|pan[- ]india|worldwide|global|flexible|'
+    r'open to relocation|relocation|india|indian|karnataka|maharashtra|telangana|tamil nadu|kerala|gujarat|haryana|'
+    r'uttar pradesh|west bengal|rajasthan|punjab|odisha|bihar|madhya pradesh|andhra pradesh)', re.I)
+
+
+def _persona_places(location: str | None) -> tuple[list[str], str | None]:
+    """(city tokens, lower-case country) from the persona's own location text ('Noida, India / NCR / Remote').
+    Only what he gave: a region (NCR), a work mode (Remote) or a state is not a city and is never typed."""
+    text = (location or '').strip()
+    if not text:
+        return [], None
+    groups = [[p.strip() for p in group.split(',') if p.strip()] for group in re.split(r'\s*[/;|]\s*', text)]
+    country = 'india' if any(p.lower() == 'india' for g in groups for p in g) else next(
+        (g[-1].lower() for g in groups if len(g) > 1), None)
+    cities: list[str] = []
+    for group in groups:
+        for part in group:
+            part = re.sub(r'\bNCR\b', '', part, flags=re.I).strip(' -')
+            if (len(part) > 2 and not _NON_CITY_PLACE.fullmatch(part) and part.lower() != country
+                    and part.lower() not in (c.lower() for c in cities)):
+                cities.append(part)
+    if country is None and cities and _INDIA_LOCATION.search(text):
+        country = 'india'
+    return cities, country
+
+
+# His notice period is quoted as 30 days (D:/hunt/CLAUDE.md). A notice question with listed options takes the one that
+# means 30 days: an exact "30 days"/"1 month" first, then a range ending at 30 ("15-30 days", "<= 1 month"), then one that
+# straddles it, then one starting at it. "Immediate" and anything that does not contain 30 is never chosen.
+_NOTICE_QUESTION = re.compile(r'\bnotice\b', re.I)
+_NOTICE_NUMBER = r'\d+|one|two|three|four'
+_NOTICE_SPAN = re.compile(
+    r'(?P<pre><=|>=|<|>|up\s*to|within|less\s+than|fewer\s+than|under|below|max(?:imum)?(?:\s+of)?|at\s+most|no\s+more\s+than|'
+    r'more\s+than|greater\s+than|over|above|at\s+least|min(?:imum)?(?:\s+of)?)?\s*'
+    rf'\b(?P<a>{_NOTICE_NUMBER})\s*(?:-|to)?\s*(?P<b>{_NOTICE_NUMBER})?\s*(?P<plus>\+)?\s*(?P<unit>days?|weeks?|months?)\b'
+    r'(?P<post>\s+(?:or|and)\s+(?:less|fewer|below|earlier|sooner|more|above|longer|greater))?', re.I)
+_NOTICE_RANGE_END = re.compile(rf'\s*(?:-|to)\s*(?P<n>{_NOTICE_NUMBER})\s*(?P<unit>days?|weeks?|months?)\b', re.I)
+_NOTICE_NO_DAYS = re.compile(r'immediate|no notice|serving|\bnow\b|already|negotiable|buy\s?out', re.I)
+_NOTICE_WORDS = {'one': 1, 'two': 2, 'three': 3, 'four': 4}
+_NOTICE_FAR = 10 ** 6
+
+
+def _notice_days(option: str) -> tuple[int, int] | None:
+    """(shortest, longest) days an option allows; None when it names no period."""
+    text = option.lower().replace('\u2013', '-').replace('\u2014', '-').replace('\u2264', '<=').replace('\u2265', '>=')
+    if _NOTICE_NO_DAYS.search(text):
+        return None
+    m = _NOTICE_SPAN.search(text)
+    if not m:
+        return None
+    number = lambda s: int(s) if s.isdigit() else _NOTICE_WORDS[s]
+    unit = {'d': 1, 'w': 7, 'm': 30}[m['unit'][0]]
+    low = number(m['a']) * unit
+    high = number(m['b']) * unit if m['b'] else low
+    again = None if m['pre'] or m['b'] else _NOTICE_RANGE_END.match(text, m.end())
+    if again:  # "30 days to 60 days": the second pair is the upper bound
+        high = max(low, number(again['n']) * {'d': 1, 'w': 7, 'm': 30}[again['unit'][0]])
+    pre, post = (m['pre'] or '').strip(), (m['post'] or '').strip()
+    if re.match(r'<=|up|within|max|at most|no more', pre):
+        return 0, high
+    if re.match(r'<|less|fewer|under|below', pre):
+        return 0, high - 1
+    if re.match(r'>=|at least|min', pre):
+        return low, _NOTICE_FAR
+    if re.match(r'>|more|greater|over|above', pre):
+        return low + 1, _NOTICE_FAR
+    if m['plus'] or re.search(r'more|above|longer|greater', post):
+        return low, _NOTICE_FAR
+    if post:
+        return 0, high
+    return low, high
+
+
+def _notice_option(options: list[str]) -> str | None:
+    """The listed option that means a 30-day notice, or None when none does."""
+    best, best_key = None, None
+    for option in options:
+        span = _notice_days(option)
+        if not span or not span[0] <= 30 <= span[1]:
+            continue
+        low, high = span
+        rank = 0 if low == high else 1 if high == 30 else 2 if low < 30 < high else 3
+        key = (rank, high - low)
+        if best_key is None or key < best_key:
+            best, best_key = option, key
+    return best
+
+
 def _fixed_option(question: str, options: list[str], job_country: str | None) -> str | None:
     """The listed option settled by fixed facts, 'park' for a work-status or demographic question that cannot
     be answered for sure, None when these facts do not cover the question (the choice LLM then decides)."""
@@ -336,8 +515,17 @@ def _fixed_option(question: str, options: list[str], job_country: str | None) ->
     fact = _yes_no_fact(question, job_country)
     if fact == 'park':
         return india if nationality and india else 'park'
+    if fact is None and _foreign_holder(question):
+        return 'park'  # a data field about the card / passport ("which passport ...?"): never chosen for him
     if fact:
-        return next((o for o in options if re.match(rf'\s*{fact}\b', o, re.I)), None)
+        chosen = next((o for o in options if re.match(rf'\s*{fact}\b', o, re.I)), None)
+        if chosen is None and (_foreign_holder(question) or _FOREIGN_NATIONAL.search(question)):
+            return 'park'  # a status "No" with no Yes/No option to carry it: never left to the choice LLM
+        return chosen
+    if _NOTICE_QUESTION.search(question):
+        chosen = _notice_option(options)
+        if chosen:
+            return chosen
     if (nationality or _WORK_COUNTRY_QUESTION.search(question) and not _ROLE_REF.search(question)) and india:
         return india
     if _EEO_QUESTION.search(question):  # a demographic is never chosen for him: decline, or park
@@ -474,7 +662,7 @@ class HostedATSSubmitter(PlatformSubmitter):
             return tuple(parts[:2])
         return None
 
-    async def _fill_identity(self, page, form, identity, *, email, name, mode):
+    async def _fill_identity(self, page, form, identity, *, email, name, mode, _retagged=False):
         """Fill the name/e-mail/legal-name/phone fields; returns a failure reason or None.
 
         mode 'initial' always types the value; 'refill' retypes only a field that no longer holds it (the page
@@ -483,10 +671,21 @@ class HostedATSSubmitter(PlatformSubmitter):
         from hunt.config import get_settings
         parts = name.split()
         phone = get_settings().applicant_phone.strip()  # his own number only; unset = the field stays empty (never invented)
-        fields = await form.locator('input:visible').all()
+        # Bind every visible input to a stable handle BEFORE anything is typed: `input:visible >> nth(i)` is positional, and
+        # filling the phone makes the widget pick a country, which unmounts an invisible `required` input in front of it and
+        # shifts every later position (the phone's read-back then hit a different input and failed).
+        await form.evaluate("el => el.querySelectorAll('[data-hunt-f]').forEach(n => n.removeAttribute('data-hunt-f'))", timeout=5000)
+        visible = await form.locator('input:visible').all()
+        for n, field in enumerate(visible):
+            await field.evaluate("(el, n) => el.setAttribute('data-hunt-f', String(n))", n, timeout=5000)
+        fields = [form.locator(f'input[data-hunt-f="{n}"]') for n in range(len(visible))]
         for field in fields:
             if self.posting_identity(page.url) != identity:
                 return 'ats_redirect_unsupported'
+            if await field.count() != 1:
+                if mode == 'strict' and not _retagged:  # remounted since it was bound: bind again and look at every field once more
+                    return await self._fill_identity(page, form, identity, email=email, name=name, mode=mode, _retagged=True)
+                continue  # this input unmounted since it was bound (and a second look found no other)
             metadata = await field.evaluate("""el => ({type:el.type, name:el.name, id:el.id,
                 label:[...(el.labels||[])].map(x=>x.textContent).join(' '), aria:el.getAttribute('aria-label')||'',
                 required: !!el.required || el.getAttribute('aria-required')==='true'
@@ -518,11 +717,16 @@ class HostedATSSubmitter(PlatformSubmitter):
                 legal = last and last.group(1)
                 value = parts[-1] if legal and len(parts) > 1 else name.split(maxsplit=1)[1] if len(parts) > 1 else None
             if value:
+                def fail(reason, label=label, key=key, kind=metadata['type'], required=required):
+                    # Which field, never its value: the next failure must be diagnosable from the log alone.
+                    log.warning('ats_identity_failed', reason=reason, mode=mode, platform=self.platform_name,
+                                label=label[:80], key=key[:60], type=kind, required=required)
+                    return reason
                 # Widgets (intl-tel-input, Ashby) reformat a phone as it is typed: compare its digits only.
                 same = (lambda a: _phone_matches(a, value)) if is_phone else (lambda a: a == value)
                 if await field.is_disabled(timeout=5000) or await field.get_attribute('readonly', timeout=5000) is not None:
                     if not same(await field.input_value(timeout=5000)):
-                        return 'ats_prefilled_identity_mismatch'
+                        return fail('ats_prefilled_identity_mismatch')
                     continue
                 if mode != 'initial' and same(await field.input_value(timeout=5000)):
                     continue
@@ -531,13 +735,13 @@ class HostedATSSubmitter(PlatformSubmitter):
                 if mode == 'strict':
                     if optional_phone and await self._clear_optional_phone(field, 'reverted_after_fill'):
                         continue
-                    return 'ats_values_reverted_after_fill'
+                    return fail('ats_values_reverted_after_fill')
                 await field.fill(value, timeout=5000)
                 await field.blur(timeout=5000)
                 if not same(await field.input_value(timeout=5000)):
                     if optional_phone and await self._clear_optional_phone(field, 'readback_failed'):
                         continue
-                    return 'ats_field_readback_failed'
+                    return fail('ats_field_readback_failed')
         return None
 
     async def _clear_optional_phone(self, field, why: str) -> bool:
@@ -581,6 +785,29 @@ class HostedATSSubmitter(PlatformSubmitter):
             listed = []
         await form.page.keyboard.press('Escape')
         return [o for o in listed if o]
+
+    async def _pick_place(self, form, node, cities: list[str], country: str | None) -> str | None:
+        """Type each city he gave, in order, into a location box and pick the first suggestion that names that city and his
+        country. Returns the picked text, or None (box left empty) when no suggestion qualifies; nothing else is ever typed."""
+        options = form.page.locator('[role="option"]:visible')
+        for city in cities:
+            await node.click(timeout=5000)
+            await node.fill('', timeout=5000)
+            await node.press_sequentially(city, delay=40, timeout=5000)
+            try:
+                await options.first.wait_for(state='visible', timeout=8000)
+            except Exception:
+                continue  # this city lists nothing: try the next one he gave
+            await asyncio.sleep(.4)  # the suggestion list can still be filling
+            listed = [re.sub(r'\s+', ' ', t).strip() for t in await options.all_text_contents()]
+            pick = next((n for n, t in enumerate(listed) if re.match(rf'\s*{re.escape(city)}\b', t, re.I)
+                         and (re.search(rf'\b{re.escape(country)}\b', t, re.I) if country else not _FOREIGN_PLACE.search(t))), None)
+            if pick is not None:
+                await options.nth(pick).click(timeout=5000)
+                return listed[pick]
+        await node.fill('', timeout=5000)
+        await form.page.keyboard.press('Escape')
+        return None
 
     async def _answer_required(self, form, *, job, artifact, persona, blockers: list | None = None) -> bool:
         """Answer every required empty question it can; True only when nothing was left unanswered.
@@ -631,24 +858,34 @@ class HostedATSSubmitter(PlatformSubmitter):
             if not text or kind == 'unsupported':
                 park(q, 'a control HUNT cannot fill' if text else 'the question has no readable label')
                 continue
-            if _PARK_QUESTION.search(text) or _ACADEMIC_FACT.search(text):
+            # "OCI cardholder holding a foreign passport?" is a yes/no he settles himself (Indian passport); the passport
+            # number and every other record-only fact still park.
+            foreign_status = (kind in ('radio', 'yesno', 'select', 'combobox') and _foreign_holder(text)
+                              and _yes_no_fact(text, job_country) == 'no')
+            # Only the word "passport" is excused for that yes/no; a date of birth, address ... beside it still parks.
+            park_text = re.sub(r'passport', ' ', text, flags=re.I) if foreign_status else text
+            if _PARK_QUESTION.search(park_text) or _ACADEMIC_FACT.search(text):
                 park(q, 'personal data or a fact only a record can settle')
                 continue
             if kind == 'text' and _EEO_QUESTION.search(text):
                 park(q, 'demographic (EEO) question')  # never typed for him, and never left to the LLM
                 continue
-            if kind == 'autocomplete':  # Ashby location: his own city from the persona, never a guess
+            if kind == 'combobox' and not q['options'] and _LOCATION_QUESTION.search(text) and not _NOT_A_PLACE.search(text):
+                q['kind'] = kind = 'autocomplete'  # Greenhouse 'Location (City)': a react-select that lists options only once typed into
+            if kind == 'autocomplete':  # Ashby / Greenhouse location: his own city from the persona, never a guess
                 if not _LOCATION_QUESTION.search(text):
                     park(q, 'autocomplete that is not a location')
                 elif not (getattr(persona, 'location', None) or '').strip():
                     park(q, 'no location in the persona')
+                elif not _persona_places(persona.location)[0]:
+                    park(q, 'no city in the persona location')
                 else:
                     answers[i] = persona.location.strip()
             elif kind == 'checkbox':
-                if not _CONSENT_QUESTION.search(text) or _FACT_CLAIM.search(text):
-                    park(q, 'checkbox that is not a plain acknowledgement')
-                else:
+                if _truth_certification(text) or (_CONSENT_QUESTION.search(text) and not _FACT_CLAIM.search(text)):
                     answers[i] = 'checked'
+                else:
+                    park(q, 'checkbox that is not a plain acknowledgement')
             elif kind == 'text':
                 value = _contact_answer(text, q['type'], settings)
                 if value is None:
@@ -715,25 +952,25 @@ class HostedATSSubmitter(PlatformSubmitter):
                     await form.page.get_by_role('option', name=value, exact=True).first.click(timeout=5000)
                     ok = await node.evaluate("f => {" + _COMBO_SELECTED_JS + " return selectedText(f); }", timeout=5000) == value
                 elif q['kind'] == 'autocomplete':
-                    city = value.split(',')[0].strip()
-                    await node.click(timeout=5000)
-                    await node.press_sequentially(city, delay=40, timeout=5000)
-                    options = form.page.locator('[role="option"]:visible')
-                    await options.first.wait_for(state='visible', timeout=8000)
-                    await asyncio.sleep(.4)  # the suggestion list can still be filling
-                    place = value.split(',')[-1].strip().lower()
-                    listed = [t.lower() for t in await options.all_text_contents()]
-                    pick = next((n for n, t in enumerate(listed) if place in t), None)
-                    if pick is None:  # no suggestion in his own state/country: park rather than take the first one
-                        park(q, 'no suggestion in his own state or country')
+                    if not await self._pick_place(form, node, *_persona_places(value)):
+                        park(q, 'no suggestion in his own city and country')  # park rather than take the first suggestion
                         continue
-                    await options.nth(pick).click(timeout=5000)
-                    ok = bool((await node.input_value(timeout=5000)).strip())
+                    # Ashby keeps the pick in the box; a react-select clears the box and shows it as the selected value.
+                    ok = bool(await node.evaluate("f => {" + _COMBO_SELECTED_JS + " return selectedText(f) || f.value.trim(); }", timeout=5000))
                 elif q['kind'] == 'select':
                     await node.select_option(label=value, timeout=5000)
                     ok = await node.evaluate('s => s.selectedOptions[0]?.textContent.replace(/\\s+/g, " ").trim()', timeout=5000) == value
                 elif q['kind'] == 'checkbox':
-                    await node.check(timeout=5000)
+                    try:
+                        await node.check(timeout=3000)
+                    except Exception:  # a visually hidden native box under its styled label: click the label like a person would
+                        label = node.locator('xpath=ancestor::label[1]')
+                        if not await label.count():
+                            label = form.locator(f'label[for="{await node.get_attribute("id", timeout=3000) or ""}"]')
+                        if await label.count():
+                            await label.first.click(position={'x': 4, 'y': 4}, timeout=3000)  # the left edge, never a link in the label's middle
+                        else:
+                            await node.check(force=True, timeout=3000)
                     ok = await node.is_checked(timeout=5000)
                 elif q['kind'] == 'yesno':
                     button = node.locator(f'button[data-option="{value.lower()}"]')

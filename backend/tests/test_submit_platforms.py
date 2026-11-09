@@ -2233,3 +2233,317 @@ async def test_form_that_never_renders_is_unverified_not_a_browser_error(monkeyp
 def test_workday_requisition_ids_with_a_hyphen_bind_the_posting(url, expected):
     from hunt.submit.platforms import WorkdaySubmitter
     assert WorkdaySubmitter().posting_identity(url) == expected
+
+
+# ---- Live-run defects of 2026-11-09: Greenhouse phone readback, OCI, certification box, location typeahead, notice period ----
+
+_GH_COUNTRY_SHELL = ('<div class="select-shell"><input class="remix-css-requiredInput" tabindex="-1" aria-hidden="true" '
+                     'style="opacity:0;position:absolute;width:300px;height:20px"></div>')
+# Typing the number makes the widget pick the country, and the country select's invisible `required` companion input unmounts.
+_GH_COUNTRY_UNMOUNTS = ('document.getElementById("phone").addEventListener("input",()=>'
+                        'document.querySelectorAll(".remix-css-requiredInput").forEach(x=>x.remove()));')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phone_html', [_GH_PHONE_REQ, _GH_PHONE_OPT], ids=['required_phone', 'optional_phone'])
+async def test_greenhouse_phone_fill_that_unmounts_an_earlier_input_is_read_back_from_the_phone_itself(monkeypatch, tmp_path, phone_html):
+    result, seen, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='+91 9000000000',
+        html=_gh_page(extra=_GH_COUNTRY_SHELL + phone_html, hydrate_ms=300, script=_GH_PHONE_POST, tail_script=_GH_COUNTRY_UNMOUNTS),
+        after=lambda page: page.evaluate('window.postedPhone'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert seen == '+91 9000000000'      # the number really sits in the phone box (not "cleared" off a neighbour)
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_required_phone_rejected_after_an_input_unmounts_still_fails_and_logs_which_field(monkeypatch, tmp_path):
+    from structlog.testing import capture_logs
+    with capture_logs() as logs:
+        result, posted, _ = await _run_hosted(
+            monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, phone='+91 9000000000',
+            html=_gh_page(extra=_GH_COUNTRY_SHELL + _GH_PHONE_REQ, hydrate_ms=300, tail_script=_GH_COUNTRY_UNMOUNTS + _GH_PHONE_REJECT),
+            after=lambda page: page.locator('#application_confirmation').count())
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_field_readback_failed', (result.error,)
+    assert posted == 0
+    failed = [e for e in logs if e['event'] == 'ats_identity_failed']
+    assert failed and failed[0]['reason'] == 'ats_field_readback_failed' and failed[0]['key'] == 'phone' and failed[0]['type'] == 'tel'
+    assert 'phone' in failed[0]['label'].lower()
+    assert all('9000000000' not in str(e) for e in logs)       # the value is never logged
+
+
+@pytest.mark.parametrize('question,country,expected', [
+    ('Are you an Overseas Citizen of India (OCI) cardholder holding a foreign passport?', 'india', 'no'),
+    ('Are you an Overseas Citizen of India (OCI) cardholder holding a foreign passport?', 'abroad', 'no'),
+    ('Are you an Overseas Citizen of India (OCI) cardholder holding a foreign passport?', None, 'no'),
+    ('Are you a PIO (Person of Indian Origin) cardholder?', None, 'no'),
+    ('Do you hold a foreign passport?', 'abroad', 'no'),
+    ('Are you a foreign national?', 'india', 'no'),
+    ('Are you a foreign national?', 'abroad', 'park'),        # abroad he IS a foreign national
+    ('Are you a foreign national?', None, 'park'),
+    ('Are you not an OCI cardholder?', 'india', 'park'),     # a negated question is never answered blind
+    ('Are you an Indian citizen or OCI holder?', 'india', 'park'),   # he IS an Indian citizen: a compound question is never a blind "No"
+    ('Are you an Indian citizen / OCI / PIO?', 'india', 'park'),
+    ('Are you a resident, citizen or OCI of India?', 'india', 'park'),
+    ('Are you an OCI holder or a foreign national requiring a visa?', 'abroad', 'park'),
+    ('Are you an OCI holder or a foreign national requiring a visa?', 'india', 'park'),
+    ('Do you hold an Indian passport or OCI?', 'india', 'park'),
+    ('Are you a person of Indian origin?', 'india', 'park'),   # descent, not the card: he is of Indian origin
+    ('Are you an OCI cardholder?', 'india', 'no'),
+    ('Foreign passport number', 'india', None),               # a data field, not a yes/no
+    ('Do you hold a valid US passport?', 'abroad', None),
+    ('Are you a PIO (Person of Indian Origin)?', 'india', 'park'),          # descent wording without a card: never a blind "No"
+    ('Are you a PIO (Person of Indian Origin)?', None, 'park'),
+    ('Are you a Person of Indian Origin (PIO) card holder?', None, 'no'),   # the card is named: "No"
+    ('Have you ever held a foreign passport?', 'india', 'park'),            # a history fact that is not in his files
+    ('Have you applied for OCI?', 'india', 'park'),
+    ('Is your OCI card valid?', 'india', 'park'),
+    ('Has your OCI card expired or do you plan to renew it?', None, 'park'),
+    ('Which foreign passport do you hold?', 'india', None),                 # a data field, not a yes/no
+    ('What foreign passport do you hold?', 'abroad', None),
+    ('Please specify your foreign passport', None, None)])
+def test_oci_pio_and_foreign_passport_questions_are_no(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+# OCI is also Oracle Cloud Infrastructure: a skill question is never answered by the status facts.
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+@pytest.mark.parametrize('question', [
+    'Do you have hands-on experience with OCI (Oracle Cloud Infrastructure)?',
+    'Years of experience with OCI',
+    'Do you have OCI certification?',
+    'Are you proficient in OCI?',
+    'How did you hear about OCI?',
+    'Describe your experience with Oracle OCI',
+    'Have you worked on OCI Compute?',
+    'Do you have OCI skills?',
+    'Do you hold OCI Architect Associate?',                  # a certification / role with no excluded word
+    'Do you hold OCI admin role?',
+    'Do you hold OCI Developer Professional?',
+    'Have you worked with OCI Kubernetes (OKE)?'])
+def test_oci_as_oracle_cloud_infrastructure_is_not_a_status_question(question, country):
+    from hunt.submit.platforms import _yes_no_fact, _fixed_option, _foreign_holder
+    assert not _foreign_holder(question)
+    assert _yes_no_fact(question, country) is None
+    assert _fixed_option(question, ['Yes', 'No'], country) is None      # the normal path (choice LLM) decides, never a fixed "No"
+
+
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+@pytest.mark.parametrize('question', ['Do you hold an OCI?', 'Have you applied for OCI?', 'Are you applied to work with OCI teams?'])
+def test_a_bare_hold_or_apply_oci_question_parks_never_a_blind_no(question, country):
+    # card or Oracle Cloud Infrastructure credential: unknowable, so neither "No" nor the choice LLM
+    from hunt.submit.platforms import _yes_no_fact, _fixed_option
+    assert _yes_no_fact(question, country) == 'park'
+    assert _fixed_option(question, ['Yes', 'No'], country) == 'park'
+
+
+def test_foreign_passport_beside_a_record_only_fact_still_parks():
+    from hunt.submit.platforms import _PARK_QUESTION, _yes_no_fact
+    q = 'Do you hold a foreign passport? Also enter your date of birth'
+    assert _yes_no_fact(q, 'india') == 'no'
+    # the caller excuses only the word "passport": the rest of the question is still tested
+    import re
+    assert _PARK_QUESTION.search(re.sub(r'passport', ' ', q, flags=re.I))
+    assert not _PARK_QUESTION.search(re.sub(r'passport', ' ', 'Do you hold a foreign passport?', flags=re.I))
+
+
+@pytest.mark.parametrize('question,options', [
+    ('Which foreign passport do you hold?', ['USA', 'UK', 'Other']),
+    ('Do you hold a foreign passport?', ['Held', 'Not held']),     # a "No" with no Yes/No option to carry it
+    ('Are you an OCI cardholder?', ['Citizen', 'Resident'])])
+def test_a_status_fact_with_no_matching_option_parks_instead_of_asking_the_llm(question, options):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(question, options, 'india') == 'park'
+
+
+def test_oci_question_picks_the_no_option_but_a_record_only_fact_stays_parked():
+    from hunt.submit.platforms import _fixed_option, _PARK_QUESTION
+    q = 'Are you an Overseas Citizen of India (OCI) cardholder holding a foreign passport?'
+    assert _fixed_option(q, ['Yes', 'No'], 'abroad') == 'No'
+    assert _fixed_option(q, ['Yes', 'No'], None) == 'No'
+    assert _PARK_QUESTION.search('Passport number')
+
+
+@pytest.mark.parametrize('label,expected', [
+    ('I certify that the facts contained in this application, including my resume and any attachments, are true and complete to the best of my knowledge.', True),
+    ('I certify that the facts contained in this application are true and complete to the best of my knowledge, and I understand that any false or misleading statement may result in disqualification or termination of employment.', True),
+    ('I hereby declare that the information provided is accurate.', True),
+    ('Certification: I confirm the information I have provided is true and correct.', True),
+    ('I confirm I have 5 years of Python experience and that the above is true.', False),
+    ('I am a US citizen and certify that the facts are true.', False),
+    ('I certify that I am authorized to work in the United States and the facts are true.', False),
+    ('I certify that I have a degree in Computer Science.', False),
+    ('I certify that I am over 18 and the facts are true.', False),
+    ('I agree to the privacy policy.', False),                # not a truthfulness certification (the consent path owns it)
+    ('I confirm the information is not true.', False),        # a denial is not a certification
+    ('I certify that no information provided is accurate.', False),
+    ('I certify.', False)])
+def test_truthfulness_certification_checkbox_is_recognised_only_when_it_claims_no_other_fact(label, expected):
+    from hunt.submit.platforms import _truth_certification
+    assert _truth_certification(label) is expected
+
+
+@pytest.mark.parametrize('location,cities,country', [
+    ('Noida, India / NCR / Remote', ['Noida'], 'india'),
+    ('Bengaluru, Karnataka, India', ['Bengaluru'], 'india'),
+    ('Noida / Gurugram, India', ['Noida', 'Gurugram'], 'india'),
+    ('Delhi NCR, India', ['Delhi'], 'india'),
+    ('Pune', ['Pune'], 'india'),
+    ('NCR / Remote', [], None),
+    ('Remote, India', [], 'india'),
+    ('', [], None), (None, [], None)])
+def test_persona_places_gives_city_like_tokens_only(location, cities, country):
+    from hunt.submit.platforms import _persona_places
+    assert _persona_places(location) == (cities, country)
+
+
+@pytest.mark.parametrize('options,expected', [
+    (['Immediate', '15 days', '30 days', '60 days', '90 days'], '30 days'),
+    (['Immediate', '15-30 days', '30-60 days', '60-90 days'], '15-30 days'),
+    (['Immediate', '<= 1 month', '1-2 months', '3 months'], '<= 1 month'),
+    (['Immediate', 'Less than 15 days', '15-45 days', '45+ days'], '15-45 days'),
+    (['1 month', '2 months', '3 months'], '1 month'),
+    (['Less than 30 days', '30 days', 'More than 30 days'], '30 days'),
+    (['Up to 30 days', '30-60 days'], 'Up to 30 days'),
+    (['Immediate', '2 weeks', '1 month', '2 months'], '1 month'),
+    (['Immediate', '0-15 days', '60 days'], None),
+    (['Immediate', 'Serving notice', 'More than 30 days'], None),
+    (['Immediate', '30 days to 60 days', '60 days to 90 days'], '30 days to 60 days'),   # the second pair is the upper bound
+    (['Immediate', '15 days to 30 days', '60 days'], '15 days to 30 days'),
+    (['15 days to 20 days', '45 days to 60 days'], None),
+    (['Yes', 'No'], None)])
+def test_notice_period_options_pick_the_one_that_means_thirty_days(options, expected):
+    from hunt.submit.platforms import _notice_option
+    assert _notice_option(options) == expected
+
+
+def test_notice_period_only_applies_to_a_notice_question():
+    from hunt.submit.platforms import _fixed_option
+    options = ['Immediate', '15-30 days', '30-60 days']
+    assert _fixed_option('Notice Period', options, 'india') == '15-30 days'
+    assert _fixed_option('What is your notice period?', options, 'abroad') == '15-30 days'
+    assert _fixed_option('Please acknowledge the privacy notice', ['Acknowledge/Confirm'], 'india') == 'Acknowledge/Confirm'
+    assert _fixed_option('How soon can you start?', options, 'india') is None
+
+
+_NEW_ASHBY_SCRIPT = """
+const loc = document.querySelector('[role=combobox]');
+loc.addEventListener('input', () => {
+  const box = loc.parentElement.querySelector('.opts'), v = loc.value;
+  const none = document.querySelector('#no_' + v.toLowerCase());
+  const indiana = document.querySelector('#only_indiana');
+  box.innerHTML = v.length > 2 && !none ? '<div role="option">' + v + ', Illinois, United States</div><div role="option">' + v + (indiana ? ', Indiana, United States' : ', Uttar Pradesh, India') + '</div>' : '';
+  box.querySelectorAll('[role=option]').forEach(o => o.onclick = () => { loc.value = o.textContent; box.innerHTML = ''; window.locChosen = o.textContent; });
+});
+const chosen = name => { const r = document.querySelector('input[name="' + name + '"]:checked');
+  return r ? document.querySelector('label[for="' + r.id + '"]').textContent : null; };
+[...document.querySelectorAll('button')].find(b => /Submit Application/.test(b.textContent)).onclick = () => {
+  window.posted = {oci: chosen('oci'), np: chosen('np'), cert: document.querySelector('#cert').checked, loc: window.locChosen || null};
+  document.querySelector('#form').innerHTML = '<div class="ashby-application-form-success">Thanks</div>';
+};
+"""
+_CERT = 'I certify that the facts contained in this application, including my resume and any attachments, are true and complete to the best of my knowledge.'
+
+
+def _ashby_cert(text=_CERT, style='position:absolute;opacity:0', label='<label for="cert">Yes</label>'):
+    return (f'<div class="ashby-application-form-field-entry"><label {_ASHBY_REQ}>{text}</label><div>'
+            f'<input type="checkbox" id="cert" name="cert" style="{style}">{label}</div></div>')
+
+
+# A styled label whose middle is a link: the fallback click must land on the label's edge, not follow the link.
+_LINKED_LABEL = ('<label for="cert" style="display:block;position:relative;width:300px;height:24px">Yes '
+                 '<a id="termslink" href="#terms" onclick="window.linkClicked=true" '
+                 'style="position:absolute;left:30px;top:0;width:250px;height:24px;display:block"></a></label>')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', ['answers_all', 'second_city', 'fact_checkbox_parks', 'no_city_in_persona_parks', 'no_indian_suggestion_parks',
+                                      'zero_size_checkbox', 'label_with_link', 'indiana_is_not_india_parks'])
+async def test_ashby_oci_certification_notice_and_current_location(monkeypatch, tmp_path, scenario):
+    blocks = [_ashby_text('_systemfield_name', 'Full Name'), _ashby_text('_systemfield_email', 'Email', 'email'),
+              '<div class="ashby-application-form-field-entry"><label ' + _ASHBY_REQ + ' for="_systemfield_resume">Resume</label>'
+              '<input type="file" id="_systemfield_resume" required></div>',
+              _ashby_location().replace('>Location<', '>Current Location<'),
+              _ashby_radio('oci', 'Are you an Overseas Citizen of India (OCI) cardholder holding a foreign passport?', ['Yes', 'No']),
+              _ashby_radio('np', 'Notice Period', ['Immediate', '15-30 days', '30-60 days', '60+ days']),
+              _ashby_cert('I confirm I have 5 years of Python experience.' if scenario == 'fact_checkbox_parks' else _CERT,
+                          'position:absolute;width:0;height:0;opacity:0;pointer-events:none' if scenario in ('zero_size_checkbox', 'label_with_link')
+                          else 'position:absolute;opacity:0',
+                          _LINKED_LABEL if scenario == 'label_with_link' else '<label for="cert">Yes</label>')]
+    marker = {'second_city': '<i id="no_noida"></i>', 'no_indian_suggestion_parks': '<i id="no_noida"></i>',
+              'indiana_is_not_india_parks': '<i id="only_indiana"></i>'}.get(scenario, '')
+    html = ('<div id="form" role="tabpanel">' + ''.join(blocks) + marker + '<button>Submit Application</button></div><script>' + _NEW_ASHBY_SCRIPT + '</script>')
+    persona = {'second_city': 'Noida / Gurugram, India', 'no_indian_suggestion_parks': 'Noida, India / NCR / Remote',
+               'no_city_in_persona_parks': 'NCR / Remote'}.get(scenario, 'Noida, India / NCR / Remote')
+    result, posted, asked = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=html, location='Berlin, Germany',
+                                              persona_location=persona, after=lambda page: page.evaluate('window.posted ?? null'))
+    if scenario in ('answers_all', 'second_city', 'zero_size_checkbox', 'label_with_link'):
+        assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+        assert posted == {'oci': 'No', 'np': '15-30 days', 'cert': True,
+                          'loc': 'Gurugram, Uttar Pradesh, India' if scenario == 'second_city' else 'Noida, Uttar Pradesh, India'}
+        assert asked['choice'] == [] and asked['text'] == []        # all fixed facts: the LLM is never asked
+    else:
+        assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
+        assert posted is None and asked['text'] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('suggestions,expected', [
+    (['Greater Noida, Uttar Pradesh, India', 'Noida, Uttar Pradesh, India'], 'Noida, Uttar Pradesh, India'),
+    (['Greater Noida, Uttar Pradesh, India', 'New Noida, Uttar Pradesh, India'], None),    # a longer name that merely contains the city
+    (['Goat Island, Illinois, United States', 'Goan Colony, Karnataka, India'], None),     # "Goa" inside another word
+    (['Goa, India'], 'Goa, India')])
+async def test_pick_place_needs_the_suggestion_to_start_with_the_city(suggestions, expected):
+    from hunt.submit.platforms import HostedATSSubmitter
+    city = 'Goa' if 'Goa, India' in suggestions or 'Goat Island, Illinois, United States' in suggestions else 'Noida'
+
+    class Options:
+        first = MagicMock(wait_for=AsyncMock())
+        async def all_text_contents(self): return suggestions
+        def nth(self, n): return MagicMock(click=AsyncMock())
+    options = Options()
+    node = MagicMock(click=AsyncMock(), fill=AsyncMock(), press_sequentially=AsyncMock())
+    form = MagicMock()
+    form.page.locator.return_value = options
+    form.page.keyboard.press = AsyncMock()
+    got = await HostedATSSubmitter()._pick_place(form, node, [city], 'India')
+    assert got == expected
+
+
+_GH_LOCATION_SCRIPT = """
+(() => {
+  const input = document.getElementById('loc'), shell = input.closest('.select-shell'), menu = shell.querySelector('.menu'),
+        single = shell.querySelector('[class*=singleValue]'), companion = shell.querySelector('.remix-css-requiredInput');
+  input.addEventListener('input', () => {
+    const v = input.value;
+    menu.innerHTML = v.length > 2 && !document.querySelector('#no_' + v.toLowerCase()) ?
+      '<div role="option" tabindex="-1">' + v + ', Illinois, United States</div><div role="option" tabindex="-1">' + v + ', Uttar Pradesh, India</div>' : '';
+    menu.style.display = 'block';
+    menu.querySelectorAll('[role=option]').forEach(o => o.addEventListener('click', () => {
+      single.textContent = o.textContent; single.style.display = 'block'; companion.value = o.textContent; input.value = '';
+      menu.style.display = 'none'; (window.picked = window.picked || {}).loc = o.textContent; }));
+  });
+})();
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', ['answers_all', 'second_city', 'no_indian_suggestion_parks'])
+async def test_greenhouse_location_city_typeahead_oci_notice_and_certification(monkeypatch, tmp_path, scenario):
+    extra = (f'<label><input type="checkbox" id="cert" required>{_CERT}</label>'      # first: a select's invisible companion input overlays what follows it
+             + _react_select('loc', 'Location (City)', [])
+             + _react_select('q_oci', 'Are you an Overseas Citizen of India (OCI) cardholder holding a foreign passport?', ['Yes', 'No'])
+             + _react_select('q_np', 'Notice Period', ['Immediate', '15 days', '30 days', '60 days']))
+    marker = '<i id="no_noida"></i>' if scenario != 'answers_all' else ''
+    html = _gh_page(extra=extra + marker, hydrate_ms=300) + '<script>' + _RS_SCRIPT + _GH_LOCATION_SCRIPT + '</script>'
+    persona = 'Noida / Gurugram, India' if scenario == 'second_city' else 'Noida, India / NCR / Remote'
+    result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, persona_location=persona,
+                                            location='Berlin, Germany', after=lambda page: page.evaluate('window.picked || {}'))
+    if scenario == 'no_indian_suggestion_parks':
+        assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
+        assert 'loc' not in seen
+    else:
+        assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+        assert seen == {'loc': 'Noida, Uttar Pradesh, India' if scenario == 'answers_all' else 'Gurugram, Uttar Pradesh, India',
+                        'q_oci': 'No', 'q_np': '30 days'}
+        assert asked['choice'] == [] and asked['text'] == []
