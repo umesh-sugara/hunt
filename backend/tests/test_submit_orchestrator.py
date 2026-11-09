@@ -378,6 +378,12 @@ def _trusted_by_default(monkeypatch):
     monkeypatch.setattr("hunt.submit.orchestrator.platform_phase", _trusted)
 
 
+@pytest.fixture(autouse=True)
+def _cookies_present_by_default(monkeypatch):
+    """The cookie pre-check reads the real cookie dir; pre-existing tests assume a usable jar."""
+    monkeypatch.setattr("hunt.submit.orchestrator.cookies_unavailable_reason", lambda user_id, platform: None)
+
+
 @pytest.fixture
 def review_first(monkeypatch):
     from hunt.config import get_settings
@@ -1308,9 +1314,15 @@ async def _flagged_artifact(user_id: str, job_id: str, flags: list[str]) -> Tail
     return artifact
 
 
+@pytest.fixture
+def level_gate_on(monkeypatch):
+    from hunt.submit import tier_router
+    monkeypatch.setattr(tier_router, "level_gate_enabled", lambda: True)
+
+
 @pytest.mark.asyncio
 async def test_auto_submit_cycle_does_not_submit_pass_flagged_for_human(
-    review_first, auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+    level_gate_on, review_first, auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
 ):
     job = await _make_job("u1", "naukri", "Flagged Co", "fl1")
 
@@ -1335,7 +1347,7 @@ async def test_auto_submit_cycle_does_not_submit_pass_flagged_for_human(
 
 @pytest.mark.asyncio
 async def test_attempt_single_does_not_submit_pass_flagged_for_human(
-    review_first, auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+    level_gate_on, review_first, auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
 ):
     from hunt.submit.orchestrator import attempt_single
 
@@ -1367,3 +1379,769 @@ async def test_attempt_single_submits_pass_without_flags(
 
     submitter_cls.assert_called()
     assert result is not None and result.status == SubmitStatus.SUBMITTED
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-09 pipeline fixes: level gate off by default, cookie pre-check, URL pre-resolution,
+# transient LLM-output errors
+# ---------------------------------------------------------------------------
+
+import json
+import httpx
+
+
+@pytest.mark.asyncio
+async def test_auto_submit_cycle_submits_pass_flagged_for_human_when_level_gate_off(
+    review_first, auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+):
+    job = await _make_job("u1", "naukri", "Flagged Co", "off1")
+
+    async def fake_tailor(*, user_id: str, job_id: str):
+        return await _flagged_artifact(user_id, job_id, ["JD asks 10+ years"])
+
+    monkeypatch.setattr("hunt.submit.orchestrator.tailor_with_critic", fake_tailor)
+    monkeypatch.setitem(_registry(), "naukri", _patch_submitter("naukri", status=SubmitStatus.SUBMITTED))
+
+    summary = await run_daily_submits(user_id="u1", target_total_today=5)
+
+    assert summary.skipped_level == 0
+    assert summary.submitted == 1
+    row = await Application.find_one(Application.job_id == str(job.id))
+    assert row.status == SubmitStatus.SUBMITTED.value
+
+
+def test_human_flag_reason_only_when_level_gate_enabled(monkeypatch):
+    from types import SimpleNamespace
+    from hunt.submit import tier_router
+    from hunt.submit.orchestrator import _human_flag_reason
+    verdict = SimpleNamespace(flags_for_human=["JD asks 10+ years"])
+    monkeypatch.setattr(tier_router, "level_gate_enabled", lambda: False)
+    assert _human_flag_reason(verdict) is None
+    monkeypatch.setattr(tier_router, "level_gate_enabled", lambda: True)
+    assert _human_flag_reason(verdict) == "critic_flags_for_human:JD asks 10+ years"
+
+
+# --- cookie pre-check before tailoring ---------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["missing", "stale"])
+async def test_missing_or_stale_cookies_skip_before_tailoring_and_pause_platform(
+    reason, app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+):
+    from hunt.submit import orchestrator as orch
+    for i in range(3):
+        await _make_job("u1", "naukri", f"Co{i}", f"ck{i}")
+    tailored = []
+
+    async def tailor(*, user_id: str, job_id: str):
+        tailored.append(job_id)
+        return await _make_tailored_artifact(user_id, job_id)
+
+    monkeypatch.setattr(orch, "tailor_with_critic", tailor)
+    monkeypatch.setattr(orch, "cookies_unavailable_reason", lambda user_id, platform: reason)
+    warnings = []
+    monkeypatch.setattr(orch.log, "warning", lambda event, **kw: warnings.append((event, kw)))
+
+    summary = await run_daily_submits(user_id="u1", target_total_today=10)
+
+    assert tailored == []                                   # no 65-130s LLM spend
+    assert await Application.find(Application.user_id == "u1").to_list() == []   # nothing settled FAILED
+    assert summary.failed == 0
+    assert summary.skipped_cookies_missing == 3
+    assert "naukri" in summary.cookies_paused
+    assert summary.to_dict()["skipped_cookies_missing"] == 3
+    assert summary.to_dict()["cookies_paused"] == ["naukri"]
+    cookie_warnings = [w for w in warnings if w[0] == "submit_cookies_unavailable"]
+    assert len(cookie_warnings) == 1                        # one warning per platform per run
+    assert cookie_warnings[0][1]["platform"] == "naukri" and cookie_warnings[0][1]["reason"] == reason
+
+
+@pytest.mark.asyncio
+async def test_cookie_pause_is_per_platform(app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch):
+    from hunt.submit import orchestrator as orch
+    await _make_job("u1", "naukri", "NaukriCo", "pp1")
+    await _make_job("u1", "indeed", "IndeedCo", "pp2")
+    monkeypatch.setattr(orch, "cookies_unavailable_reason",
+                        lambda user_id, platform: "missing" if platform == "naukri" else None)
+    monkeypatch.setitem(_registry(), "indeed", _patch_submitter("indeed", status=SubmitStatus.READY_FOR_SUBMIT))
+    summary = await run_daily_submits(user_id="u1", target_total_today=10)
+    assert summary.cookies_paused == {"naukri"}
+    assert summary.skipped_cookies_missing == 1
+    assert summary.total_completed == 1
+
+
+# --- URL pre-resolution for hosted ATS -----------------------------------------------------
+
+def test_rewrite_gh_jid_url_is_pure():
+    from hunt.submit.orchestrator import rewrite_gh_jid_url
+    assert rewrite_gh_jid_url("https://careers.acme.com/open-roles?gh_jid=4455667&utm_source=x", "acme") == \
+        "https://job-boards.greenhouse.io/acme/jobs/4455667"
+    assert rewrite_gh_jid_url("https://careers.acme.com/open-roles", "acme") is None
+    assert rewrite_gh_jid_url("https://careers.acme.com/open-roles?gh_jid=abc", "acme") is None
+    assert rewrite_gh_jid_url("https://careers.acme.com/x?gh_jid=12", "../evil") is None
+    assert rewrite_gh_jid_url("https://careers.acme.com/x?gh_jid=12", "") is None
+
+
+def test_greenhouse_slug_candidate_from_company_name():
+    from hunt.submit.orchestrator import greenhouse_slug_candidate
+    assert greenhouse_slug_candidate("Acme, Inc.") == "acme"
+    assert greenhouse_slug_candidate("Scale AI") == "scaleai"
+    assert greenhouse_slug_candidate("") is None
+
+
+def _mock_client(handler):
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.asyncio
+async def test_preresolve_gh_jid_accepts_only_a_200_from_boards_api():
+    from types import SimpleNamespace
+    from hunt.submit import orchestrator as orch
+    from hunt.submit.platforms import hosted_ats_platform
+    seen = []
+
+    def ok(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"id": 4455667, "title": "AI Engineer", "company_name": "Acme"})
+
+    job = SimpleNamespace(source="remotive", company="Acme, Inc.", title="AI Engineer",
+                          url="https://careers.acme.com/roles?gh_jid=4455667")
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(ok) as client:
+        resolved = await orch.preresolve_submit_url(job, client=client)
+    assert resolved == "https://job-boards.greenhouse.io/acme/jobs/4455667"
+    assert hosted_ats_platform(resolved) == "greenhouse"
+    assert seen == ["https://boards-api.greenhouse.io/v1/boards/acme/jobs/4455667"]   # exactly one request
+
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(lambda r: httpx.Response(404)) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == job.url
+
+
+@pytest.mark.asyncio
+async def test_preresolve_falls_back_to_original_on_network_error_and_skips_network_otherwise():
+    from types import SimpleNamespace
+    from hunt.submit import orchestrator as orch
+    calls = []
+
+    def boom(request):
+        calls.append(request)
+        raise httpx.ConnectError("down")
+
+    orch._URL_RESOLUTION_CACHE.clear()
+    job = SimpleNamespace(source="remotive", company="Acme", url="https://careers.acme.com/roles?gh_jid=77")
+    async with _mock_client(boom) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == job.url
+        # ordinary / already-resolvable URLs never touch the network
+        for url in ("https://example.test/x1", "https://job-boards.greenhouse.io/acme/jobs/77",
+                    "https://www.naukri.com/job-listings-1"):
+            plain = SimpleNamespace(source="remotive", company="Acme", url=url)
+            assert await orch.preresolve_submit_url(plain, client=client) == url
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_preresolve_follows_grnh_se_redirect_once_and_keeps_exact_host_authority():
+    from types import SimpleNamespace
+    from hunt.submit import orchestrator as orch
+
+    def redirect_to(target):
+        def handler(request):
+            if request.url.host == "grnh.se":
+                return httpx.Response(302, headers={"Location": target})
+            return httpx.Response(200)
+        return handler
+
+    def timeout(request):
+        raise httpx.ReadTimeout("slow")
+
+    job = SimpleNamespace(source="remotive", company="Acme", url="https://grnh.se/abc123")
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(redirect_to("https://boards.greenhouse.io/acme/jobs/991")) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == "https://boards.greenhouse.io/acme/jobs/991"
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(redirect_to("https://evil.example.com/acme/jobs/991")) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == job.url
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(timeout) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == job.url
+
+
+@pytest.mark.asyncio
+async def test_daily_cycle_submits_through_preresolved_ats_url(
+    app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch
+):
+    from hunt.submit import orchestrator as orch
+    job = await _make_job("u1", "remotive", "Acme", "gh1")
+    job.url = "https://careers.acme.com/roles?gh_jid=4455667"
+    await job.save()
+    hosted = "https://job-boards.greenhouse.io/acme/jobs/4455667"
+
+    async def fake_preresolve(j, **kwargs):
+        return hosted
+
+    monkeypatch.setattr(orch, "preresolve_submit_url", fake_preresolve)
+    seen = {}
+    instance = MagicMock()
+
+    async def _submit(**kwargs):
+        seen["url"] = kwargs["job"].url
+        return SubmitResult(status=SubmitStatus.READY_FOR_SUBMIT, platform="greenhouse")
+
+    instance.submit = _submit
+    cls = MagicMock(return_value=instance)
+    cls.platform_name = "greenhouse"
+    monkeypatch.setitem(_registry(), "greenhouse", cls)
+
+    summary = await run_daily_submits(user_id="u1", target_total_today=5)
+
+    assert summary.skipped_no_submitter == 0
+    assert summary.total_completed == 1
+    assert seen["url"] == hosted                      # the submitter navigates the hosted form
+    stored = await Job.get(job.id)
+    assert stored.url == "https://careers.acme.com/roles?gh_jid=4455667"   # nothing new persisted
+
+
+# --- tailor output errors are transient ------------------------------------------------------
+
+def _validation_error():
+    from pydantic import ValidationError
+    try:
+        TailoredResume.model_validate({})
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("expected a ValidationError")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["json", "validation"])
+async def test_tailor_bad_llm_output_is_deferred_not_settled_failed(
+    kind, app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+):
+    from beanie import PydanticObjectId
+    from hunt.submit import orchestrator as orch
+    monkeypatch.setattr(orch, "_tailor_deferrals", {})
+    await _make_job("u1", "naukri", "BadJsonCo", "tj1")
+    await _make_job("u1", "naukri", "GoodCo", "tj2")
+    monkeypatch.setitem(_registry(), "naukri", _patch_submitter("naukri", status=SubmitStatus.READY_FOR_SUBMIT))
+    first = {"done": False}
+
+    async def tailor(*, user_id: str, job_id: str):
+        job = await Job.get(PydanticObjectId(job_id))
+        if job.company == "BadJsonCo":
+            first["done"] = True
+            raise json.JSONDecodeError("Expecting value", "", 0) if kind == "json" else _validation_error()
+        return await _make_tailored_artifact(user_id, job_id)
+
+    monkeypatch.setattr(orch, "tailor_with_critic", tailor)
+    summary = await run_daily_submits(user_id="u1", target_total_today=5)
+
+    assert first["done"]
+    assert summary.failed == 0
+    assert summary.tailor_deferred == 1
+    assert summary.provider_limited is False            # one bad output does not stop the cycle
+    assert summary.prepared == 1                        # the next job still ran
+    rows = await Application.find(Application.user_id == "u1").to_list()
+    assert all(r.status != SubmitStatus.FAILED.value for r in rows)
+    bad_job = await Job.find_one(Job.company == "BadJsonCo")
+    assert not any(r.job_id == str(bad_job.id) for r in rows)    # no Application row: retried next run
+
+
+@pytest.mark.asyncio
+async def test_repeated_bad_llm_output_eventually_settles_failed(
+    app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+):
+    from hunt.submit import orchestrator as orch
+    monkeypatch.setattr(orch, "_tailor_deferrals", {})
+    await _make_job("u1", "naukri", "AlwaysBadCo", "tj3")
+
+    async def tailor(*, user_id: str, job_id: str):
+        raise json.JSONDecodeError("Expecting value", "", 0)
+
+    monkeypatch.setattr(orch, "tailor_with_critic", tailor)
+    for _ in range(orch._TAILOR_DEFER_LIMIT):
+        summary = await run_daily_submits(user_id="u1", target_total_today=5)
+        assert summary.failed == 0
+    summary = await run_daily_submits(user_id="u1", target_total_today=5)
+    assert summary.failed == 1
+    row = await Application.find_one(Application.user_id == "u1")
+    assert row.status == SubmitStatus.FAILED.value and row.skip_reason == "tailor_failed:JSONDecodeError"
+
+
+@pytest.mark.asyncio
+async def test_review_first_platform_ignores_missing_cookies_because_no_browser_opens(
+    review_first, app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch
+):
+    from hunt.submit import orchestrator as orch
+    await _make_job("u1", "naukri", "QueueCo", "rv1")
+    monkeypatch.setattr(orch, "cookies_unavailable_reason", lambda user_id, platform: "missing")
+    summary = await run_daily_submits(user_id="u1", target_total_today=5)
+    assert summary.queued_for_review == 1               # packet parked for review, jar not needed
+    assert summary.skipped_cookies_missing == 0 and summary.cookies_paused == set()
+
+
+# --- review follow-ups: transient probe failures, starved candidate page, skip-row platform ---
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 403, 500, 503])
+async def test_preresolve_transient_boards_api_status_is_not_cached(status):
+    from types import SimpleNamespace
+    from hunt.submit import orchestrator as orch
+    job = SimpleNamespace(source="remotive", company="Acme", title="AI Engineer",
+                          url="https://careers.acme.com/roles?gh_jid=4455667")
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(lambda r: httpx.Response(status)) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == job.url
+    assert not orch._URL_RESOLUTION_CACHE                       # a blip is not a verdict
+    orch._URL_NEGATIVE_CACHE.clear()                            # the short negative window is its own test
+    async with _mock_client(lambda r: httpx.Response(200, json={"id": 4455667, "title": "AI Engineer", "company_name": "Acme"})) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == "https://job-boards.greenhouse.io/acme/jobs/4455667"
+    # 404 is a definite "no such board job": cached, so it is not re-probed
+    other = SimpleNamespace(source="remotive", company="Nope", url="https://careers.nope.com/r?gh_jid=9")
+    async with _mock_client(lambda r: httpx.Response(404)) as client:
+        assert await orch.preresolve_submit_url(other, client=client) == other.url
+    assert orch._URL_RESOLUTION_CACHE[orch._resolution_key(other, other.url)] == other.url
+
+
+@pytest.mark.asyncio
+async def test_preresolve_grnh_se_server_error_is_not_cached():
+    from types import SimpleNamespace
+    from hunt.submit import orchestrator as orch
+    job = SimpleNamespace(source="remotive", company="Acme", url="https://grnh.se/abc999")
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(lambda r: httpx.Response(503)) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == job.url
+    assert not orch._URL_RESOLUTION_CACHE
+    orch._URL_NEGATIVE_CACHE.clear()
+
+    def redirect(request):
+        if request.url.host == "grnh.se":
+            return httpx.Response(302, headers={"Location": "https://boards.greenhouse.io/acme/jobs/5"})
+        return httpx.Response(200)
+
+    async with _mock_client(redirect) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == "https://boards.greenhouse.io/acme/jobs/5"
+
+
+@pytest.mark.asyncio
+async def test_cookieless_candidates_beyond_the_page_do_not_starve_hosted_ats_jobs(
+    app, stub_active_hours, stub_playwright_session, zero_delay, stub_tailor, monkeypatch
+):
+    from hunt.submit import orchestrator as orch
+    for i in range(5):                                          # higher-ranked, all cookie-less (page size is 3)
+        j = await _make_job("u1", "naukri", f"CookieCo{i}", f"st{i}")
+        j.rank_score = 0.99 - i * 0.01
+        await j.save()
+    behind = await _make_job("u1", "indeed", "HostedCo", "st-gh")
+    behind.rank_score = 0.1
+    await behind.save()
+    monkeypatch.setattr(orch, "cookies_unavailable_reason",
+                        lambda user_id, platform: "missing" if platform == "naukri" else None)
+    monkeypatch.setitem(_registry(), "indeed", _patch_submitter("indeed", status=SubmitStatus.READY_FOR_SUBMIT))
+    summary = await run_daily_submits(user_id="u1", target_total_today=1)
+    assert summary.total_completed == 1
+    assert summary.candidates_considered == 6
+    assert summary.skipped_cookies_missing == 5
+
+
+@pytest.mark.asyncio
+async def test_skip_row_records_the_preresolved_platform(monkeypatch):
+    from types import SimpleNamespace
+    from hunt.submit import orchestrator as orch
+    captured = {}
+
+    class FakeApplication:
+        def __init__(self, **kw):
+            captured.update(kw)
+        async def insert(self):
+            return self
+
+    async def fake_preresolve(job, **kwargs):
+        return "https://job-boards.greenhouse.io/acme/jobs/1"
+
+    monkeypatch.setattr(orch, "Application", FakeApplication)
+    monkeypatch.setattr(orch, "preresolve_submit_url", fake_preresolve)
+    job = SimpleNamespace(id="j1", source="remotive", url="https://careers.acme.com/r?gh_jid=1", company="Acme")
+    await orch._persist_skip(user_id="u1", job=job, tier=SubmitTier.SKIP, status=SubmitStatus.BLACKLISTED,
+                             skip_reason="x")
+    assert captured["platform"] == "greenhouse"
+
+
+# --- round 1 (2026-11-09): wrong-company guard, network bounds, human flags, deferral streak ---------
+
+def _gh_job(**kw):
+    from types import SimpleNamespace
+    base = dict(source="remotive", company="Acme", title="Senior AI Engineer",
+                url="https://careers.acme.com/roles?gh_jid=4455667")
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def _posting(**kw):
+    body = {"id": 4455667, "title": "Senior AI Engineer", "company_name": "Acme Inc"}
+    body.update(kw)
+    return lambda request: httpx.Response(200, json=body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("posting,expected_rewrite", [
+    ({}, True),                                                          # same title, same company
+    ({"title": "senior  AI-Engineer!"}, True),                          # casefold / punctuation / spaces
+    ({"title": "Senior AI Engineer Remote"}, False),                    # contains, but 3/4 < 80% overlap
+    ({"title": "Staff Product Designer"}, False),                       # a different role at that slug
+    ({"company_name": "Totally Different Corp"}, False),                # slug collision: another company
+    ({"company_name": ""}, False),                                      # no company in the answer: park
+    ({"id": 999}, False),                                               # answer is for a different posting
+    ({"title": ""}, False),                                             # no title to decide on: park
+])
+async def test_preresolve_gh_jid_rewrites_only_when_posting_matches_job(posting, expected_rewrite):
+    from hunt.submit import orchestrator as orch
+    job = _gh_job()
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(_posting(**posting)) as client:
+        resolved = await orch.preresolve_submit_url(job, client=client)
+    assert resolved == ("https://job-boards.greenhouse.io/acme/jobs/4455667" if expected_rewrite else job.url)
+
+
+def test_title_and_company_matchers():
+    from hunt.submit.orchestrator import _company_matches, _titles_match
+    assert _titles_match("Machine Learning Engineer", "machine learning engineer")
+    assert _titles_match("a b c d e", "a b c d")                         # contained, 4/5 = 80%
+    assert not _titles_match("a b c d e", "a b c")                      # 3/5
+    assert not _titles_match("a b c", "c b a")                          # same words, not contained in order
+    assert not _titles_match("", "Engineer")
+    assert _company_matches("Scale AI", "scaleai")
+    assert _company_matches("Acme Robotics", "Acme, Inc.")
+    assert not _company_matches("Meta", "Metabase")
+    assert not _company_matches("", "Acme")
+
+
+@pytest.mark.asyncio
+async def test_preresolve_posting_with_no_job_title_never_rewrites():
+    from hunt.submit import orchestrator as orch
+    job = _gh_job(title="")
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(_posting()) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == job.url
+
+
+@pytest.mark.asyncio
+async def test_preresolve_malformed_200_body_is_inconclusive_not_cached():
+    from hunt.submit import orchestrator as orch
+    job = _gh_job()
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(lambda r: httpx.Response(200, content=b"<html>not json")) as client:
+        assert await orch.preresolve_submit_url_checked(job, client=client) == (job.url, False)
+    assert not orch._URL_RESOLUTION_CACHE
+
+
+@pytest.mark.asyncio
+async def test_preresolve_inconclusive_probe_is_negative_cached_for_a_short_while(monkeypatch):
+    from hunt.submit import orchestrator as orch
+    now = [1000.0]
+    monkeypatch.setattr(orch, "_url_clock", lambda: now[0])
+    job = _gh_job()
+    orch._URL_RESOLUTION_CACHE.clear()
+    orch._URL_NEGATIVE_CACHE.clear()
+    hits = []
+
+    def outage(request):
+        hits.append(1)
+        return httpx.Response(503)
+
+    async with _mock_client(outage) as client:
+        assert await orch.preresolve_submit_url_checked(job, client=client) == (job.url, False)
+        assert len(hits) == 1
+        now[0] += orch._URL_NEGATIVE_TTL - 1                # still inside the window: no new probe
+        assert await orch.preresolve_submit_url_checked(job, client=client) == (job.url, False)
+        assert len(hits) == 1
+        now[0] += 2                                         # window over: probe again
+        assert await orch.preresolve_submit_url_checked(job, client=client) == (job.url, False)
+        assert len(hits) == 2
+    assert not orch._URL_RESOLUTION_CACHE                   # never a verdict
+
+    async with _mock_client(_posting()) as client:          # recovery inside a fresh window is not blocked forever
+        now[0] += orch._URL_NEGATIVE_TTL + 1
+        resolved, definite = await orch.preresolve_submit_url_checked(job, client=client)
+    assert definite and resolved != job.url
+    assert not orch._URL_NEGATIVE_CACHE
+
+
+def test_gh_jid_id_must_be_ascii_digits():
+    from hunt.submit.orchestrator import rewrite_gh_jid_url
+    assert rewrite_gh_jid_url("https://careers.acme.com/x?gh_jid=４５", "acme") is None   # full-width digits
+    assert rewrite_gh_jid_url("https://careers.acme.com/x?gh_jid=%C2%B2", "acme") is None          # superscript two
+    assert rewrite_gh_jid_url("https://careers.acme.com/x?gh_jid=45", "acme") is not None
+
+
+@pytest.mark.asyncio
+async def test_preresolve_whole_probe_is_bounded_by_the_deadline(monkeypatch):
+    import asyncio
+    from hunt.submit import orchestrator as orch
+    monkeypatch.setattr(orch, "_URL_PROBE_DEADLINE", 0.05)
+    job = _gh_job()
+    orch._URL_RESOLUTION_CACHE.clear()
+
+    async def slow(request):
+        await asyncio.sleep(5)
+        return httpx.Response(200)
+
+    async with _mock_client(slow) as client:
+        resolved = await asyncio.wait_for(orch.preresolve_submit_url_checked(job, client=client), 2)
+    assert resolved == (job.url, False)
+    assert not orch._URL_RESOLUTION_CACHE
+
+
+@pytest.mark.asyncio
+async def test_preresolve_grnh_se_follows_at_most_three_redirects():
+    from types import SimpleNamespace
+    from hunt.submit import orchestrator as orch
+    hits = []
+
+    def chain(request):
+        hits.append(str(request.url))
+        return httpx.Response(302, headers={"Location": f"https://grnh.se/hop{len(hits)}"})
+
+    job = SimpleNamespace(source="remotive", company="Acme", title="x", url="https://grnh.se/start")
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(chain) as client:
+        assert await orch.preresolve_submit_url_checked(job, client=client) == (job.url, False)
+    assert len(hits) == 4                                  # the link plus 3 redirects, then it gives up
+    orch._URL_NEGATIVE_CACHE.clear()
+
+    def two_hops(request):
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "https://grnh.se/mid"})
+        if request.url.path == "/mid":
+            return httpx.Response(302, headers={"Location": "https://boards.greenhouse.io/acme/jobs/7"})
+        return httpx.Response(200)
+
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(two_hops) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == "https://boards.greenhouse.io/acme/jobs/7"
+
+
+@pytest.mark.asyncio
+async def test_preresolve_cached_only_never_touches_the_network():
+    from hunt.submit import orchestrator as orch
+    job = _gh_job()
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"id": 4455667, "title": "Senior AI Engineer", "company_name": "Acme"})
+
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(handler) as client:
+        assert await orch.preresolve_submit_url_checked(job, client=client, cached_only=True) == (job.url, False)
+        assert calls == []                                 # miss: no probe, and not a settled answer
+        hosted = "https://job-boards.greenhouse.io/acme/jobs/4455667"
+        assert await orch.preresolve_submit_url(job, client=client) == hosted
+        n = len(calls)
+        assert await orch.preresolve_submit_url_checked(job, client=client, cached_only=True) == (hosted, True)
+        assert len(calls) == n                             # hit served from the cache
+        plain = _gh_job(url="https://www.naukri.com/job-listings-1", source="naukri")
+        assert await orch.preresolve_submit_url_checked(plain, cached_only=True) == (plain.url, True)
+
+
+# --- human flags with the level gate off -------------------------------------------------------
+
+@pytest.mark.parametrize("flag", [
+    "Resume fabricates a Kubernetes role", "invented employer", "unsupported claim: 8 years of Rust",
+    "skill not in persona", "Not in the persona: Go", "overclaims leadership", "False degree", "misleading title",
+    "unverifiable metric",
+])
+def test_human_flag_reason_blocks_non_level_flags_even_with_level_gate_off(monkeypatch, flag):
+    from types import SimpleNamespace
+    from hunt.submit import tier_router
+    from hunt.submit.orchestrator import _human_flag_reason
+    monkeypatch.setattr(tier_router, "level_gate_enabled", lambda: False)
+    assert _human_flag_reason(SimpleNamespace(flags_for_human=["JD asks 10+ years", flag])) == f"critic_flags_for_human:{flag}"
+
+
+@pytest.mark.parametrize("flag", ["JD asks 10+ years", "Staff-level role", "seniority mismatch: needs 7 yrs", ""])
+def test_human_flag_reason_ignores_pure_level_flags_with_level_gate_off(monkeypatch, flag):
+    from types import SimpleNamespace
+    from hunt.submit import tier_router
+    from hunt.submit.orchestrator import _human_flag_reason
+    monkeypatch.setattr(tier_router, "level_gate_enabled", lambda: False)
+    assert _human_flag_reason(SimpleNamespace(flags_for_human=[flag])) is None
+
+
+@pytest.mark.asyncio
+async def test_auto_submit_cycle_parks_fabrication_flag_even_when_level_gate_off(
+    review_first, auto_submit_mode, app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+):
+    job = await _make_job("u1", "naukri", "Flagged Co", "off2")
+
+    async def fake_tailor(*, user_id: str, job_id: str):
+        return await _flagged_artifact(user_id, job_id, ["unsupported claim: 8 years of Rust"])
+
+    monkeypatch.setattr("hunt.submit.orchestrator.tailor_with_critic", fake_tailor)
+    submitter_cls = _patch_submitter("naukri", status=SubmitStatus.SUBMITTED)
+    monkeypatch.setitem(_registry(), "naukri", submitter_cls)
+
+    summary = await run_daily_submits(user_id="u1", target_total_today=5)
+
+    assert summary.submitted == 0
+    submitter_cls.assert_not_called()
+    row = await Application.find_one(Application.job_id == str(job.id))
+    assert row.status == SubmitStatus.NEEDS_HUMAN_REVIEW.value
+    assert row.skip_reason == "critic_flags_for_human:unsupported claim: 8 years of Rust"
+
+
+# --- tailor deferral streak ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_five_consecutive_tailor_deferrals_break_the_run(
+    app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+):
+    from hunt.submit import orchestrator as orch
+    monkeypatch.setattr(orch, "_tailor_deferrals", {})
+    for i in range(8):
+        await _make_job("u1", "naukri", f"BadCo{i}", f"streak{i}")
+    calls = []
+    warnings = []
+
+    async def tailor(*, user_id: str, job_id: str):
+        calls.append(job_id)
+        raise json.JSONDecodeError("Expecting value", "", 0)
+
+    monkeypatch.setattr(orch, "tailor_with_critic", tailor)
+    monkeypatch.setattr(orch.log, "warning", lambda event, **kw: warnings.append(event))
+    summary = await run_daily_submits(user_id="u1", target_total_today=8)
+
+    assert len(calls) == 5                                  # the sixth job is never tailored
+    assert summary.tailor_deferred == 5 and summary.failed == 0
+    assert warnings.count("tailor_deferral_streak_break") == 1
+    assert await Application.find(Application.user_id == "u1").to_list() == []
+
+
+@pytest.mark.asyncio
+async def test_a_successful_tailor_resets_the_deferral_streak(
+    app, stub_active_hours, stub_playwright_session, zero_delay, monkeypatch
+):
+    from beanie import PydanticObjectId
+    from hunt.submit import orchestrator as orch
+    monkeypatch.setattr(orch, "_tailor_deferrals", {})
+    for i in range(9):
+        j = await _make_job("u1", "naukri", f"Mix{i}", f"mix{i}")
+        j.rank_score = 0.9 - i * 0.01
+        await j.save()
+    monkeypatch.setitem(_registry(), "naukri", _patch_submitter("naukri", status=SubmitStatus.READY_FOR_SUBMIT))
+    warnings = []
+
+    async def tailor(*, user_id: str, job_id: str):
+        job = await Job.get(PydanticObjectId(job_id))
+        # four bad, one good, four bad: never five in a row
+        if job.company != "Mix4":
+            raise json.JSONDecodeError("Expecting value", "", 0)
+        return await _make_tailored_artifact(user_id, job_id)
+
+    monkeypatch.setattr(orch, "tailor_with_critic", tailor)
+    monkeypatch.setattr(orch.log, "warning", lambda event, **kw: warnings.append(event))
+    summary = await run_daily_submits(user_id="u1", target_total_today=20)
+
+    assert summary.tailor_deferred == 8 and summary.prepared == 1
+    assert "tailor_deferral_streak_break" not in warnings
+
+
+# --- round 2: company-less postings, streamed size cap, per-job cache key, no settle on a blip ---
+
+@pytest.mark.asyncio
+async def test_preresolve_parks_a_matching_title_when_the_posting_names_no_company():
+    from hunt.submit import orchestrator as orch
+    job = _gh_job()                                       # "Senior AI Engineer" at "Acme"
+    orch._URL_RESOLUTION_CACHE.clear()
+    body = {"id": 4455667, "title": "Senior AI Engineer"}  # no company_name: cannot prove it is Acme's board
+    async with _mock_client(lambda r: httpx.Response(200, json=body)) as client:
+        assert await orch.preresolve_submit_url_checked(job, client=client) == (job.url, True)
+    for company in (None, "", "   ", 7):
+        orch._URL_RESOLUTION_CACHE.clear()
+        body = {"id": 4455667, "title": "Senior AI Engineer", "company_name": company}
+        async with _mock_client(lambda r: httpx.Response(200, json=body)) as client:
+            assert await orch.preresolve_submit_url(job, client=client) == job.url
+    orch._URL_RESOLUTION_CACHE.clear()
+    body = {"id": 4455667, "title": "Senior AI Engineer", "company_name": "Acme"}
+    async with _mock_client(lambda r: httpx.Response(200, json=body)) as client:
+        assert await orch.preresolve_submit_url(job, client=client) == "https://job-boards.greenhouse.io/acme/jobs/4455667"
+
+
+@pytest.mark.asyncio
+async def test_preresolve_stops_reading_an_oversized_body_at_the_cap():
+    from hunt.submit import orchestrator as orch
+    job = _gh_job()
+    pulled = []
+
+    class Endless(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(50):
+                pulled.append(1)
+                yield b"x" * 1_000_000
+
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(lambda r: httpx.Response(200, stream=Endless())) as client:
+        assert await orch.preresolve_submit_url_checked(job, client=client) == (job.url, False)
+    assert len(pulled) <= 4                                # cap is ~2 MB: never pulls the whole stream
+    assert not orch._URL_RESOLUTION_CACHE
+
+
+@pytest.mark.asyncio
+async def test_preresolve_cache_is_per_job_not_per_url():
+    from hunt.submit import orchestrator as orch
+    first, second = _gh_job(), _gh_job(title="Plumber")        # same URL, different posting claimed
+    body = {"id": 4455667, "title": "Senior AI Engineer", "company_name": "Acme"}
+    hosted = "https://job-boards.greenhouse.io/acme/jobs/4455667"
+    orch._URL_RESOLUTION_CACHE.clear()
+    async with _mock_client(lambda r: httpx.Response(200, json=body)) as client:
+        assert await orch.preresolve_submit_url(first, client=client) == hosted
+        assert await orch.preresolve_submit_url(second, client=client) == second.url   # not first's verdict
+        assert await orch.preresolve_submit_url_checked(second, client=client, cached_only=True) == (second.url, True)
+        assert await orch.preresolve_submit_url_checked(first, client=client, cached_only=True) == (hosted, True)
+
+
+@pytest.mark.asyncio
+async def test_attempt_single_does_not_settle_the_job_on_an_inconclusive_probe(app, monkeypatch):
+    from hunt.submit import orchestrator as orch
+    job = await _make_job("u1", "remotive", "Acme", "blip1")
+    job.url = "https://careers.acme.com/roles?gh_jid=4455667"
+    await job.save()
+    probes = []
+
+    async def blip(client_, job_, url, host):
+        probes.append(url)
+        return url, False                                   # 503 / timeout: no verdict
+
+    orch._URL_RESOLUTION_CACHE.clear()
+    monkeypatch.setattr(orch, "_probe_submit_url", blip)
+    assert await orch.attempt_single(user_id="u1", job_id=str(job.id)) is None
+    assert len(probes) == 1                                 # one probe: no second one to write a skip row
+    assert await Application.find(Application.user_id == "u1").to_list() == []   # nothing settled
+
+    async def settled(client_, job_, url, host):
+        return url, True                                    # a definite "not Greenhouse": really unsupported
+
+    orch._URL_NEGATIVE_CACHE.clear()                        # the blip's 60s window is its own test
+    orch._URL_RESOLUTION_CACHE.clear()
+    monkeypatch.setattr(orch, "_probe_submit_url", settled)
+    row = await orch.attempt_single(user_id="u1", job_id=str(job.id))
+    assert row is not None and row.skip_reason == "no_submitter"
+
+
+@pytest.mark.asyncio
+async def test_persist_skip_never_probes_the_network(app, monkeypatch):
+    from hunt.submit import orchestrator as orch
+    job = await _make_job("u1", "remotive", "Acme", "blip2")
+    job.url = "https://careers.acme.com/roles?gh_jid=4455667"
+    await job.save()
+    probes = []
+
+    async def probe(client_, job_, url, host):
+        probes.append(url)
+        return url, False
+
+    orch._URL_RESOLUTION_CACHE.clear()
+    monkeypatch.setattr(orch, "_probe_submit_url", probe)
+    row = await orch._persist_skip(user_id="u1", job=job, tier=SubmitTier.SKIP, status=SubmitStatus.FAILED,
+                                   skip_reason="x")
+    assert probes == [] and row.platform == "remotive"

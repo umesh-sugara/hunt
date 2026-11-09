@@ -571,17 +571,74 @@ def test_ats_resume_word_limit():
 
 @pytest.mark.asyncio
 async def test_flags_for_human_block_auto_submit(monkeypatch):
+    # level flags block auto-submit only while LEVEL_GATE_ENABLED is on (2026-11-06); the gate is read through
+    # hunt.submit.tier_router.level_gate_enabled (the same switch submit/orchestrator.py uses)
     from unittest.mock import AsyncMock
     from hunt.apply.models import CriticVerdict
     out = _out(bullets=["Built LangGraph agents with Python"])
     attempt = AsyncMock()
     monkeypatch.setattr("hunt.submit.orchestrator.attempt_single", attempt)
     flagged = CriticVerdict(verdict="pass", score=.95, issues=[], flags_for_human=["JD asks 10+ years"])
+    monkeypatch.setattr("hunt.submit.tier_router.level_gate_enabled", lambda: True)
     await _run_flow(monkeypatch, _gate_persona(), [out], [flagged], "Python LangGraph role", submit_after_pass=True)
     attempt.assert_not_awaited()
+    monkeypatch.setattr("hunt.submit.tier_router.level_gate_enabled", lambda: False)
+    flagged = CriticVerdict(verdict="pass", score=.95, issues=[], flags_for_human=["JD asks 10+ years"])
+    await _run_flow(monkeypatch, _gate_persona(), [out], [flagged], "Python LangGraph role", submit_after_pass=True)
+    attempt.assert_awaited_once()
+    attempt.reset_mock()
+    monkeypatch.setattr("hunt.submit.tier_router.level_gate_enabled", lambda: True)
     clean = CriticVerdict(verdict="pass", score=.95, issues=[])
     await _run_flow(monkeypatch, _gate_persona(), [out], [clean], "Python LangGraph role", submit_after_pass=True)
     attempt.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["Resume fabricates a Kubernetes role", "unsupported claim: 8 years of Rust",
+                                  "skill not in the persona: Go", "misleading employer name"])
+async def test_non_level_flags_block_auto_submit_even_with_level_gate_off(monkeypatch, flag):
+    from unittest.mock import AsyncMock
+    from hunt.apply.models import CriticVerdict
+    out = _out(bullets=["Built LangGraph agents with Python"])
+    attempt = AsyncMock()
+    monkeypatch.setattr("hunt.submit.orchestrator.attempt_single", attempt)
+    monkeypatch.setattr("hunt.submit.tier_router.level_gate_enabled", lambda: False)
+    flagged = CriticVerdict(verdict="pass", score=.95, issues=[], flags_for_human=["JD asks 10+ years", flag])
+    await _run_flow(monkeypatch, _gate_persona(), [out], [flagged], "Python LangGraph role", submit_after_pass=True)
+    attempt.assert_not_awaited()
+
+
+def test_blocking_human_flag_rules():
+    from hunt.apply.orchestrator import blocking_human_flag
+    assert blocking_human_flag(["JD asks 10+ years"], gate_on=False) is None
+    assert blocking_human_flag([" ", ""], gate_on=True) is None
+    assert blocking_human_flag(["JD asks 10+ years", "x"], gate_on=True) == "JD asks 10+ years"
+    assert blocking_human_flag(["Staff level", "Unverifiable metric"], gate_on=False) == "Unverifiable metric"
+    assert blocking_human_flag(None, gate_on=False) is None
+
+
+@pytest.mark.parametrize("flag", [
+    "Not supported by persona", "fake degree", "Exaggerated leadership scope", "made-up employer", "lied about tenure",
+    "Title inflation", "Role requires US work authorization", "Requires security clearance",
+    "Senior role requires US work authorization", "Staff level; fake degree", "unverifiable metric", "something odd",
+    "Overstated senior experience", "Misrepresents years at Acme", "Embellished staff-level scope", "Padded years of experience",
+    "Contradicts persona on seniority", "Cannot verify 8 years of Kubernetes", "Can't verify senior title",
+    "Senior titles don't match persona", "Years of experience doesn't match resume", "Seniority mismatch with persona facts",
+    "Unsupportable principal-level claim", "Senior level requires Kubernetes", "7 years at Google",
+])
+def test_blocking_human_flag_parks_anything_that_is_not_known_level_wording(flag):
+    from hunt.apply.orchestrator import blocking_human_flag
+    assert blocking_human_flag(["JD asks 10+ years", flag], gate_on=False) == flag
+
+
+@pytest.mark.parametrize("flag", [
+    "JD asks 10+ years", "Staff-level role", "seniority mismatch: needs 7 yrs", "Principal engineer scope",
+    "Senior level, above persona years", "role is above level", "Overqualified for this role", "Under-qualified: needs level 5",
+    "Requires 10+ years of experience", "Principal / Staff level",
+])
+def test_blocking_human_flag_lets_known_level_wording_rank_only(flag):
+    from hunt.apply.orchestrator import blocking_human_flag
+    assert blocking_human_flag([flag], gate_on=False) is None
 
 
 def test_unsupported_senior_is_stripped_before_the_gate():

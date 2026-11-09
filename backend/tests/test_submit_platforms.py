@@ -1028,7 +1028,7 @@ async def test_ashby_auto_submit_answers_phone_choices_and_yes_no(monkeypatch, t
               _ashby_radio('py', 'How many years of Python experience do you have?', ['0 - 3 years', '3 - 5 years', '5+ years']),
               _ashby_yesno('adult', 'Are you at least 18 years of age?'),
               _ashby_yesno('auth', 'Are you legally authorized to work in the country in which the job you are applying for is located?'),
-              _ashby_yesno('visa', 'Will you now or in the future require employment visa sponsorship to work in the country?'),
+              _ashby_yesno('visa', 'Will you now or in the future require employment visa sponsorship?'),
               _ashby_yesno('office', 'Are you able to join us in office 3 days / week?'),
               _ashby_text('why', 'Why are you interested in joining Acme?', tag='textarea')]
     if scenario == 'link_question':
@@ -1099,7 +1099,7 @@ def test_job_country_only_when_the_location_is_plain(location, expected):
     ('Are you legally authorized to work in the United States?', 'india', 'no'),
     ('Do you require visa sponsorship to work in the US?', 'india', 'yes'),
     ('Are you authorized to work in India?', 'abroad', 'yes'),
-    ('Are you authorized to work in the US without sponsorship?', 'india', 'no'),
+    ('Are you authorized to work in the US without sponsorship?', 'india', 'park'),     # not a template: parks
     ('Are you authorized to work here, and will you require sponsorship?', 'india', 'park'),
     ('Are you a U.S. person under export control regulations?', 'india', 'park'),
     ('What is your citizenship?', 'india', 'park'),
@@ -1162,7 +1162,10 @@ async def test_lever_radio_question_title_is_read_from_application_label():
 
 # Second review (2026-11-08): every work-status answer must fail closed.
 @pytest.mark.parametrize('location,expected', [
-    ('Jaipur', 'india'), ('Kochi, Kerala', 'india'), ('Remote, IN', 'india'), ('Thane', 'india'), ('BLR', 'india'),
+    ('Jaipur', 'india'), ('Kochi, Kerala', 'india'), ('Thane', 'india'), ('BLR', 'india'),
+    # ", IN" / "IN" is Indiana unless an Indian place is named too (third review BLOCK).
+    ('Remote, IN', None), ('Indianapolis, IN', None), ('Fishers, IN', None), ('IN', None), ('Lafayette, IN, United States', 'abroad'),
+    ('Bengaluru, IN', 'india'), ('Delhi, NY', None),
     ('Multiple locations', None), ('Work from home', None), ('Distributed', None), ('Remote-first', None),
     ('Palo Alto, CA', 'abroad'), ('Zurich, Switzerland', 'abroad'), ('Somewhere Unknown', None)])
 def test_job_country_unknown_places_park(location, expected):
@@ -1170,18 +1173,51 @@ def test_job_country_unknown_places_park(location, expected):
     assert _job_country(location) == expected
 
 
+@pytest.mark.parametrize('question', [
+    'Will you require sponsorship?', 'Would you need visa sponsorship?',
+    'Are you authorized to work in the country where this role is located?', 'Are you a foreign national?'])
+@pytest.mark.parametrize('location', ['Indianapolis, IN', 'Fishers, IN', 'Remote, IN'])
+def test_indiana_job_location_never_answers_work_status_as_india(question, location):
+    from hunt.submit.platforms import _fixed_option, _job_country, _yes_no_fact
+    country = _job_country(location)
+    assert country is None
+    assert _yes_no_fact(question, country) in ('park', None)
+    assert _fixed_option(question, ['Yes', 'No'], country) in ('park', None)
+
+
+@pytest.mark.parametrize('question', [
+    'Can you legally work in the United States?', 'Are you legally allowed to be employed in the United States?',
+    'Are you eligible for employment in the US without restriction?', 'Immigration status',
+    'Are you subject to export control restrictions?', 'Do you hold an H-1B?', 'What are your work rights?'])
+def test_work_status_detector_gaps_park(question):
+    from hunt.submit.platforms import _fixed_option, _yes_no_fact
+    assert _yes_no_fact(question, 'india') == 'park'
+    assert _fixed_option(question, ['Yes', 'No'], 'india') == 'park'
+
+
+@pytest.mark.parametrize('question', [
+    'Citizenship of Iran or Syria', 'Nationality other than Indian', 'Do you hold any other citizenship?',
+    'Are you not a citizen of India?'])
+def test_nationality_dropdown_parks_for_sanction_negated_or_other_wordings(question):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(question, ['India', 'Iran', 'Syria'], None) == 'park'
+    assert _fixed_option('Nationality', ['India', 'Iran'], None) == 'India'
+    assert _fixed_option('Country of citizenship', ['India', 'Iran'], None) == 'India'
+
+
 @pytest.mark.parametrize('question,country,expected', [
     ('Are you authorized to work in the U.S.?', 'india', 'no'),
-    ('Are you authorized to work in the U.S. without sponsorship?', 'india', 'no'),
+    ('Are you authorized to work in the U.S. without sponsorship?', 'india', 'park'),
     ('Are you authorized to work in the U.S.A.?', 'india', 'no'),
     ('Are you authorized to work in Italy?', 'india', 'no'),
     ('Do you have the right to work in Brazil?', 'india', 'no'),
     ('Do you have the right to work in Narnia?', 'india', 'park'),
     ('Will you require sponsorship to work in Mexico?', 'india', 'yes'),
     ('Will you require sponsorship to work in Atlantis?', 'india', 'park'),
-    ('Are you authorized to work in the country in which you currently reside?', 'abroad', 'yes'),
+    ('Are you authorized to work in the country in which you currently reside?', 'abroad', 'park'),   # not an enumerated place
     ('Do you not require sponsorship?', 'india', 'park'),
-    ('DO YOU WANT TO JOIN US? Are you authorized to work in the country where this role is located?', 'india', 'yes'),
+    # a lead-in question beside it (round 2): the one answer cannot settle both, so it parks
+    ('DO YOU WANT TO JOIN US? Are you authorized to work in the country where this role is located?', 'india', 'park'),
 ])
 def test_yes_no_fact_fails_closed(question, country, expected):
     from hunt.submit.platforms import _yes_no_fact
@@ -1211,7 +1247,7 @@ def test_consent_checkbox_with_a_second_claim_parks(label):
 # ---- Live-run defects of 2026-11-08 (Greenhouse hydration/react-select, Ashby legal names/location, Lever glyphs/captcha) ----
 
 async def _run_hosted(monkeypatch, tmp_path, *, provider, url, html, location='Bengaluru, India', persona_location=None,
-                      phone='', linkedin='', answers=None, choices=None, route=None, after=None, timeout=40):
+                      phone='', linkedin='', answers=None, choices=None, route=None, after=None, timeout=40, shot=None):
     """Run the real submitter in AUTO mode against a local HTML page that mimics a hosted ATS form."""
     import asyncio
     from types import SimpleNamespace
@@ -1246,7 +1282,7 @@ async def _run_hosted(monkeypatch, tmp_path, *, provider, url, html, location='B
     monkeypatch.setattr(screening_qa, 'choose_options', choose)
     async def emit(**kwargs): asked['events'].append(kwargs)
     monkeypatch.setattr(event_bus, 'emit', emit)
-    monkeypatch.setattr(platforms, 'take_confirmation_screenshot', AsyncMock(return_value=tmp_path / 'proof.png'))
+    monkeypatch.setattr(platforms, 'take_confirmation_screenshot', shot or AsyncMock(return_value=tmp_path / 'proof.png'))
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
         try:
@@ -1854,11 +1890,13 @@ def test_phone_readback_compares_digits_only(actual, expected, match):
 
 
 @pytest.mark.parametrize('question,country,expected', [
-    ('Do you need a work visa?', 'india', 'no'),
-    ('Do you need a work visa?', 'abroad', 'yes'),
-    ('Will you require a visa / work permit to work in Germany?', 'india', 'yes'),
-    ('Will you require a visa or work permit to work in India?', 'abroad', 'no'),
-    ('Will you require a visa / work permit to work in the country where this role is located?', 'india', 'no'),
+    ('Do you need a work visa?', 'india', 'park'),      # round 3: only the sponsorship templates answer; "work visa" wording parks
+    ('Do you need a work visa?', 'abroad', 'park'),
+    ('Will you require a visa / work permit to work in Germany?', 'india', 'park'),
+    ('Will you require a visa or work permit to work in India?', 'abroad', 'park'),
+    ('Will you require a visa / work permit to work in the country where this role is located?', 'india', 'park'),
+    ('Will you require visa sponsorship to work in Germany?', 'india', 'yes'),
+    ('Would you need sponsorship to work in India?', 'abroad', 'no'),
     ('Do you need a work visa?', None, 'park'),
     ("I don't need a work visa", 'india', 'park'),
     ('I don’t need a work visa', 'india', 'park'),      # curly apostrophe is the same negation
@@ -2559,3 +2597,628 @@ async def test_greenhouse_location_city_typeahead_oci_notice_and_certification(m
         assert seen == {'loc': 'Noida, Uttar Pradesh, India' if scenario == 'answers_all' else 'Gurugram, Uttar Pradesh, India',
                         'q_oci': 'No', 'q_np': '30 days'}
         assert asked['choice'] == [] and asked['text'] == []
+
+
+# ---- Live-run defects of 2026-11-09 (second batch): work-authorization wording, sanctioned countries, silent parks, diagnostics, navigation ----
+
+_BASETEN_AUTH = 'Do you currently have unrestricted work authorization in the United States?'
+
+
+@pytest.mark.parametrize('question,country,expected', [
+    (_BASETEN_AUTH, 'india', 'no'),
+    (_BASETEN_AUTH, 'abroad', 'no'),                       # the question names the US: it is about the US whatever the job is
+    (_BASETEN_AUTH, None, 'no'),
+    ('Are you currently authorized to work in the U.S.?', 'india', 'no'),
+    ('Are you currently legally authorised to work in the United Kingdom?', 'india', 'no'),
+    ('Do you have valid work authorization for Canada?', 'india', 'no'),
+    ('Do you currently have full employment authorisation in Germany?', None, 'no'),
+    ('Do you have legal work authorization in the US?', 'india', 'no'),
+    ('Do you currently have unrestricted work authorization in India?', 'abroad', 'yes'),
+    ('Do you have work authorization in India?', None, 'yes'),
+    ('Do you have work authorization in the country where this role is located?', 'india', 'yes'),
+    ('Do you have work authorization in the country where this role is located?', None, 'park'),
+    # compound, negated, or about a place we cannot vouch for: still parks
+    ('Do you have unrestricted work authorization in the US and require sponsorship?', 'india', 'park'),
+    ('Do you have work authorization in the US that does not require sponsorship?', 'india', 'park'),
+    ('Do you have work authorization in India or the US?', 'india', 'park'),
+    ('Do you have work authorization in Atlantis?', 'india', 'park'),
+    ('Are you not authorized to work in the U.S.?', 'india', 'park'),
+    ("Aren't you authorized to work in the United States?", 'india', 'park'),
+    ('Do you have a work authorization document?', 'india', 'park'),
+])
+def test_yes_no_fact_work_authorization_wording(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+def test_baseten_work_authorization_yesno_picks_no():
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(_BASETEN_AUTH, ['Yes', 'No'], 'india') == 'No'
+    assert _fixed_option('Are you currently authorized to work in the U.S.?', ['Yes', 'No'], 'india') == 'No'
+
+
+_SANCTIONED = ('Please indicate whether you are either a citizen or resident of any of the following countries: '
+               'Cuba, Iran, North Korea, Syria or Crimea Region of Ukraine.')
+
+
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+@pytest.mark.parametrize('question', [
+    _SANCTIONED,
+    'Are you a national or resident of Iran, Syria, Cuba or North Korea?',
+    'Are you a citizen or resident of Russia, Belarus or Venezuela?',
+    'Are you a citizen or national of Cuba/Iran/Syria?',
+    'Are you a resident of Cuba and Iran?'])
+def test_sanctioned_country_question_is_no(question, country):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == 'no'
+
+
+@pytest.mark.parametrize('question', [
+    'Are you a citizen or resident of India, Cuba or Iran?',                 # India is in the list: he IS a citizen
+    'Which country are you a citizen or resident of: Cuba, Iran, Syria?',    # asks WHICH
+    'What is your country of citizenship? Cuba, Iran, Syria or Other',
+    'Are you NOT a citizen or resident of Cuba, Iran, Syria or North Korea?',  # negated
+    'Have you ever been a citizen or resident of Cuba or Iran?',             # a history fact
+    'Are you a citizen of Russia?',                                           # one country only: the narrow rule does not apply
+    'Are you a U.S. person, or a citizen of Cuba or Iran?',                  # export-control status beside it
+    'Are you authorized to work in Cuba or Iran?',
+    'Are you or any member of your family a citizen or resident of Cuba, Iran, North Korea or Syria?',   # about other people
+    'Do you have any relatives who are residents of Iran or Syria?',
+    'Is your employer a resident of Cuba or Iran?',
+    'Does your spouse or a parent hold citizenship of Cuba or Iran?',
+    'Is any household member a national of Iran or Syria?',
+    'Have you resided in Iran or Syria in the last 5 years?',                # a history / time-window fact
+    'Did you live in Iran or Syria during the past 3 years?',
+    'Have you lived in Cuba or Iran?',
+    'Do you plan to relocate to Cuba or Iran, where you would be a resident?'])
+def test_sanctioned_country_rule_stays_narrow(question):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, 'india') == 'park'
+
+
+@pytest.mark.parametrize('options,expected', [
+    (['Yes', 'No'], 'No'),
+    (['I am a citizen or resident of one of these countries', 'I am not a citizen or resident of any of these countries'],
+     'I am not a citizen or resident of any of these countries'),
+    (['None of the above', 'Cuba', 'Iran'], 'None of the above'),
+    (['Not applicable', 'Yes'], 'Not applicable'),
+    (['I am a citizen or resident of one of these countries', 'Prefer not to answer'], 'park'),   # no option that means No
+    (['Yes', 'Maybe'], 'park'),
+    (['I am not sure', 'Yes', 'No'], 'No'),                       # "not sure" is never the No answer
+    (['I am not sure', 'Yes'], 'park'),
+    (['I do not know', "Don't know", 'Prefer not to say'], 'park'),
+    (['Cuba', 'Iran', 'Syria'], 'park')])
+def test_sanctioned_country_option_choice(options, expected):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(_SANCTIONED, options, 'india') == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('options,picked', [
+    (['Yes', 'No'], 'No'),
+    (['I am a citizen or resident of one of these countries', 'I am not a citizen or resident of any of these countries'],
+     'I am not a citizen or resident of any of these countries'),
+    (['I am a citizen or resident of one of these countries', 'Prefer not to answer'], None)])
+async def test_greenhouse_sanctioned_country_combobox(monkeypatch, tmp_path, options, picked):
+    extra = _react_select('q_sanction', _SANCTIONED, options)
+    html = _gh_page(extra=extra, hydrate_ms=300) + '<script>' + _RS_SCRIPT + '</script>'
+    result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html,
+                                            after=lambda page: page.evaluate('window.picked || {}'))
+    assert asked['choice'] == []                                     # a fixed fact: the choice LLM is never asked
+    if picked:
+        assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+        assert seen == {'q_sanction': picked}
+    else:
+        assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
+        assert seen == {}
+
+
+@pytest.mark.asyncio
+async def test_not_ready_form_with_no_blockers_logs_the_required_fields_the_filler_cannot_see(monkeypatch, tmp_path):
+    from structlog.testing import capture_logs
+    # Every control the filler collects gets answered; a required date input is one it never collects.
+    extra = ('<label for="why">Why us?<input id="why" aria-required="true"></label>'
+             '<label for="start">Earliest start date<input id="start" type="date" required></label>')
+    with capture_logs() as logs:
+        result, _, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL,
+                                             html=_gh_page(extra=extra, hydrate_ms=300))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    review = [e for e in logs if e['event'] == 'ats_manual_review']
+    assert review and review[0]['blockers'] == ['Earliest start date [unseen]: required field the filler cannot see'], review
+    events = [e for e in asked['events'] if e.get('kind') == 'submit_manual_review']
+    assert events and events[0]['payload']['blockers'] == [
+        {'question': 'Earliest start date', 'kind': 'unseen', 'reason': 'required field the filler cannot see'}]
+
+
+@pytest.mark.asyncio
+async def test_not_ready_form_with_nothing_to_name_still_logs_a_fallback_blocker(monkeypatch, tmp_path):
+    from structlog.testing import capture_logs
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_UNANSWERED_REQUIRED_JS', 'el => []')       # nothing nameable, yet the form is not ready
+    extra = ('<label for="why">Why us?<input id="why" aria-required="true"></label>'
+             '<label for="start">Earliest start date<input id="start" type="date" required></label>')
+    with capture_logs() as logs:
+        result, _, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL,
+                                             html=_gh_page(extra=extra, hydrate_ms=300))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    review = [e for e in logs if e['event'] == 'ats_manual_review']
+    assert review and len(review[0]['blockers']) == 1 and 'no empty required field found' in review[0]['blockers'][0], review
+    events = [e for e in asked['events'] if e.get('kind') == 'submit_manual_review']
+    assert events and events[0]['payload']['blockers'][0]['kind'] == 'unseen'
+
+
+@pytest.mark.asyncio
+async def test_unanswered_required_labels_are_capped_at_ten_labels_of_120_chars():
+    from playwright.async_api import async_playwright
+    from hunt.submit.platforms import _UNANSWERED_REQUIRED_JS
+    fields = ''.join(f'<label for="d{i}">{i}-{"x" * 300}<input id="d{i}" type="date" required></label>' for i in range(14))
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.set_content(f'<form>{fields}</form>')
+            labels = await page.locator('form').evaluate(_UNANSWERED_REQUIRED_JS)
+        finally:
+            await browser.close()
+    assert len(labels) == 10 and all(0 < len(label) <= 120 for label in labels)
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_resume_readback_failure_keeps_a_screenshot(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_RESUME_READBACK_SECONDS', 1.5)
+    result, _, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=_gh_page(hydrate_ms=300, resume=_GH_RESUME_GROUP + _GH_COVER_CHIP_GROUP))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_resume_readback_failed', (result.error,)
+    assert result.confirmation_screenshot_path == str(tmp_path / 'proof.png')
+
+
+@pytest.mark.asyncio
+async def test_unverified_application_form_keeps_a_screenshot(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_FORM_WAIT_MS', 1500)
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html='<div id="app">empty shell</div>')
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_application_form_unverified', (result.error,)
+    assert result.confirmation_screenshot_path == str(tmp_path / 'proof.png')
+
+
+@pytest.mark.asyncio
+async def test_a_failing_screenshot_never_hides_the_failure_reason(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_FORM_WAIT_MS', 1500)
+
+    async def boom(*args, **kwargs):
+        raise OSError('disk full')
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html='<div id="app">empty shell</div>',
+                                     shot=boom)
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_application_form_unverified', (result.error,)
+    assert result.confirmation_screenshot_path is None
+
+
+def test_navigation_retry_pause_is_long_enough_for_a_slow_machine():
+    from hunt.submit import platforms
+    assert platforms._GOTO_RETRY_SECONDS >= 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('abort', ['namenotresolved', 'connectionreset', 'timedout'])
+async def test_navigation_error_is_retried_once_before_failing(monkeypatch, tmp_path, abort):
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_GOTO_RETRY_SECONDS', 1)
+    calls = []
+
+    async def route(route_):
+        calls.append(route_.request.url)
+        if len(calls) == 1:
+            await route_.abort(abort); return True               # the first hop: a transient network error
+        return False
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL,
+                                     html=_ashby_minimal_page("document.querySelector('#form').innerHTML = "
+                                                              "'<div class=\"ashby-application-form-success-container\">Done</div>';"),
+                                     route=route)
+    assert len(calls) >= 2
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+
+
+@pytest.mark.asyncio
+async def test_navigation_error_that_persists_fails_after_exactly_one_retry(monkeypatch, tmp_path):
+    from hunt.submit import platforms
+    monkeypatch.setattr(platforms, '_GOTO_RETRY_SECONDS', 1)
+    calls = []
+
+    async def route(route_):
+        calls.append(route_.request.url)
+        await route_.abort('namenotresolved'); return True
+    result, _, _ = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html='', route=route)
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_browser_error:Error', (result.error,)
+    assert len(calls) == 2
+
+
+# ---- Allow-listed work-authorization and sanctioned-country answers (2026-11-09): anything that could be untrue parks ----
+
+_PARK_NEVER_AUTO = [
+    'Are you not eligible to work in India?',
+    'Are you ineligible to work in India?',
+    'Do you not have the right to work in India?',
+    'Do you lack the right to work in India?',
+    'Are you not legally permitted to work in India?',
+    "Don't you have the right to work in India?",
+    'Please confirm that you do NOT have the right to work in India',
+    'Is there anything that prevents you from being legally authorized to work in India?',
+    'Is there any reason you cannot be authorized to work in India?',
+    'Are you un-authorized to work in India?',
+    'Are you authorised to work in India? If not, explain.',
+    'Are you authorized to work in India only on a student visa?',
+    'Are you eligible to work in India on an H-1B?',
+    'Within the last five years, were you a resident of Iran or Syria?',
+    'Were you a citizen or resident of Iran or Syria at any time since 2020?',
+    'Was your previous residence in Iran or Syria?',
+    'Is your father a citizen of Cuba or Iran?',
+    'Are your dependents citizens of Cuba or Iran?',
+    'Do you have any business partners who are citizens or residents of Iran or Syria?',
+    'Are you acting on behalf of a citizen or resident of Iran or Syria?',
+    'Are you legally authorized to work in India, and are you a citizen or resident of Iran or Syria?',
+    'Were you born in Iran or Syria?',
+    'Are you located in Iran or Syria?',
+]
+
+
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+@pytest.mark.parametrize('question', _PARK_NEVER_AUTO)
+def test_unsafe_authorization_and_sanction_wording_parks_never_auto(question, country):
+    from hunt.submit.platforms import _yes_no_fact, _fixed_option
+    assert _yes_no_fact(question, country) == 'park'
+    assert _fixed_option(question, ['Yes', 'No'], country) == 'park'     # and never left to the choice LLM
+
+
+@pytest.mark.parametrize('question,country,expected', [
+    ('Are you legally authorized to work in India?', 'abroad', 'yes'),
+    ('Are you currently authorized to work in the U.S.?', 'india', 'no'),
+    ('Do you currently have unrestricted work authorization in the United States?', 'india', 'no'),
+    ('Are you authorized to work in the United States without sponsorship?', 'india', 'park'),
+    ('Are you authorized to work in the United States without the need for visa sponsorship?', 'india', 'park'),
+    ('Please indicate whether you are authorized to work in India', 'abroad', 'yes'),
+    ('Please confirm if you are eligible to work in the United Kingdom', 'india', 'no'),
+    ('Do you have the right to work in India?', None, 'yes'),
+    ('Are you legally permitted to work in Germany?', 'india', 'no'),
+    ('Are you permitted to work in India?', 'india', 'yes'),
+    # one named country, but an extra clause or a second country: parks
+    ('Are you authorized to work in India or the United States?', 'india', 'park'),
+    ('Are you authorized to work in the US and the UK?', 'india', 'park'),
+    ('Are you authorized to work in India and also able to relocate?', 'india', 'park'),
+    ('Are you authorized to work in India without a visa?', 'india', 'park'),
+    ('Are you authorized to work in India on a temporary basis?', 'india', 'park'),
+    ('Are you authorized to work in India (any status)?', 'india', 'park'),
+    ('Are you authorized to work in India with sponsorship?', 'india', 'park'),
+    ('I am authorized to work in India', 'india', 'park'),
+    ('Are you permitted to work in the Cuba or Iran?', 'india', 'park'),
+])
+def test_plain_authorization_questions_still_answer(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+@pytest.mark.parametrize('question', [
+    _SANCTIONED,
+    'Please indicate whether you are a citizen or resident of Cuba, Iran, North Korea or Syria.',
+    'Are you either a citizen or national of Iran or Syria?',
+])
+def test_plain_sanctioned_country_question_is_no(question):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, 'india') == 'no'
+
+
+@pytest.mark.parametrize('question', [
+    'Are you currently a citizen or resident of Iran or Syria and based remotely?',
+    'Are you a citizen or resident of Iran or Syria from birth?',
+    'Are you a former resident of Iran or Syria?',
+    'Are you a citizen of Iran or Syria through descent?',
+    'Are you a resident of Iran or Syria, or do you have ties to either?',
+    'Are you or your spouse a citizen or resident of Iran or Syria?',
+    'Are you an affiliate of a company in Iran or Syria?',
+    'Are you a customer or client of an entity in Iran or Syria?',
+    'Is anyone in your household a resident of Iran or Syria?',
+    'Do you travel to Iran or Syria?',
+    'Has your connection to Iran or Syria ended?',
+    'Are you a resident of Iran or Syria since last year?',
+    'Do you live in Iran or Syria and work remotely?',
+    'Where are you a citizen or resident: Iran or Syria?',
+])
+def test_sanctioned_country_wording_with_extra_subject_or_time_parks(question):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, 'india') == 'park'
+
+
+@pytest.mark.parametrize('question', ['Are you a citizen of Iran or Syria?', 'Where were you born: Iran or Syria?',
+                                      'Any ties to Cuba, Iran or Syria?', 'Which of Iran or Syria have you visited?'])
+def test_any_question_naming_two_sanctioned_countries_never_reaches_the_llm(question):
+    from hunt.submit.platforms import _yes_no_fact, _fixed_option
+    assert _yes_no_fact(question, 'india') in ('park', 'no')
+    assert _yes_no_fact(question, 'india') is not None
+    assert _fixed_option(question, ['Yes', 'No'], 'india') in ('park', 'No')
+
+
+@pytest.mark.parametrize('options,expected', [
+    (['No idea', 'No'], 'No'),
+    (['no.', 'Yes'], 'no.'),
+    (['No idea'], 'park'),
+    (['No, but I have family there', 'Yes'], 'park'),
+    (['I am not a citizen, but I am a resident of one of these', 'Yes'], 'park'),
+    (['I am no longer a citizen or resident of any of these countries', 'Yes'], 'park'),
+    (['None of the above', 'Yes'], 'None of the above'),
+    (['Not applicable', 'Yes'], 'Not applicable'),
+    (['I am not a citizen nor resident of the listed countries', 'Yes'], 'park'),     # only the exact sentence is taken
+    (['I am not a citizen or resident of any of these countries.', 'Yes'], 'I am not a citizen or resident of any of these countries.'),
+    (['I am not a citizen or resident of any of these countries, except Cuba', 'Yes'], 'park'),
+    (['None of the above, I prefer not to say', 'Yes'], 'park'),
+    (['Yes', 'Prefer not to say'], 'park'),
+])
+def test_sanctioned_option_picker_is_exact_or_parks(options, expected):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(_SANCTIONED, options, 'india') == expected
+
+
+# ---- Round 2 review: the work-authorization country slot is an allow-list, a lead-in question parks, options and sanction nouns are strict ----
+
+_COUNTRY_SLOT_PARKS = [
+    'Are you authorized to work in countries outside India?',
+    'Are you authorized to work in locations outside India?',
+    'Are you authorized to work in India as a foreign national?',
+    'Are you authorized to work in India as a dependent?',
+    'Are you authorized to work in India as an OCI holder?',
+    'Are you authorized to work in India as a permanent resident?',
+    'Are you authorized to work in India as a green card holder?',
+    'Are you authorized to work in India with a green card?',
+    'Are you authorized to work in India with a work permit?',
+    'Are you authorized to work in India on an employment pass?',
+    'Are you authorized to work in India under TN status?',
+    'Are you authorized to work in India under a Blue Card?',
+    'Are you authorized to work in India for a foreign employer?',
+    'Are you authorized to work in the country where you were born?',
+    'Are you authorized to work in the country of your birth?',
+    'Are you authorized to work in the country where your family lives?',
+    'Are you authorized to work in the country where you studied?',
+    'Are you authorized to work in your home country?',
+    'Are you authorized to work in the country of your citizenship?',
+    'Are you authorized to work in the country of your nationality?',
+    'Are you authorized to work in the above locations?',
+    'Are you authorized to work in the locations listed?',
+    'Are you authorized to work in these locations?',
+    'Are you authorized to work in all of these locations?',
+    'Are you authorized to work in another country?',
+    'Are you authorized to work in a different country?',
+    'Are you authorized to work in any other country?',
+    'Are you authorized to work beyond India?',
+    'Do you have work authorization in countries outside India?',
+    'Do you have the right to work in your home country?',
+    'Are you authorized to work in the us?',
+]
+
+
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+@pytest.mark.parametrize('question', _COUNTRY_SLOT_PARKS)
+def test_authorization_country_slot_is_an_allow_list(question, country):
+    from hunt.submit.platforms import _yes_no_fact, _fixed_option
+    assert _yes_no_fact(question, country) == 'park'
+    assert _fixed_option(question, ['Yes', 'No'], country) == 'park'
+
+
+@pytest.mark.parametrize('lead', [
+    'Have you been convicted of a felony?', 'Have you ever been terminated from a job?', 'Do you have a disability?',
+    'Are you related to an employee of the company?', 'DO YOU WANT TO JOIN US?'])
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+def test_authorization_after_an_unrelated_lead_in_question_parks(lead, country):
+    from hunt.submit.platforms import _yes_no_fact, _fixed_option
+    question = f'{lead} Are you authorized to work in India?'
+    assert _yes_no_fact(question, country) == 'park'
+    assert _fixed_option(question, ['Yes', 'No'], country) == 'park'
+
+
+@pytest.mark.parametrize('question,country,expected', [
+    ('Are you authorized to work in India?', 'abroad', 'yes'),
+    ('Are you authorized to work in the U.S.?', 'india', 'no'),
+    ('Are you authorized to work in the US?', 'india', 'no'),
+    ('Are you authorized to work in the United Kingdom?', 'india', 'no'),
+    ('Are you authorized to work in the country in which the job is located?', 'india', 'yes'),
+    ('Are you authorized to work in the country where this role is located?', 'abroad', 'no'),
+    ('Are you authorized to work in the country in which the job you are applying for is located?', 'india', 'yes'),
+    ('Are you authorized to work in the country in which you currently reside?', 'abroad', 'park'),   # not an enumerated place
+    ('Are you authorized to work in the country where you live?', 'abroad', 'park'),
+    ('Please confirm whether you are authorized to work in India', 'abroad', 'yes'),
+    ('Do you have the right to work in Bengaluru?', 'abroad', 'yes'),
+])
+def test_authorization_allow_list_still_answers_named_places(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+_AUTH_INDIA = 'Are you legally authorized to work in India?'
+
+
+@pytest.mark.parametrize('options', [
+    ['Yes, I need sponsorship', 'Yes, I am authorized'],
+    ['Yes, with sponsorship', 'No'],
+    ['Yes, but only on a visa', 'No'],
+    ['Yep', 'Nope'],
+])
+def test_work_status_option_picker_never_guesses(options):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(_AUTH_INDIA, options, 'india') == 'park'
+
+
+def test_work_status_us_question_with_no_matching_option_parks():
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option('Are you authorized to work in the United States?', ['Yes', 'Nope'], 'india') == 'park'
+
+
+@pytest.mark.parametrize('question,options,expected', [
+    (_AUTH_INDIA, ['Yes, I am authorized to work in India', 'No, I am not'], 'park'),     # round 3: only an option that IS "Yes" / "No"
+    (_AUTH_INDIA, ['Yes', 'No'], 'Yes'),
+    (_AUTH_INDIA, ['No', 'Yes.'], 'Yes.'),
+    ('Will you require sponsorship to work in the US?', ['Yes, I will require sponsorship', 'No, I will not'], 'park'),
+    ('Will you require sponsorship to work in the US?', ['Yes', 'No'], 'Yes'),
+    ('Are you authorized to work in the United States without sponsorship?', ['Yes, without sponsorship', 'No, I do not'], 'park'),
+])
+def test_work_status_option_picker_takes_only_an_exact_yes_or_no(question, options, expected):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(question, options, 'india') == expected
+
+
+def test_work_status_option_with_a_qualifier_the_question_never_used_parks():
+    from hunt.submit.platforms import _fixed_option
+    # fact is "no" (not authorized in the US); the only "No..." option adds "I need sponsorship", which the question never asked
+    assert _fixed_option('Are you authorized to work in the United States?', ['Yes', 'No, I need sponsorship'], 'india') == 'park'
+
+
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+@pytest.mark.parametrize('question', [
+    'Are you an Iranian or Syrian national?',
+    'Are you a resident of Cuba?',
+    'Are you a resident of Cuba and India?',
+    'Do you reside in Cuba?',
+    'Are you a Cuban citizen?',
+    'Are you a North Korean national?',
+])
+def test_one_sanctioned_name_beside_a_status_word_parks(question, country):
+    from hunt.submit.platforms import _yes_no_fact, _fixed_option
+    assert _yes_no_fact(question, country) == 'park'
+    assert _fixed_option(question, ['Yes', 'No'], country) == 'park'
+
+
+def test_a_sanctioned_demonym_with_no_status_word_is_not_a_work_status_question():
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact('Do you have experience with Russian-language content?', 'india') is None
+
+
+# ---- Round 3: strict allow-list, park by default (2026-11-09) ----
+
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+@pytest.mark.parametrize('question', [
+    # the labels the reviewers listed, in authorization and sponsorship form
+    'Are you authorized to work outside India?',
+    'Will you require sponsorship to work in countries outside India?',
+    'Are you a foreign national authorized to work in India?',
+    'Do you require visa sponsorship as a foreign national?',
+    'Do you require sponsorship for a dependent visa?',
+    'Are you authorized to work in India as a dependent of a visa holder?',
+    'Will you need sponsorship to work in India as an OCI?',
+    'Do you hold OCI and are you authorized to work in India?',
+    'Do you hold a green card?',
+    'Are you authorized to work in India on a green card?',
+    'Do you have a work permit for India?',
+    'Are you authorized to work in your home country?',
+    'Do you have the right to work in your country of birth?',
+    'Are you authorized to work in the country of your citizenship?',
+    'Are you authorized to work in the locations listed?',
+    'Are you authorized to work in any of the listed locations?',
+    'Have you been convicted of a felony? Are you authorized to work in India?',
+    'Have you been convicted of a felony? Will you require visa sponsorship?',
+    'Do you hold any citizenship of Iran, Syria?',
+    'Will you require sponsorship if you are a citizen of Iran or Syria?',
+    'Will you require sponsorship in order to work in India?',
+    'Are you entitled to work in India?',
+    'Are you able to work in India?',
+    'Are you legally able to work in India?',
+    'Are you authorized to work in IN?',                                   # Indiana, not India
+    'Are you authorized to work in the us?',
+    'Are you authorized to work in India and the United States?',
+    'Do you require sponsorship to work in India or the US?',
+    'Do you not require sponsorship?',
+    'Do you need a work visa?',
+])
+def test_round3_everything_outside_the_templates_parks(question, country):
+    from hunt.submit.platforms import _yes_no_fact, _fixed_option
+    assert _yes_no_fact(question, country) == 'park'
+    assert _fixed_option(question, ['Yes', 'No'], country) == 'park'     # never None: the choice LLM never decides a work-status fact
+
+
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+@pytest.mark.parametrize('question', [
+    'Are you an Iranian or Syrian national?',
+    'Are you a resident of Cuba?',
+    'Are you Iranian?',
+    'Do you hold any citizenship of Iran, Syria?',
+    'Do you reside in Iran or Syria?',
+    'Do you reside in, or hold citizenship of, Sudan or Syria?',
+    'Do you live in Cuba or North Korea?',
+    'Are you a citizen or resident of Cuba, Iran, Narnia?',          # a name that is not a sanctioned country
+    'Are you a citizen or resident of Cuba, Iran, India?',
+    'Are you a citizen or resident of Cuba?',                         # a list needs two names
+    'Are you a citizen or resident of Cuba, Iran and also a US person?',
+    'Have you been convicted of a felony? Are you a citizen or resident of Cuba, Iran?',
+    'Are you a Crimean resident?',
+])
+def test_round3_sanction_labels_outside_the_template_park(question, country):
+    from hunt.submit.platforms import _yes_no_fact, _fixed_option
+    assert _yes_no_fact(question, country) == 'park'
+    assert _fixed_option(question, ['Yes', 'No'], country) == 'park'
+    assert _fixed_option(question, ['Yes', 'No', 'None of the above'], country) == 'park'
+
+
+@pytest.mark.parametrize('question,options,country,expected', [
+    ('Are you legally authorized to work in India?', ['Yes, as a U.S. citizen', 'No'], 'india', 'park'),
+    ('Are you legally authorized to work in India?', ['Yes', 'Nope'], 'india', 'Yes'),
+    ('Are you legally authorized to work in the United States?', ['Yes', 'Nope'], 'india', 'park'),
+    ('Will you require visa sponsorship to work in the United States?', ['Yes (I will)', 'No'], 'india', 'park'),
+    ('Are you a citizen or resident of Cuba, Iran, North Korea, Syria?', ['Yes', 'Nope'], 'india', 'park'),
+    ('Are you a citizen or resident of Cuba, Iran, North Korea, Syria?', ['Yes', 'No'], 'india', 'No'),
+    ('Are you a citizen or resident of Cuba, Iran, North Korea, Syria?', ['Cuba', 'Iran'], 'india', 'park'),
+    ('Are you a citizen or resident of Cuba, Iran, North Korea, Syria?', ['Yes', 'None of the above'], 'india', 'None of the above'),
+    ('Are you a citizen or resident of Cuba, Iran, North Korea, Syria?', ['Yes', 'Not applicable'], 'india', 'Not applicable'),
+    ('Are you a citizen or resident of Cuba, Iran, North Korea, Syria?',
+     ['Yes', 'I am not a citizen or resident of any of these countries'], 'india', 'I am not a citizen or resident of any of these countries'),
+    ('Are you a citizen or resident of Cuba, Iran, North Korea, Syria?', ['Yes', 'None of the above, thanks'], 'india', 'park'),
+])
+def test_round3_option_picker_takes_only_an_exact_option_else_parks(question, options, country, expected):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(question, options, country) == expected
+
+
+@pytest.mark.parametrize('question,country,expected', [
+    ('Are you legally authorized to work in India?', 'india', 'yes'),
+    ('Are you legally authorized to work in India?', 'abroad', 'yes'),
+    ('Are you legally authorized to work in India? *', None, 'yes'),
+    ('Please confirm whether you are legally authorized to work in India (required)', None, 'yes'),
+    ('You are eligible to work in India', None, 'yes'),
+    ('Do you have the legal right to work in India?', None, 'yes'),
+    ('Do you have authorization to work in Bengaluru?', None, 'yes'),
+    ('Are you legally authorized to work in the country where this role is located?', 'india', 'yes'),
+    ('Are you legally authorized to work in the country where this role is located?', 'abroad', 'no'),
+    ('Are you legally authorized to work in the country where this role is located?', None, 'park'),
+    ('Will you require visa sponsorship to work in the United States?', 'india', 'yes'),
+    ('Will you require visa sponsorship to work in the United States?', 'abroad', 'yes'),
+    ('Will you require visa sponsorship to work in India?', 'abroad', 'no'),
+    ('Do you now or in the future require sponsorship to work in the UK?', None, 'yes'),
+    ('Do you require sponsorship to work in the U.S.?', None, 'yes'),
+    ('Will you now or in the future require sponsorship?', 'india', 'no'),
+    ('Will you now or in the future require sponsorship?', 'abroad', 'yes'),
+    ('Will you now or in the future require sponsorship?', None, 'park'),
+    ('Would you need visa sponsorship to work in Canada?', 'india', 'yes'),
+    ('Are you a citizen or resident of Cuba, Iran, North Korea, Syria?', 'india', 'no'),
+    ('Are you a citizen or resident of Cuba, Iran, North Korea, Syria?', None, 'no'),
+    ('Are you a national or resident of Iran / Syria?', None, 'no'),
+    ('Please indicate if you are a citizen of Cuba, Iran, or Syria?', 'abroad', 'no'),
+])
+def test_round3_true_positives_of_the_allow_list(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+@pytest.mark.parametrize('label', [
+    'Is your spouse an OCI cardholder?',
+    'Does your spouse hold a foreign passport?',
+    'Do your parents hold OCI cards?',
+    'Does your employer hold a foreign passport?',
+    'Is your spouse a foreign national?',
+    'Do you have an immediate family member who is a foreign national?',
+])
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+def test_third_party_holder_questions_park(label, country):
+    from hunt.submit.platforms import _fixed_option, _yes_no_fact
+    assert _yes_no_fact(label, country) == 'park'
+    assert _fixed_option(label, ['Yes', 'No'], country) == 'park'
+
+
+def test_own_oci_question_still_answers_no():
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact('Are you an OCI cardholder?', 'india') == 'no'

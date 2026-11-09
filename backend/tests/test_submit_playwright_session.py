@@ -61,3 +61,49 @@ def test_write_cookies_creates_parent_dirs(cookies_dir):
     assert p.exists()
     loaded = json.loads(p.read_text())
     assert loaded["cookies"][0]["name"] == "x"
+
+
+# --- cookie dir is cwd-independent; cheap pre-check reason (2026-11-09) -----------------------
+
+def _fresh_settings(monkeypatch, tmp_path, **env):
+    from hunt.config import Settings
+    monkeypatch.delenv("SUBMIT_COOKIES_DIR", raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(tmp_path)  # the worker runs from the repo root, not backend/
+    return Settings(_env_file=None)
+
+
+def test_default_cookies_dir_is_backend_root_regardless_of_cwd(tmp_path, monkeypatch):
+    from pathlib import Path
+    settings = _fresh_settings(monkeypatch, tmp_path)
+    resolved = Path(settings.submit_cookies_dir)
+    assert resolved.is_absolute()
+    assert resolved.parts[-3:] == ("backend", "data", "cookies")
+    assert str(tmp_path) not in str(resolved)
+
+
+def test_explicit_absolute_cookies_dir_wins(tmp_path, monkeypatch):
+    settings = _fresh_settings(monkeypatch, tmp_path, SUBMIT_COOKIES_DIR=str(tmp_path / "elsewhere"))
+    assert settings.submit_cookies_dir == str(tmp_path / "elsewhere")
+
+
+def test_explicit_relative_cookies_dir_resolves_against_backend_root(tmp_path, monkeypatch):
+    from pathlib import Path
+    settings = _fresh_settings(monkeypatch, tmp_path, SUBMIT_COOKIES_DIR="var/jars")
+    resolved = Path(settings.submit_cookies_dir)
+    assert resolved.is_absolute()
+    assert resolved.parts[-3:] == ("backend", "var", "jars")
+
+
+def test_cookies_unavailable_reason_missing_stale_ok_and_cookie_free(cookies_dir):
+    from hunt.submit.playwright_session import cookies_unavailable_reason
+    assert cookies_unavailable_reason("u1", "naukri") == "missing"
+    path = write_cookies("u1", "naukri", {"cookies": [], "origins": []})
+    assert cookies_unavailable_reason("u1", "naukri") is None
+    old = time.time() - 40 * 24 * 60 * 60
+    os.utime(path, (old, old))
+    assert cookies_unavailable_reason("u1", "naukri") == "stale"
+    # hosted ATS forms are anonymous: never need cookies
+    for platform in ("greenhouse", "lever", "ashby", "workday"):
+        assert cookies_unavailable_reason("u1", platform) is None

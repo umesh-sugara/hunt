@@ -21,6 +21,10 @@ Order of operations is tuned to minimize wasted work:
 from __future__ import annotations
 
 import asyncio
+import json
+import re
+import time
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from pymongo.errors import DuplicateKeyError
 
@@ -28,7 +32,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from hunt.apply.orchestrator import tailor_with_critic
+from hunt.apply.orchestrator import blocking_human_flag, tailor_with_critic
 from hunt.apply.tailor import persona_total_years
 from hunt.apply.pdf import ensure_resume_pdf
 from hunt.cockpit.bus import event_bus
@@ -42,7 +46,7 @@ from hunt.submit.platforms.linkedin import LinkedInEasyApplySubmitter
 from hunt.submit.platforms.naukri import NaukriSubmitter
 from hunt.submit.platforms.wellfound import WellfoundSubmitter
 from hunt.submit.platforms import GreenhouseSubmitter, LeverSubmitter, AshbySubmitter, WorkdaySubmitter, hosted_ats_platform
-from hunt.submit.playwright_session import PlaywrightSession, human_delay
+from hunt.submit.playwright_session import PlaywrightSession, cookies_unavailable_reason, human_delay
 from hunt.submit.review import (
     TRUSTED_AUTO,
     already_reviewed,
@@ -54,6 +58,7 @@ from hunt.submit.safety import rate_limiter
 from hunt.submit.safety.blacklist import applied_in_ledger, is_blacklisted
 from hunt.submit.safety.kill_switch import is_killed
 from hunt.submit.safety.scheduler import is_active
+from hunt.submit import tier_router as _tier_router
 from hunt.submit.tier_router import SUBMIT_GATE_SCORE, level_mismatch_reason
 
 if TYPE_CHECKING:
@@ -116,6 +121,238 @@ def resolve_submit_platform(source: str, url: str) -> str | None:
     return None
 
 
+# --- URL pre-resolution for hosted ATS (Greenhouse gh_jid links, grnh.se short links) -------------------
+# hosted_ats_platform() is exact-host only and stays the final authority; these helpers only turn a
+# company-site or short link into the hosted URL when we can prove it. Nothing is persisted.
+_GH_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_COMPANY_SUFFIXES = {"inc", "llc", "ltd", "limited", "corp", "corporation", "co", "gmbh", "pvt", "plc"}
+_URL_PROBE_TIMEOUT = 5.0
+_URL_PROBE_DEADLINE = 10.0   # the whole probe, however many requests it makes
+_MAX_SHORTLINK_REDIRECTS = 3
+_MAX_PROBE_BODY = 2_000_000
+_TITLE_OVERLAP_MIN = 0.8
+# (url, title, company) -> resolved url (definite answers only): the verdict depends on the job, not just the URL
+_URL_RESOLUTION_CACHE: dict[tuple[str, str, str], str] = {}
+_URL_RESOLUTION_CACHE_MAX = 5000
+# Inconclusive probes (outage, rate limit, timeout) are remembered briefly so a boards-api outage costs one probe per
+# job per window instead of up to _URL_PROBE_DEADLINE per candidate per cycle. Never a verdict: expires on its own.
+_URL_NEGATIVE_TTL = 60.0
+_URL_NEGATIVE_CACHE: dict[tuple[str, str, str], float] = {}   # key -> monotonic expiry
+_url_clock = time.monotonic                                   # injectable for tests
+
+
+def _negative_cached(cache_key) -> bool:
+    expiry = _URL_NEGATIVE_CACHE.get(cache_key)
+    if expiry is None:
+        return False
+    if _url_clock() < expiry:
+        return True
+    _URL_NEGATIVE_CACHE.pop(cache_key, None)
+    return False
+
+
+def _resolution_key(job, url: str) -> tuple[str, str, str]:
+    return url, _norm_text(getattr(job, "title", "") or ""), _norm_text(getattr(job, "company", "") or "")
+
+
+_MAX_CANDIDATE_PAGES = 10   # bounds the cookie-skip over-fetch in run_daily_submits
+
+
+def rewrite_gh_jid_url(url: str, slug: str) -> str | None:
+    """Pure: the hosted Greenhouse URL for a link carrying gh_jid=<digits> on board `slug`, else None."""
+    if not isinstance(slug, str) or not _GH_SLUG_RE.fullmatch(slug):
+        return None
+    try:
+        values = parse_qs(urlsplit(url).query).get("gh_jid") or []
+    except ValueError:
+        return None
+    job_id = values[0] if values else ""
+    if not (job_id.isascii() and job_id.isdigit()):
+        return None
+    return f"https://job-boards.greenhouse.io/{slug}/jobs/{job_id}"
+
+
+def greenhouse_slug_candidate(company: str) -> str | None:
+    """Pure: the likeliest Greenhouse board token for a company name ("Acme, Inc." -> "acme")."""
+    words = [w for w in re.split(r"[^a-z0-9]+", (company or "").lower()) if w]
+    while len(words) > 1 and words[-1] in _COMPANY_SUFFIXES:
+        words.pop()
+    slug = "".join(words)
+    return slug if slug and _GH_SLUG_RE.fullmatch(slug) else None
+
+
+def _norm_text(value: str) -> str:
+    """casefold, drop punctuation, collapse spaces."""
+    return " ".join(re.sub(r"[\W_]+", " ", (value or "").casefold()).split())
+
+
+def _titles_match(posting_title: str, job_title: str) -> bool:
+    """Equal after normalising, or one contiguously contains the other and the shorter is >=80% of the longer
+    (by tokens). Anything looser parks the job: a wrong-company posting must never be applied to."""
+    a, b = _norm_text(posting_title).split(), _norm_text(job_title).split()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    small, large = (a, b) if len(a) <= len(b) else (b, a)
+    if f" {' '.join(small)} " not in f" {' '.join(large)} ":
+        return False
+    return len(small) / len(large) >= _TITLE_OVERLAP_MIN
+
+
+def _company_matches(posting_company: str, job_company: str) -> bool:
+    """Loose: equal ignoring corporate suffixes and spaces ("Scale AI" == "scaleai"), or one name's words are
+    all in the other's ("Acme" in "Acme Robotics")."""
+    def words(value: str) -> list[str]:
+        out = _norm_text(value).split()
+        while len(out) > 1 and out[-1] in _COMPANY_SUFFIXES:
+            out.pop()
+        return out
+    a, b = words(posting_company), words(job_company)
+    if not a or not b:
+        return False
+    if "".join(a) == "".join(b):
+        return True
+    return set(a) <= set(b) or set(b) <= set(a)
+
+
+def _posting_matches_job(data, job, job_id: str) -> bool | None:
+    """True/False for a decided boards-api answer, None when the answer carries no title to decide on.
+    A posting that does not name its company is never accepted: a generic title alone must not route the job
+    to another company's board."""
+    if not isinstance(data, dict):
+        return None
+    title = data.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return None
+    if "id" in data and str(data.get("id")) != job_id:
+        return False
+    if not _titles_match(title, getattr(job, "title", "") or ""):
+        return False
+    company = data.get("company_name")
+    if not (isinstance(company, str) and company.strip()):
+        return False
+    return _company_matches(company, getattr(job, "company", "") or "")
+
+
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+
+
+async def _probe_submit_url(client, job, url: str, host: str) -> tuple[str, bool]:
+    """The network half of preresolve: (resolved url, definite). Bounded by the caller's deadline."""
+    from urllib.parse import urljoin
+
+    if host == "grnh.se":
+        current = url
+        for hop in range(_MAX_SHORTLINK_REDIRECTS + 1):
+            async with client.stream("GET", current, follow_redirects=False, timeout=_URL_PROBE_TIMEOUT) as response:
+                status = response.status_code
+                location = response.headers.get("location")
+                final = str(response.url)
+            if status in _REDIRECT_STATUSES and location:
+                if hop == _MAX_SHORTLINK_REDIRECTS:
+                    return url, False                    # redirect chain too long: do not guess
+                current = urljoin(final, location)
+                nxt = urlsplit(current)
+                if nxt.scheme != "https" or not (nxt.hostname == "grnh.se" or hosted_ats_platform(current)):
+                    return url, True                     # leaves Greenhouse: not ours to follow or fetch
+                continue
+            # A 4xx/5xx from the short-link host is a blip, not a verdict: answer again next time.
+            if status >= 400:
+                return url, False
+            return (final, True) if hosted_ats_platform(final) else (url, True)
+        return url, False
+
+    slug = greenhouse_slug_candidate(getattr(job, "company", ""))
+    candidate = rewrite_gh_jid_url(url, slug or "")
+    if candidate is None:
+        return url, True
+    job_id = candidate.rsplit("/", 1)[1]
+    api = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{job_id}"
+    chunks: list[bytes] = []
+    size = 0
+    async with client.stream("GET", api, timeout=_URL_PROBE_TIMEOUT) as response:
+        status = response.status_code
+        if status == 200:
+            async for chunk in response.aiter_bytes():
+                size += len(chunk)
+                if size > _MAX_PROBE_BODY:
+                    return url, False                    # oversized: stop reading, never parse or cache
+                chunks.append(chunk)
+    body = b"".join(chunks)
+    if status == 404:
+        return url, True
+    if status != 200:
+        return url, False                                # 429/403/5xx: rate-limit or outage, not "no such job"
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return url, False
+    verdict = _posting_matches_job(data, job, job_id)
+    if verdict is None:
+        return url, False
+    if not verdict:
+        log.info("submit_url_preresolve_posting_mismatch", slug=slug)
+        return url, True                                 # a different company's / role's posting: stable verdict
+    return candidate, True
+
+
+async def preresolve_submit_url_checked(job, *, client=None, cached_only: bool = False) -> tuple[str, bool]:
+    """(url, definite): the URL to route and submit `job` through, and whether that answer is settled.
+    Only a URL that resolve_submit_platform cannot place is probed: a gh_jid link is rewritten to the hosted
+    board URL after boards-api answers 200 for the company-derived slug AND the posting's title (and company,
+    when given) matches the job; a grnh.se short link is followed (max 3 redirects). The whole probe is
+    bounded by _URL_PROBE_DEADLINE. Any doubt or network error returns the original URL with definite False
+    (or True for a settled negative); hosted_ats_platform stays the final authority.
+    `cached_only` never touches the network: a cache miss on a URL that would need a probe is not definite."""
+    url = getattr(job, "url", "") or ""
+    if not url or resolve_submit_platform(getattr(job, "source", ""), url) or hosted_ats_platform(url):
+        return url, True
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        has_gh_jid = "gh_jid" in parse_qs(parsed.query)
+    except ValueError:
+        return url, True
+    if not (has_gh_jid or (host == "grnh.se" and parsed.scheme == "https")):
+        return url, True
+    cache_key = _resolution_key(job, url)
+    if cache_key in _URL_RESOLUTION_CACHE:
+        return _URL_RESOLUTION_CACHE[cache_key], True
+    if cached_only or _negative_cached(cache_key):
+        return url, False
+
+    import httpx
+
+    owns_client = client is None
+    client = client or httpx.AsyncClient(timeout=_URL_PROBE_TIMEOUT, max_redirects=_MAX_SHORTLINK_REDIRECTS)
+    try:
+        resolved, definite = await asyncio.wait_for(_probe_submit_url(client, job, url, host), _URL_PROBE_DEADLINE)
+    except Exception as exc:  # noqa: BLE001 — a probe failure (or the deadline) must never fail the job
+        log.warning("submit_url_preresolve_failed", error=type(exc).__name__)
+        resolved, definite = url, False
+    finally:
+        if owns_client:
+            await client.aclose()
+    if resolved != url and not hosted_ats_platform(resolved):
+        resolved = url
+    if definite:
+        if len(_URL_RESOLUTION_CACHE) >= _URL_RESOLUTION_CACHE_MAX:
+            _URL_RESOLUTION_CACHE.clear()
+        _URL_RESOLUTION_CACHE[cache_key] = resolved
+        _URL_NEGATIVE_CACHE.pop(cache_key, None)
+    else:
+        if len(_URL_NEGATIVE_CACHE) >= _URL_RESOLUTION_CACHE_MAX:
+            _URL_NEGATIVE_CACHE.clear()
+        _URL_NEGATIVE_CACHE[cache_key] = _url_clock() + _URL_NEGATIVE_TTL
+    return resolved, definite
+
+
+async def preresolve_submit_url(job, *, client=None, cached_only: bool = False) -> str:
+    """The URL to route and submit `job` through (see preresolve_submit_url_checked)."""
+    return (await preresolve_submit_url_checked(job, client=client, cached_only=cached_only))[0]
+
+
 @dataclass
 class RunSummary:
     user_id: str
@@ -135,8 +372,11 @@ class RunSummary:
     queued_for_review: int = 0  # review-first platform: packet parked for approval
     skipped_in_review: int = 0  # job already has a pending/rejected packet
     skipped_level: int = 0  # level_mismatch: routed to a human, not tailored or submitted
+    skipped_cookies_missing: int = 0  # cookie jar missing/stale: skipped before tailoring, nothing settled
+    tailor_deferred: int = 0  # tailor returned unparseable LLM output: left queued for a later run
     failed: int = 0
     captcha_paused: set[str] | None = None
+    cookies_paused: set[str] | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -156,8 +396,11 @@ class RunSummary:
             "queued_for_review": self.queued_for_review,
             "skipped_in_review": self.skipped_in_review,
             "skipped_level": self.skipped_level,
+            "skipped_cookies_missing": self.skipped_cookies_missing,
+            "tailor_deferred": self.tailor_deferred,
             "failed": self.failed,
             "captcha_paused": sorted(self.captcha_paused or set()),
+            "cookies_paused": sorted(self.cookies_paused or set()),
         }
 
     @property
@@ -188,6 +431,13 @@ _PROVIDER_LIMIT_ERRORS = {"ResourceExhausted", "ServiceUnavailable", "TooManyReq
                           "RateLimitError", "InternalServerError", "OverloadedError", "APIConnectionError",
                           "LLMBridgeTimeout"}
 
+# A local LLM returning unparseable / schema-invalid output is about that attempt, not the job: leave the
+# job queued. Bounded per process so one job that always yields bad output cannot burn every cycle.
+_TRANSIENT_TAILOR_ERRORS = {"JSONDecodeError", "ValidationError"}
+_TAILOR_DEFER_LIMIT = 3
+_TAILOR_DEFER_STREAK_LIMIT = 5   # consecutive deferrals in one run: a systemic schema bug, stop tailoring
+_tailor_deferrals: dict[str, int] = {}
+
 # Outcomes a continuous cycle must not retry on its own: they need a person or are final.
 _SETTLED_STATUSES = ["blacklisted", "duplicate", "failed", "blocked_by_critic", "captcha", "needs_human_review",
                      "awaiting_review", "ready_for_submit"]
@@ -217,10 +467,12 @@ async def requeue_blocked_by_critic(user_id: str, since: "datetime") -> int:
 
 
 def _human_flag_reason(verdict) -> str | None:
-    """Skip reason when the critic flagged a pass for a person (level/seniority mismatch), else None.
-    Same rule as apply/orchestrator.py: anything flagged for a person is never auto-submitted."""
-    flags = [f for f in (getattr(verdict, "flags_for_human", None) or []) if str(f).strip()]
-    return f"critic_flags_for_human:{flags[0]}" if flags else None
+    """Skip reason when the critic flagged a pass for a person, else None. Same rule as
+    apply/orchestrator.py (blocking_human_flag): with LEVEL_GATE_ENABLED on any flag blocks; with it off
+    (Umesh 2026-11-06: level is a rank signal, not a filter) pure level/seniority/years flags are ignored but
+    fabrication/claim-style flags still block, since an automatic answer that could be untrue is never allowed."""
+    flag = blocking_human_flag(getattr(verdict, "flags_for_human", None), _tier_router.level_gate_enabled())
+    return f"critic_flags_for_human:{flag}" if flag else None
 
 
 def _in_outreach_ledger(job: Job) -> bool:
@@ -272,6 +524,7 @@ async def run_daily_submits(
         mode=mode.value,
     )
     summary.captcha_paused = set()
+    summary.cookies_paused = set()
     persona_years = _persona_years(user_id)
 
     # Gate 0: global kill switch (rechecked per-job too, but early exit if set)
@@ -299,12 +552,11 @@ async def run_daily_submits(
         flagged_ids = flagged_ids + await _attempted_job_ids(user_id)
     if flagged_ids:
         query = query.find({"_id": {"$nin": flagged_ids}})
-    candidates = (
-        await query.sort(-Job.rank_score)
-        .limit(target_total_today * 3)
-        .to_list()
-    )
-    summary.candidates_considered = len(candidates)
+    query = query.sort(-Job.rank_score)
+    page_size = target_total_today * 3
+    page = await query.limit(page_size).to_list()
+    summary.candidates_considered = len(page)
+    candidates = page
 
     if not candidates:
         await event_bus.emit(
@@ -316,7 +568,25 @@ async def run_daily_submits(
         )
         return summary
 
-    for job in candidates:
+    seen_ids: list = []
+
+    async def _scan_candidates():
+        """The ranked page, then (only while cookie-less platforms are eating it) further pages, so
+        hosted-ATS jobs ranked behind a wall of paused-platform jobs still get considered."""
+        nonlocal page
+        for _ in range(_MAX_CANDIDATE_PAGES):
+            for candidate in page:
+                seen_ids.append(candidate.id)
+                yield candidate
+            if len(page) < page_size or not summary.cookies_paused:
+                return
+            page = await query.find({"_id": {"$nin": seen_ids}}).limit(page_size).to_list()
+            summary.candidates_considered += len(page)
+            if not page:
+                return
+
+    deferral_streak = 0   # consecutive tailor deferrals in this run
+    async for job in _scan_candidates():
         if guard: await guard()
         # Queued packets count toward the target so review-first mode doesn't
         # tailor 3x the day's target in LLM calls.
@@ -337,7 +607,8 @@ async def run_daily_submits(
             )
             break
 
-        platform = resolve_submit_platform(job.source, job.url)
+        submit_url = await preresolve_submit_url(job)
+        platform = resolve_submit_platform(job.source, submit_url)
 
         # Submitter must exist
         submitter_cls = SUBMITTER_REGISTRY.get(platform)
@@ -348,6 +619,21 @@ async def run_daily_submits(
 
         # Skip platforms paused by captcha this run
         if submit_platform in summary.captcha_paused:
+            continue
+
+        # Cookie jar missing/stale: skip before any tailoring (65-130s of LLM) and settle nothing, so the
+        # job is picked up again once cookies are refreshed. One warning per platform per run.
+        # Only a run that will open the browser needs the jar: scheduled preparation and review-first
+        # platforms just park the packet.
+        needs_browser = not prepare_only and await platform_phase(user_id, submit_platform) == TRUSTED_AUTO
+        if needs_browser and submit_platform in summary.cookies_paused:
+            summary.skipped_cookies_missing += 1
+            continue
+        cookie_problem = cookies_unavailable_reason(user_id, submit_platform) if needs_browser else None
+        if cookie_problem:
+            summary.cookies_paused.add(submit_platform)
+            summary.skipped_cookies_missing += 1
+            log.warning("submit_cookies_unavailable", user_id=user_id, platform=submit_platform, reason=cookie_problem)
             continue
 
         # Active hours
@@ -457,6 +743,7 @@ async def run_daily_submits(
 
         try:
             artifact = await tailor_with_critic(user_id=user_id, job_id=str(job.id))
+            deferral_streak = 0
             if guard: await guard()
         except asyncio.CancelledError:
             await rate_limiter.release(reservation)
@@ -470,6 +757,23 @@ async def run_daily_submits(
                 log.warning("submit_paused_provider_limit", user_id=user_id, error=type(exc).__name__)
                 summary.provider_limited = True
                 break
+            if type(exc).__name__ in _TRANSIENT_TAILOR_ERRORS:
+                key = f"{user_id}:{job.id}"
+                _tailor_deferrals[key] = _tailor_deferrals.get(key, 0) + 1
+                if _tailor_deferrals[key] <= _TAILOR_DEFER_LIMIT:
+                    # Bad LLM output, not a bad job: settle nothing, leave it queued, keep the cycle going.
+                    summary.failed -= 1
+                    summary.tailor_deferred += 1
+                    log.warning("submit_tailor_output_deferred", user_id=user_id, job_id=str(job.id),
+                                error=type(exc).__name__, attempt=_tailor_deferrals[key])
+                    deferral_streak += 1
+                    if deferral_streak >= _TAILOR_DEFER_STREAK_LIMIT:
+                        # Five bad outputs in a row is a systemic problem (schema/model), not five bad jobs.
+                        log.warning("tailor_deferral_streak_break", user_id=user_id, streak=deferral_streak)
+                        break
+                    continue
+                _tailor_deferrals.pop(key, None)
+            deferral_streak = 0
             if not prepare_only:  # record it, or the next cycle tailors the same job again
                 await _persist_skip(user_id=user_id, job=job, tier=SubmitTier.SKIP, status=SubmitStatus.FAILED,
                                     skip_reason=f"tailor_failed:{type(exc).__name__}")
@@ -590,7 +894,7 @@ async def run_daily_submits(
         # Live submit
         try:
             result = await _execute_packet(user_id=user_id, job=job, artifact=artifact,
-                platform=submit_platform, submitter_cls=submitter_cls)
+                platform=submit_platform, submitter_cls=submitter_cls, submit_url=submit_url)
             if result is None:
                 await rate_limiter.release(reservation)
                 summary.skipped_in_review += 1
@@ -704,7 +1008,8 @@ async def _persist_skip(
         review_id=review_id, retry_of=retry_of, submission_certainty="not_submitted",
         tier=tier.value,
         status=status.value,
-        platform=resolve_submit_platform(job.source, job.url) or (job.source or "").lower(),
+        # cache-only: the caller already probed (and a settled verdict is cached); a skip row never re-probes the network
+        platform=resolve_submit_platform(job.source, await preresolve_submit_url(job, cached_only=True)) or (job.source or "").lower(),
         skip_reason=skip_reason,
     )
     await doc.insert()
@@ -744,8 +1049,12 @@ async def _persist_result(*, claim: Application, result) -> Application:
 
 
 async def _execute_packet(*, user_id: str, job, artifact, platform: str, submitter_cls,
-                          review_id: str | None = None, retry_of: str | None = None) -> Application | None:
-    """One durable admission shared by daily, approval and explicit retry paths."""
+                          review_id: str | None = None, retry_of: str | None = None,
+                          submit_url: str | None = None) -> Application | None:
+    """One durable admission shared by daily, approval and explicit retry paths.
+
+    `submit_url` is the pre-resolved hosted-ATS URL (preresolve_submit_url): the submitter gets a copy of
+    the job carrying it, while the stored job (and the identity check above) keep the original URL."""
     current_job = await Job.get(job.id)
     if (current_job is None or current_job.user_id != user_id or current_job.status != "shortlisted"
             or any(getattr(current_job, field, None) != getattr(job, field, None)
@@ -781,7 +1090,8 @@ async def _execute_packet(*, user_id: str, job, artifact, platform: str, submitt
         await ensure_resume_pdf(artifact)
         async with PlaywrightSession(user_id, platform) as page:
             entered = True
-            result = await submitter_cls().submit(user_id=user_id, job=job, artifact=artifact, page=page)
+            submit_job = job.model_copy(update={"url": submit_url}) if submit_url and submit_url != job.url else job
+            result = await submitter_cls().submit(user_id=user_id, job=submit_job, artifact=artifact, page=page)
         return await _persist_result(claim=claim, result=result)
     except asyncio.CancelledError:
         # Claim remains held even if the bounded cleanup cannot reach Mongo.
@@ -822,8 +1132,13 @@ async def attempt_single(
     if job is None or job.user_id != user_id:
         return None
 
-    platform = resolve_submit_platform(job.source, job.url)
+    submit_url, settled = await preresolve_submit_url_checked(job)
+    platform = resolve_submit_platform(job.source, submit_url)
     submitter_cls = SUBMITTER_REGISTRY.get(platform)
+    if submitter_cls is None and not settled:
+        # A network blip is not a verdict: settle nothing, the job stays shortlisted for a later run.
+        log.warning("submit_url_unverified_not_settled", job_id=str(job.id))
+        return None
     if submitter_cls is None:
         return await _persist_skip(
             user_id=user_id,
@@ -978,7 +1293,8 @@ async def attempt_single(
 
     try:
         result = await _execute_packet(user_id=user_id, job=job, artifact=artifact,
-            platform=submit_platform, submitter_cls=submitter_cls, review_id=review_id, retry_of=retry_of)
+            platform=submit_platform, submitter_cls=submitter_cls, review_id=review_id, retry_of=retry_of,
+            submit_url=submit_url)
     except asyncio.CancelledError:
         await rate_limiter.release(reservation)
         raise

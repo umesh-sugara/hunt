@@ -36,6 +36,10 @@ class CookiesStale(RuntimeError):
     """Raised when cookie file is older than the configured max age."""
 
 
+# Hosted ATS forms are anonymous: no cookie jar is loaded or required for them.
+COOKIE_FREE_PLATFORMS: frozenset[str] = frozenset({"greenhouse", "lever", "ashby", "workday"})
+
+
 def cookie_path(user_id: str, platform: str) -> Path:
     settings = get_settings()
     return Path(settings.submit_cookies_dir) / user_id / f"{platform}.json"
@@ -61,6 +65,20 @@ def assert_cookies_fresh(user_id: str, platform: str) -> Path:
             f"Run scripts/refresh_cookies.py {platform}."
         )
     return path
+
+
+def cookies_unavailable_reason(user_id: str, platform: str) -> str | None:
+    """Cheap pre-check (no browser): "missing" / "stale" when this platform's cookie jar cannot be
+    loaded, else None. Cookie-free platforms always return None. Same rule as `__aenter__`."""
+    if platform in COOKIE_FREE_PLATFORMS:
+        return None
+    try:
+        assert_cookies_fresh(user_id, platform)
+    except CookiesMissing:
+        return "missing"
+    except CookiesStale:
+        return "stale"
+    return None
 
 
 # Humanlike delay range (seconds). Tests monkeypatch _HUMAN_DELAY_RANGE → (0,0).
@@ -98,7 +116,7 @@ class PlaywrightSession:
 
     async def __aenter__(self) -> "Page":
         # Validate cookies up front — fail fast before launching a browser
-        cookies_file = None if self.platform in ('greenhouse', 'lever', 'ashby', 'workday') else assert_cookies_fresh(self.user_id, self.platform)
+        cookies_file = None if self.platform in COOKIE_FREE_PLATFORMS else assert_cookies_fresh(self.user_id, self.platform)
 
         # Import here so missing playwright doesn't break module import
         from playwright.async_api import async_playwright

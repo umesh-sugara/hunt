@@ -1,7 +1,12 @@
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field, HttpUrl, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+# backend/ (src/hunt/config.py -> parents[2]): relative data paths resolve here, never against the cwd.
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
@@ -25,6 +30,13 @@ class Settings(BaseSettings):
         if value.username or value.password or value.path not in (None, "", "/") or value.query is not None or value.fragment is not None:
             raise ValueError("FRONTEND_BASE_URL must be an HTTP(S) origin without credentials, path, query or fragment")
         return value
+
+    @field_validator("submit_stop_file", "submit_screenshot_dir", "submit_cookies_dir")
+    @classmethod
+    def resolve_submit_paths(cls, value: str) -> str:
+        """Cwd-independent: a relative path resolves against BACKEND_ROOT, an absolute one wins as given."""
+        path = Path(value)
+        return str(path if path.is_absolute() else BACKEND_ROOT / path)
 
     backend_port: int = Field(8005, alias="BACKEND_PORT")
     log_level: str = Field("INFO", alias="LOG_LEVEL")
@@ -64,9 +76,10 @@ class Settings(BaseSettings):
     )
     email_poll_minutes: int = Field(120, alias="EMAIL_POLL_MINUTES")
 
-    submit_stop_file: str = Field("data/STOP", alias="SUBMIT_STOP_FILE")
-    submit_screenshot_dir: str = Field("data/screenshots", alias="SUBMIT_SCREENSHOT_DIR")
-    submit_cookies_dir: str = Field("data/cookies", alias="SUBMIT_COOKIES_DIR")
+    submit_stop_file: str = Field("data/STOP", alias="SUBMIT_STOP_FILE", validate_default=True)
+    submit_screenshot_dir: str = Field("data/screenshots", alias="SUBMIT_SCREENSHOT_DIR", validate_default=True)
+    # Cwd-independent: the worker runs from the repo root, the cookie files live in backend/data/cookies.
+    submit_cookies_dir: str = Field("data/cookies", alias="SUBMIT_COOKIES_DIR", validate_default=True)
     submit_cookies_max_age_days: int = Field(30, alias="SUBMIT_COOKIES_MAX_AGE_DAYS")
     # form_fill_only (default, safe) | auto_submit (opt-in, ToS-violating)
     submit_mode: str = Field("form_fill_only", alias="SUBMIT_MODE")

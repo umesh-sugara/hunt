@@ -66,6 +66,39 @@ _READY_JS = "el => {" + _COMBO_SELECTED_JS + """
     });
 }"""
 
+# Labels (at most 10, 120 chars each) of the visible required controls `_READY_JS` still finds empty: the same three checks,
+# used to say WHY a form is not ready when the filler reported no blocker of its own.
+_UNANSWERED_REQUIRED_JS = "el => {" + _COMBO_SELECTED_JS + r"""
+  const out = [], seen = new Set();
+  const clean = s => String(s || '').replace(/[*✱✲✳∗＊]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const labelOf = f => {
+    const id = f.getAttribute('aria-labelledby'), named = id && document.getElementById(id);
+    const group = f.closest('fieldset');
+    return clean([...(f.labels || [])].map(x => x.textContent).join(' ') || (named && named.textContent) || f.getAttribute('aria-label')
+      || (group && group.querySelector('legend') && group.querySelector('legend').textContent) || f.placeholder
+      || f.name || f.id || f.tagName.toLowerCase());
+  };
+  const add = text => { text = clean(text) || 'unlabelled required field'; if (out.length < 10 && !seen.has(text)) { seen.add(text); out.push(text); } };
+  const shown = f => f.getClientRects().length && !f.disabled;
+  for (const f of el.querySelectorAll('input,select,textarea')) if (shown(f) && !f.checkValidity()) add(labelOf(f));
+  for (const f of el.querySelectorAll('[aria-required="true"]')) {
+    if (!shown(f)) continue;
+    const done = f.type === 'checkbox' || f.getAttribute('role') === 'checkbox' ? f.checked || f.getAttribute('aria-checked') === 'true'
+      : f.getAttribute('role') === 'combobox' ? !!selectedText(f)
+      : !!String(f.value || (f.querySelector('input') && f.querySelector('input').value) || '').trim();
+    if (!done) add(labelOf(f));
+  }
+  for (const label of el.querySelectorAll('.ashby-application-form-question-title[class*="_required_"]')) {
+    if (label.control) continue;
+    const box = label.closest('fieldset, .ashby-application-form-field-entry');
+    const combo = box && box.querySelector('input[role="combobox"]');
+    const missing = combo ? !combo.value.trim()
+      : !(box && box.querySelector('input[type="radio"]:checked, input[type="checkbox"]:checked, [role="checkbox"][aria-checked="true"], button[data-option][aria-pressed="true"]'));
+    if (missing) add(label.textContent);
+  }
+  return out;
+}"""
+
 # Required questions still empty, each tagged data-hunt-q=<index> (radio options data-hunt-opt/-lbl=<q>-<n>).
 # kind: text | radio | yesno | select | combobox (react-select, options read by opening it) | autocomplete
 # (Ashby location: type and pick) | checkbox | unsupported (a control HUNT cannot fill).
@@ -219,11 +252,83 @@ _FACT_CLAIM = re.compile(r'authori[sz]|sponsor|citizen|resident|visa|eligib|year
 _AGE_QUESTION = re.compile(r'\b(at least|over|older than)\s+(18|eighteen)\b|\b(18|eighteen)\b.{0,25}\b(or older|or over|or above)\b'
                            r'|^are you (18|eighteen) years (of age|old)\??$|\blegal (working )?age\b', re.I)
 _AGE_NEGATED = re.compile(r'\b(under|below|younger|less than)\b', re.I)
-_AUTHORIZED_QUESTION = re.compile(r'authori[sz]ed to work|right to work|eligible to work|legally (able|permitted) to work', re.I)
+_AUTHORIZED_QUESTION = re.compile(
+    r'authori[sz]ed to work|right to work|eligible to work|legally (able|permitted) to work|\b(permitted|allowed) to work'
+    r'|\bentitled\b|\bable to work\b|\bauthori[sz]ation\s+to\s+work\b'
+    # "Do you (currently) have unrestricted work authorization in/for <country>?"
+    r'|\bhave\s+(?:(?:the|an?|current|valid|unrestricted|full|legal|lawful|permanent|existing)\s+)*(?:work|employment)\s+authori[sz]ation\s+(?:in|for)\b',
+    re.I)
+# Work authorization and sponsorship are answered ONLY when the whole normalized label fully matches (re.fullmatch) one of the templates
+# below, with the place an enumerated one (see _work_place). Any other label that looks like an authorization, sponsorship or visa question
+# (the broad detector above, _NEEDS_SPONSOR_QUESTION, _WORK_STATUS) parks. An allow-list, never a deny-list of words.
+_LABEL_LEAD = re.compile(r"^please\s+(?:confirm|indicate|state|advise|specify)\s+(?:whether|if)\s+", re.I)
+_LABEL_TAIL = re.compile(r"\s*\(required\)\s*$|[\s?*]+$", re.I)
+_WORK_ADVERBS = r"(?:(?:currently|legally|lawfully) )*"
+_AUTHORIZATION_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
+    rf"(?:are you|you are) {_WORK_ADVERBS}(?:authori[sz]ed|eligible|permitted) to work in (?P<place>.+)",
+    rf"do you {_WORK_ADVERBS}have (?:the )?(?:legal )?(?:right|authori[sz]ation) to work in (?P<place>.+)",
+    rf"do you {_WORK_ADVERBS}have (?:(?:an?|the) )?(?:(?:unrestricted|valid|legal|full|lawful) )*(?:work|employment) authori[sz]ation (?:in|for) (?P<place>.+)",
+))
+_SPONSORSHIP_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
+    r"(?:will|do) you (?:now or in the future )?require (?:(?:employment )?visa )?sponsorship(?: to work)?(?: in (?P<place>.+))?",
+    r"(?:will|would) you need (?:(?:employment )?visa )?sponsorship(?: to work in (?P<place>.+))?",
+))
+
+
+def _normalize_label(question: str) -> str:
+    """The label with whitespace collapsed, trailing '?', '*' and '(required)' and a leading "please confirm/indicate whether|if" removed.
+    Case is kept: the place slot is matched case-sensitively where it must be (US vs "us", IN vs "in")."""
+    text = ' '.join(question.replace('’', "'").replace('‘', "'").split())
+    while True:
+        stripped = _LABEL_TAIL.sub('', text)
+        if stripped == text:
+            break
+        text = stripped
+    return _LABEL_LEAD.sub('', text, count=1)
+
+
+# Sanctioned-country citizenship/residence list ("citizen or resident of Cuba, Iran, North Korea, Syria or Crimea ..."): he is an
+# Indian citizen living in India, so exactly that question over a list of at least two sanctioned countries (and nothing else) is "No".
+_SANCTIONED_COUNTRIES = re.compile(r'\b(cuba|iran|north korea|syria|crimea|russia|belarus|venezuela|sudan)\b', re.I)
+_SANCTIONED_DEMONYMS = re.compile(r'\b(cuban|iranian|syrian|russian|belarusian|venezuelan|sudanese|crimean|north korean|dprk)s?\b', re.I)
+_SANCTION_NAME = r"(?:cuba|iran|north korea|syria|crimea(?: region(?: of ukraine)?)?|russia|belarus|venezuela|sudan)"
+_SANCTION_LIST = rf"{_SANCTION_NAME}(?:(?:\s*,\s*(?:or\s+|and\s+)?|\s*/\s*|\s+or\s+|\s+and\s+){_SANCTION_NAME})+"
+_SANCTION_QUESTION = re.compile(
+    rf"(?:are you|you are|is your) (?:either )?(?:an? )?(?:citizen|national|resident|ordinarily resident)"
+    rf"(?: or (?:an? )?(?:citizen|national|resident))* of (?:any of )?(?:the following(?: countries)?:? )?{_SANCTION_LIST}\.?", re.I)
+# Any other label that names a sanctioned country or demonym parks, unless it is a plain skill question (language, experience ...) with no
+# word about status, residence, origin or travel.
+_SANCTION_TIES = re.compile(
+    r"\b(citizen\w*|national\w*|resid\w+|live[sd]?|living|born|birth\w*|origin|descent|ancest\w+|passport\w*|from|based|located|"
+    r"travel\w*|visit\w*|visa|ethnic\w*|heritage|ties|connection\w*|family|relatives?)\b", re.I)
+_SANCTION_SKILL = re.compile(r"\b(experience|years?|languages?|fluen\w*|speak\w*|proficien\w*|translat\w*|locali[sz]\w*|market|content|skills?)\b", re.I)
+
+
+def _named_sanctioned(question: str) -> set[str]:
+    return {m.group(1).lower() for m in _SANCTIONED_COUNTRIES.finditer(question)}
+
+
+def _sanctioned_country_question(question: str) -> bool:
+    """True only when the whole normalized label fully matches "(are you|you are|is your) (a) citizen|national|resident (or ...) of
+    (any of) (the following countries:) <list of 2+ sanctioned countries>" and nothing else (India absent by construction)."""
+    label = _normalize_label(question)
+    return bool(_SANCTION_QUESTION.fullmatch(label)) and len(_named_sanctioned(label)) >= 2
+
+
+def _sanctioned_mention(question: str) -> bool:
+    """True for ANY label naming a sanctioned country or demonym ("Cuban", "Iranian or Syrian national") that is not a plain skill
+    question: the ones not answered 'No' park, they are never left to the choice LLM."""
+    if not (_named_sanctioned(question) or _SANCTIONED_DEMONYMS.search(question)):
+        return False
+    return bool(_SANCTION_TIES.search(question)) or not _SANCTION_SKILL.search(question)
+
+
 # "Do you need a work visa?" / "Will you require a visa or work permit to work in <country>?" are the sponsorship question.
 _NEEDS_SPONSOR_QUESTION = re.compile(r'\b(require|need)\w*\b.{0,60}\b(sponsor|visa|work\s+permit)', re.I)
-_NEGATED_NEED = re.compile(r"(\bnot\b|n't\b|\bnever\b).{0,15}\b(require|need)", re.I)
-_WORK_STATUS = re.compile(r'authori[sz]|sponsor|visa|citizen|work permit|right to work|eligible to work|u\.?s\.? person', re.I)
+_WORK_STATUS = re.compile(r'authori[sz]|sponsor|visa|citizen|work permit|right to work|eligible to work|u\.?s\.? person|green\s*card|permanent residen'
+                          r'|legally\s+(?:\w+\s+){0,3}?(?:work|employ\w*|allowed|permitted)|eligib\w*\s+(?:for|to)\s+(?:\w+\s+){0,2}?employ\w*'
+                          r'|employment\s+(?:eligib\w*|authori[sz]\w*|status|rights?)|immigration|work\s+(?:rights?|status)'
+                          r'|export\s+control|\bh-?1b\b', re.I)
 # OCI / PIO / a foreign passport: he is an Indian citizen holding an Indian passport (D:/hunt/CLAUDE.md), so these are "No".
 # "Foreign national" is relative to the job's country, so it is answered only for a job in India. A negated question, or a
 # data field about the passport (number, expiry ...), is never answered blind.
@@ -245,6 +350,10 @@ _HOLDER_PHRASES = re.compile(r'overseas citizen(ship)? of india|person of indian
 _HOLDER_COMPOUND = re.compile(r'\b(or|and|citizen\w*|national\w*|resident\w*|visa|permit|authori[sz]\w*|sponsor\w*|eligib\w*|'
                               r'passport|indian?|origin|nationality)\b|/', re.I)
 _FOREIGN_NATIONAL = re.compile(r'foreign national', re.I)
+# The holder / foreign-national answers are facts about HIM only: a spouse, parent, employer ... is someone whose status is not
+# in his files, so any third-party subject parks.
+_THIRD_PARTY = re.compile(r'\b(spouse|wife|husband|partner|parents?|mother|father|famil\w*|relatives?|siblings?|brother|sister|'
+                          r'child\w*|son|daughter|dependents?|manager|employer|reference|guardian|anyone|someone|members?)\b', re.I)
 _FOREIGN_NEGATED = re.compile(r"\bnon[- ]|\bnot\b|n't\b|\bwithout\b|\bother than\b|\bexcept\b", re.I)
 _FOREIGN_DATA_FIELD = re.compile(r'number|\bno\.|expir|issued|details|\bid\b|country of|\bwhich\b|\bwhat\b|specify|name of', re.I)
 # A history / validity / plan question about the card or passport is a fact that is not in his files: it parks.
@@ -258,23 +367,25 @@ def _foreign_holder(question: str) -> bool:
     if _FOREIGN_HOLDER.search(question):
         return True
     return bool(_OCI.search(question) and _OCI_CONTEXT.search(question) and not _OCI_NOT_A_CARD.search(question))
-_INDIA_LOCATION = re.compile(
+_INDIA_PLACE = re.compile(
     r'\bindia\b|\b(bengaluru|bangalore|blr|mumbai|delhi|new delhi|ncr|noida|gurgaon|gurugram|hyderabad|pune|chennai|'
     r'kolkata|ahmedabad|thane|navi mumbai|kochi|cochin|coimbatore|jaipur|chandigarh|mohali|indore|vadodara|'
     r'trivandrum|thiruvananthapuram|lucknow|bhubaneswar|nagpur|mysore|mysuru|visakhapatnam|surat|goa|'
-    r'karnataka|maharashtra|telangana|tamil nadu|kerala|gujarat|haryana|uttar pradesh|west bengal|rajasthan)\b'
-    r'|(?-i:,\s*IN\b|^IN$)', re.I)
+    r'karnataka|maharashtra|telangana|tamil nadu|kerala|gujarat|haryana|uttar pradesh|west bengal|rajasthan)\b', re.I)
+# A bare ", IN" / "IN" is NOT India: it is the US state code for Indiana ("Indianapolis, IN"). A location counts as
+# Indian only when it names India or an Indian city/state; "Bengaluru, IN" still matches through "Bengaluru", while
+# "Remote, IN" leaves the job country unknown so the place-less authorization/sponsorship questions park.
+_INDIA_LOCATION = _INDIA_PLACE
 _FOREIGN_PLACE = re.compile(
     r'\b(united states|united kingdom|america|canada|europe|eu|emea|germany|france|ireland|netherlands|spain|'
     r'poland|portugal|italy|switzerland|sweden|australia|new zealand|singapore|japan|china|israel|dubai|uae|'
     r'brazil|mexico|london|new york|san francisco|seattle|boston|austin|toronto|berlin|amsterdam|paris|tel aviv)\b'
     r'|(?<!\w)(?-i:U\.S\.(?:A\.)?|U\.K\.)(?!\w)|(?-i:\b(?:the|in|to|within|of)\s+(?:US|USA|UK)\b|^(?:US|USA|UK)\b|[,\-(/]\s*(?:US|USA|UK)\b)'
     r'|(?-i:,\s*(?:CA|NY|WA|TX|MA|IL|CO|GA|NJ|VA|NC|PA|FL|OR|UT|AZ|MN|OH|MI|MD)\b)', re.I)
-# The question is about where he lives (India) rather than the job's country.
-_RESIDENCE_REF = re.compile(r'\b(reside|residence|you live|currently (live|located|based)|where you are based)\b', re.I)
-# Any other capitalised place after "in/to/within" ("work in Italy") is a country we cannot vouch for.
-_OTHER_PLACE = re.compile(r'(?-i:\b(?:in|to|within|for)\s+(?:the\s+)?(?!(?:The|This|That|Which|Your|Our|Any|Order|Future|'
-                          r'Country|Role|Job|Position|Company|Location|Office|Person|Company\'s)\b)[A-Z][a-zA-Z]+)')
+# "the country where this role is located": the one non-place slot a work-authorization question may name; it resolves to the job's country.
+_WORK_ROLE_COUNTRY = re.compile(
+    r'the\s+country\s+(?:where|in\s+which)\s+(?:this|the)\s+(?:role|job|position)(?:\s+you\s+are\s+applying\s+(?:for|to))?\s+is\s+(?:located|based)',
+    re.I)
 
 
 def _job_country(location: str | None) -> str | None:
@@ -287,38 +398,54 @@ def _job_country(location: str | None) -> str | None:
     return None
 
 
-def _question_country(question: str, job_country: str | None) -> str | None:
-    """Which country a work-status question is about: the one it names, his residence (India), the job's
-    country for a generic reference; None (park) when it names a place we do not recognise."""
-    india, foreign = bool(_INDIA_LOCATION.search(question)), bool(_FOREIGN_PLACE.search(question))
-    if india or foreign:
-        return None if india and foreign else 'india' if india else 'abroad'
-    if _RESIDENCE_REF.search(question):
-        return 'india'
-    if _OTHER_PLACE.search(question):
-        return None
-    return job_country  # "the country where this role is located", or no place at all
+def _work_place(place: str, job_country: str | None) -> str | None:
+    """'india' / 'abroad' for a place slot that IS one enumerated place (India and the Indian places in _INDIA_PLACE, the named foreign
+    places in _FOREIGN_PLACE), the job's country for "the country where this role is located"; None for anything else."""
+    place = place.strip()
+    if _WORK_ROLE_COUNTRY.fullmatch(place):
+        return job_country
+    for candidate in (place, re.sub(r'^the\s+', '', place, flags=re.I), place.rstrip('.')):
+        if _INDIA_PLACE.fullmatch(candidate):
+            return 'india'
+        if _FOREIGN_PLACE.fullmatch(candidate):
+            return 'abroad'
+    return None
+
+
+def _work_authorization_fact(label: str, job_country: str | None) -> str:
+    """'yes' / 'no' only when the WHOLE normalized label fully matches one authorization / sponsorship template with an enumerated
+    place; every other authorization, sponsorship or visa wording parks. Authorized only in India, sponsorship needed everywhere else."""
+    for templates, authorized in ((_AUTHORIZATION_TEMPLATES, True), (_SPONSORSHIP_TEMPLATES, False)):
+        for template in templates:
+            match = template.fullmatch(label)
+            if match is None:
+                continue
+            place = match.groupdict().get('place')
+            country = _work_place(place, job_country) if place else job_country
+            if country is None:
+                return 'park'
+            return ('yes' if country == 'india' else 'no') if authorized else ('no' if country == 'india' else 'yes')
+    return 'park'
 
 
 def _yes_no_fact(question: str, job_country: str | None) -> str | None:
     """'yes' / 'no' for questions settled by fixed facts, 'park' for a work-status question that cannot
     be answered for sure, None for a question these facts do not cover."""
-    question = question.replace('’', "'").replace('‘', "'")  # "don’t" negates exactly like "don't"
-    authorized = bool(_AUTHORIZED_QUESTION.search(question))
-    needs_sponsor = bool(_NEEDS_SPONSOR_QUESTION.search(question)) and not re.search(r'\bwithout\b', question, re.I)
-    if authorized or needs_sponsor:
-        if authorized and needs_sponsor or needs_sponsor and _NEGATED_NEED.search(question):
-            return 'park'
-        country = _question_country(question, job_country)
-        if country is None:
-            return 'park'
-        return ('yes' if country == 'india' else 'no') if authorized else ('no' if country == 'india' else 'yes')
+    question = question.replace('\u2019', "'").replace('\u2018', "'")  # "don\u2019t" negates exactly like "don't"
+    if _AUTHORIZED_QUESTION.search(question) or _NEEDS_SPONSOR_QUESTION.search(question):
+        return _work_authorization_fact(_normalize_label(question), job_country)
+    if _sanctioned_country_question(question):
+        return 'no'  # an Indian citizen living in India is no citizen or resident of Cuba, Iran, North Korea, Syria ...
+    if _sanctioned_mention(question):
+        return 'park'  # any other label naming a sanctioned country (someone else, a history, a birthplace ...): never left to the choice LLM
     holder, national = _foreign_holder(question), _FOREIGN_NATIONAL.search(question)
     if (not holder and _OCI.search(question) and _OCI_HOLD_OR_APPLY.search(question)
             and not _OCI_NOT_A_CARD.search(question)):
         return 'park'  # "Do you hold an OCI?": the card or an Oracle Cloud Infrastructure credential, unknowable
     if _PIO_DESCENT.search(question) and (not holder or not _CARD_WORD.search(question)):
         return 'park'  # descent, not the card: he IS of Indian origin
+    if (holder or national) and _THIRD_PARTY.search(question):
+        return 'park'  # "Is your spouse an OCI cardholder?": someone else's status, unknown
     if (holder or national) and _FOREIGN_HISTORY.search(question):
         return 'park'  # ever held / applied for / valid / expired / renew: a history fact, not today's status
     if (holder or national) and not _FOREIGN_DATA_FIELD.search(question):
@@ -514,26 +641,49 @@ def _notice_option(options: list[str]) -> str | None:
     return best
 
 
+def _status_question(question: str) -> bool:
+    """A work-status question (authorization, sponsorship, visa, citizenship, OCI, sanctioned nationality): its fixed answer is
+    carried only by a plain option, never by a guess."""
+    return bool(_WORK_STATUS.search(question) or _NEEDS_SPONSOR_QUESTION.search(question) or _foreign_holder(question)
+                or _FOREIGN_NATIONAL.search(question) or _sanctioned_mention(question))
+
+
+# An option is the fixed answer only when its whole text is the answer: "Yes" / "No" (also "No."), and for a sanctioned-country question
+# also exactly "None of the above" / "Not applicable" / the sentence below. "Yes, as a U.S. citizen", "Nope", "No idea" never are.
+_SANCTION_NO_OPTIONS = frozenset({'none of the above', 'not applicable', 'i am not a citizen or resident of any of these countries'})
+
+
+def _option_key(option: str) -> str:
+    return ' '.join(option.replace('\u2019', "'").lower().split()).strip(' .!')
+
+
 def _fixed_option(question: str, options: list[str], job_country: str | None) -> str | None:
     """The listed option settled by fixed facts, 'park' for a work-status or demographic question that cannot
     be answered for sure, None when these facts do not cover the question (the choice LLM then decides)."""
     nationality = bool(_NATIONALITY_QUESTION.search(question))
+    # "Nationality" / "Citizenship" as a country dropdown is his India; a sanctioned-country, negated or "other than" wording is not.
+    plain = not (_sanctioned_mention(question) or _FOREIGN_NEGATED.search(question)
+                 or re.search(r'\b(another|any other|second|dual|additional)\b', question, re.I))
     india = next((o for o in options if _INDIA_OPTION.fullmatch(o)), None)
     fact = _yes_no_fact(question, job_country)
     if fact == 'park':
-        return india if nationality and india else 'park'
+        return india if nationality and india and plain else 'park'
     if fact is None and _foreign_holder(question):
-        return 'park'  # a data field about the card / passport ("which passport ...?"): never chosen for him
+        return 'park'  # a data field about the card / passport ("which passport ..."): never chosen for him
     if fact:
-        chosen = next((o for o in options if re.match(rf'\s*{fact}\b', o, re.I)), None)
-        if chosen is None and (_foreign_holder(question) or _FOREIGN_NATIONAL.search(question)):
-            return 'park'  # a status "No" with no Yes/No option to carry it: never left to the choice LLM
+        accepted = {fact} | (_SANCTION_NO_OPTIONS if fact == 'no' and _sanctioned_country_question(question) else set())
+        keyed = [(o, _option_key(o)) for o in options]
+        chosen = next((o for o, key in keyed if key == fact), None) or next((o for o, key in keyed if key in accepted), None)
+        if chosen is None and _status_question(question):
+            return 'park'  # a status answer with no exact Yes / No option to carry it: never left to the choice LLM
         return chosen
+    if nationality and not plain:
+        return 'park'  # sanctioned / negated / "other than" nationality: never the plain India option, never the choice LLM
     if _NOTICE_QUESTION.search(question):
         chosen = _notice_option(options)
         if chosen:
             return chosen
-    if (nationality or _WORK_COUNTRY_QUESTION.search(question) and not _ROLE_REF.search(question)) and india:
+    if (nationality or _WORK_COUNTRY_QUESTION.search(question) and not _ROLE_REF.search(question)) and india and plain:
         return india
     if _EEO_QUESTION.search(question):  # a demographic is never chosen for him: decline, or park
         return next((o for o in options if _DECLINE_OPTION.search(o)), 'park')
@@ -640,6 +790,8 @@ _FIELD_VALUES_JS = """el => [...el.querySelectorAll('input')].filter(i => ['text
     && i.getClientRects().length).map(i => i.value)"""
 # The board answers a closed or unknown Greenhouse job with a redirect to the board index carrying ?error=true.
 _GOTO_TIMEOUT_MS = 30000
+_GOTO_RETRY_SECONDS = 3  # pause before the single retry of a transient network error on the posting URL
+_TRANSIENT_NAV_ERROR = re.compile(r'net::ERR_(NAME_NOT_RESOLVED|CONNECTION_\w+|TIMED_OUT)')
 _FORM_WAIT_MS = 15000
 
 
@@ -1009,6 +1161,15 @@ class HostedATSSubmitter(PlatformSubmitter):
         from hunt.cockpit.bus import event_bus
         def failure(reason):
             return SubmitResult(status=SubmitStatus.FAILED, platform=self.platform_name, error=reason)
+        async def failure_with_screenshot(reason):
+            """A failure whose page is worth a look afterwards: keep a screenshot, but never let it hide the reason."""
+            result = failure(reason)
+            try:
+                shot = await take_confirmation_screenshot(page, user_id=user_id, job_id=str(job.id), platform=self.platform_name)
+                result.confirmation_screenshot_path = str(shot)
+            except Exception as exc:
+                log.warning('ats_failure_screenshot_failed', reason=reason, error=type(exc).__name__)
+            return result
         identity = self.posting_identity(job.url)
         if (job.user_id != user_id or artifact.user_id != user_id or artifact.job_id != str(job.id)
             or identity is None):
@@ -1040,11 +1201,17 @@ class HostedATSSubmitter(PlatformSubmitter):
                     pass
             page.on('request', note_request)
             try:
-                response = await page.goto(url, wait_until='domcontentloaded', timeout=_GOTO_TIMEOUT_MS)
-            except Exception:
-                if _closed_job_redirect(self.platform_name, navigated):
-                    return failure('ats_job_closed')  # Point72: redirected to ?error=true, then the final hop hung
-                raise
+                for attempt in range(2):  # one retry of a transient network error (DNS, connection reset, net timeout)
+                    try:
+                        response = await page.goto(url, wait_until='domcontentloaded', timeout=_GOTO_TIMEOUT_MS)
+                        break
+                    except Exception as exc:
+                        if _closed_job_redirect(self.platform_name, navigated):
+                            return failure('ats_job_closed')  # Point72: redirected to ?error=true, then the final hop hung
+                        if attempt or not _TRANSIENT_NAV_ERROR.search(str(exc)):
+                            raise
+                        log.warning('ats_goto_retry', platform=self.platform_name, job_id=str(job.id), error=str(exc).splitlines()[0][:120])
+                        await asyncio.sleep(_GOTO_RETRY_SECONDS)
             finally:
                 page.remove_listener('request', note_request)
             if self.posting_identity(page.url) != identity:
@@ -1066,9 +1233,9 @@ class HostedATSSubmitter(PlatformSubmitter):
             try:
                 await form.first.wait_for(state='visible', timeout=_FORM_WAIT_MS)
             except PlaywrightTimeoutError:
-                return failure('ats_application_form_unverified')
+                return await failure_with_screenshot('ats_application_form_unverified')
             if await form.count() != 1:
-                return failure('ats_application_form_unverified')
+                return await failure_with_screenshot('ats_application_form_unverified')
             form = form.first
             if self.platform_name == 'greenhouse' and await page.evaluate(_NEEDS_HYDRATION_JS):
                 try:  # fill only once React owns the inputs, or hydration wipes what was typed
@@ -1123,7 +1290,7 @@ class HostedATSSubmitter(PlatformSubmitter):
                     break
                 await asyncio.sleep(.5)
             if attached != 'ok':
-                return failure('ats_resume_readback_failed')
+                return await failure_with_screenshot('ats_resume_readback_failed')
             if self.platform_name == 'lever':  # Lever parses the resume and autofills; wait it out, then restate identity
                 try:
                     await page.wait_for_function("() => !/Analyzing resume/i.test("
@@ -1168,6 +1335,17 @@ class HostedATSSubmitter(PlatformSubmitter):
             blockers: list[dict] = []
             if auto and not ready and await self._answer_required(form, job=job, artifact=artifact, persona=persona, blockers=blockers):
                 ready = await _eval_retry(form, _READY_JS) and await terminal.is_enabled(timeout=5000)
+            if auto and not ready and not blockers:
+                # The filler found nothing to park, yet the form is not ready: name the required controls it never saw.
+                try:
+                    unseen = await _eval_retry(form, _UNANSWERED_REQUIRED_JS)
+                except Exception:
+                    unseen = []
+                blockers.extend({'question': str(label)[:120], 'kind': 'unseen', 'reason': 'required field the filler cannot see'}
+                                for label in (unseen or [])[:10])
+                if not blockers:
+                    blockers.append({'question': '', 'kind': 'unseen',
+                                     'reason': 'submit button disabled / form invalid, no empty required field found'})
             if auto and not ready:
                 log.warning('ats_manual_review', platform=self.platform_name, job_id=str(job.id), url=page.url,
                             blockers=[f"{b['question'] or '?'} [{b['kind']}]: {b['reason']}" for b in blockers])

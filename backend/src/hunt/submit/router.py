@@ -23,7 +23,10 @@ from hunt.submit.models import (
     ResumePacketReviewOut,
 )
 from hunt.submit import review as review_queue
-from hunt.submit.orchestrator import attempt_single, run_daily_submits, _history_blocks, resolve_submit_platform
+from hunt.submit.orchestrator import (
+    attempt_single, run_daily_submits, _history_blocks, resolve_submit_platform,
+    preresolve_submit_url_checked,
+)
 from hunt.submit.safety import rate_limiter
 from hunt.submit.safety.blacklist import normalize
 from hunt.submit.safety.kill_switch import set_user_kill
@@ -195,12 +198,13 @@ async def list_applications(
     for old in history: snapshot["history"].setdefault(old.job_id, []).append(old)
     rows = []
     for doc in items:
-        review, reason = await _retry_context(str(user.id), doc, snapshot)
+        review, reason = await _retry_context(str(user.id), doc, snapshot, cached_only=True)
         rows.append(_app_to_out(doc, review, reason, snapshot["jobs"].get(doc.job_id)))
     return rows
 
 
-async def _retry_context(user_id: str, doc: Application, snapshot: dict | None = None):
+async def _retry_context(user_id: str, doc: Application, snapshot: dict | None = None, *, cached_only: bool = False):
+    """`cached_only` (the listing) never probes the network: an unverified destination reads as 'try again later'."""
     if doc.submission_certainty == "submitted":
         return None, "Already submitted"
     if doc.submission_certainty != "not_submitted" or doc.active_claim:
@@ -218,8 +222,13 @@ async def _retry_context(user_id: str, doc: Application, snapshot: dict | None =
     job = snapshot["jobs"].get(doc.job_id) if snapshot is not None else await Job.get(PydanticObjectId(doc.job_id))
     if job is None or job.user_id != user_id or job.status != "shortlisted":
         return None, "Job is unavailable or already progressed"
-    platform = resolve_submit_platform(job.source, job.url)
+    # Same resolved URL the daily run used (grnh.se / gh_jid -> hosted Greenhouse), so a retry of a
+    # pre-resolved job does not read as a changed destination.
+    submit_url, settled = await preresolve_submit_url_checked(job, cached_only=cached_only)
+    platform = resolve_submit_platform(job.source, submit_url)
     if platform is None or doc.platform != platform:
+        if not settled:
+            return None, "Could not verify the destination right now; try again later"
         return None, "Submission destination changed or unsupported"
     from hunt.apply.models import TailoredArtifact
     from hunt.submit.tier_router import SUBMIT_GATE_SCORE

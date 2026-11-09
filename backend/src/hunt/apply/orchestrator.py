@@ -23,6 +23,49 @@ MAX_REVISIONS = 2
 SUBMIT_GATE_SCORE = 0.80  # matches hunt.submit.tier_router.SUBMIT_GATE_SCORE
 KEYWORD_COVERAGE_MIN = 0.70  # share of persona-held JD keywords the resume must show
 
+# With the level gate off a critic flag only RANKS the job lower when it is plainly level/seniority wording
+# (allow-list); anything else, or anything that also carries fabrication / eligibility wording, stops auto-submit
+# because an automatic answer that could be untrue is never acceptable (a person decides). When in doubt, PARK.
+_NON_LEVEL_FLAG_RE = re.compile(
+    r"fabricat|invent|unsupported|not (in|supported)|overclaim|claim|false|fake|mislead|unverif|exaggerat"
+    r"|made[- ]?up|\blie[sd]?\b|\blying\b|inflat|authori[sz]|clearance|visa|sponsor|citizen|work permit"
+    r"|overstat|misrepresent|embellish|\bpad(ded)?\b|contradict|cannot verify|can'?t verify|don'?t match|doesn'?t match"
+    r"|mismatch.*persona|unsupportab",
+    re.IGNORECASE)
+# Pure level wording is an allow-list: once the level vocabulary and neutral filler are removed, no word may remain.
+# Any other word (a skill, employer, degree, claim) means the flag says something else, so it blocks.
+_LEVEL_VOCAB = frozenset({
+    "level", "senior", "seniority", "junior", "staff", "principal", "year", "years", "yr", "yrs", "yoe", "sr", "jr",
+    "over", "under", "overqualified", "underqualified", "qualified", "lead", "tier", "band", "grade", "mismatch"})
+_LEVEL_FILLER = frozenset({
+    "jd", "asks", "ask", "requires", "require", "required", "needs", "need", "needed", "role", "roles", "is", "are",
+    "above", "below", "beyond", "persona", "the", "a", "an", "of", "and", "for", "with", "to", "at", "least",
+    "minimum", "min", "plus", "experience", "exceeds", "exceed", "higher", "lower", "than", "your", "candidate",
+    "engineer", "scope", "position", "title", "job", "n", "or", "in", "by", "more", "less", "too", "expects",
+    "this", "that", "expected", "looking", "seeking", "wants", "want", "demands", "stated", "listed", "range", "relevant", "total"})
+
+
+def _is_pure_level_flag(flag: str) -> bool:
+    """True only for a flag made of level/seniority/years wording and neutral filler (digits and punctuation ignored)."""
+    words = re.findall(r"[a-z]+", flag.lower())
+    return bool(words) and any(w in _LEVEL_VOCAB for w in words) and all(
+        w in _LEVEL_VOCAB or w in _LEVEL_FILLER for w in words)
+
+
+def _level_gate_enabled() -> bool:
+    from hunt.submit import tier_router   # lazy: submit.orchestrator imports this module
+    return tier_router.level_gate_enabled()
+
+
+def blocking_human_flag(flags, gate_on: bool) -> str | None:
+    """The first critic flag that must keep a pass out of auto-submit, else None. Gate on: any flag.
+    Gate off: blocking is the default; only a flag that is pure level/seniority/years wording (allow-list) and
+    carries no fabrication/eligibility/contradiction wording is ignorable, and it only ranks lower."""
+    cleaned = [str(f).strip() for f in (flags or []) if str(f).strip()]
+    if gate_on:
+        return cleaned[0] if cleaned else None
+    return next((f for f in cleaned if _NON_LEVEL_FLAG_RE.search(f) or not _is_pure_level_flag(f)), None)
+
 
 def _keyword_coverage(wanted: list[str], artifact: TailorOutput) -> tuple[float, list[str]]:
     """Coverage of the JD top keywords the persona HAS; keywords the persona lacks never count."""
@@ -892,7 +935,9 @@ async def tailor_with_critic(
         submit_after_pass
         and verdict.verdict == "pass"
         and verdict.score >= SUBMIT_GATE_SCORE
-        and not verdict.flags_for_human   # anything flagged for a person is never auto-submitted
+        # flags_for_human: level/seniority flags block auto-submit only while LEVEL_GATE_ENABLED is on
+        # (Umesh 2026-11-06: level ranks, it never filters); fabrication/claim-style flags always block
+        and blocking_human_flag(verdict.flags_for_human, _level_gate_enabled()) is None
     ):
         # Lazy import to avoid circular: submit.orchestrator imports apply.orchestrator
         from hunt.submit.orchestrator import attempt_single

@@ -1,6 +1,7 @@
 import os
 from typing import AsyncIterator
 
+import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -14,6 +15,15 @@ os.environ.setdefault("OUTREACH_LEDGER_PATH", os.path.join(os.path.dirname(__fil
 
 from hunt.config import get_settings  # noqa: E402
 from hunt.main import create_app  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _reset_url_negative_cache():
+    """The 60s negative cache for inconclusive URL probes is process state; never let it leak between tests."""
+    from hunt.submit import orchestrator as orch
+    orch._URL_NEGATIVE_CACHE.clear()
+    yield
+    orch._URL_NEGATIVE_CACHE.clear()
 
 
 @pytest_asyncio.fixture

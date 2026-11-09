@@ -528,3 +528,50 @@ async def test_daily_local_liveness_without_db(monkeypatch,configured,task_done,
     assert response.json()['worker_liveness']==expected
     assert response.json()['worker_liveness_scope']=='local_process'
     assert not response.json()['daily_enabled']
+
+
+@pytest.mark.asyncio
+async def test_listing_never_probes_the_network_and_retry_reports_an_unverified_destination(client, monkeypatch):
+    from hunt.jobs.models import Job
+    from hunt.apply.models import TailoredArtifact, TailoredResume, CriticVerdict
+    from hunt.submit import orchestrator as orch
+    from hunt.submit.models import Application, ResumePacketReview
+    uid = await _signup_and_user_id(client, "probe-list@b.co")
+    job = Job(user_id=uid, source="remotive", external_id="probe-list", title="AI Engineer", company="Acme",
+              url="https://careers.acme.com/roles?gh_jid=4455667", description="Python", status="shortlisted",
+              legitimacy_score=.9, match_score=.9, rank_score=.9)
+    await job.insert()
+    packet = TailoredArtifact(user_id=uid, job_id=str(job.id), resume=TailoredResume(full_name="Fixture", headline="AI", summary="Fixture", blocks=[]),
+                              cover_letter="Fixture", critic_verdict=CriticVerdict(verdict="pass", score=.9))
+    await packet.insert()
+    review = ResumePacketReview(user_id=uid, job_id=str(job.id), artifact_id=str(packet.id), platform="greenhouse",
+                                company="Acme", title="AI Engineer", status="approved")
+    await review.insert()
+    source = Application(user_id=uid, job_id=str(job.id), tailored_artifact_id=str(packet.id), review_id=str(review.id),
+                         platform="greenhouse", tier="SKIP", status="outside_hours", submission_certainty="not_submitted")
+    await source.insert()
+    orch._URL_RESOLUTION_CACHE.clear()
+    probes = []
+    outcome = {"value": ("https://careers.acme.com/roles?gh_jid=4455667", False)}
+
+    async def probe(client_, job_, url, host):
+        probes.append(url)
+        return outcome["value"]
+
+    monkeypatch.setattr(orch, "_probe_submit_url", probe)
+
+    row = (await client.get("/submit/applications")).json()[0]
+    assert probes == []                                               # listing is cache-only
+    assert not row["retry_eligible"]
+    assert row["retry_reason"] == "Could not verify the destination right now; try again later"
+
+    response = await client.post(f"/submit/applications/{source.id}/retry")
+    assert probes == ["https://careers.acme.com/roles?gh_jid=4455667"]  # the retry action does the real probe
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Could not verify the destination right now; try again later"
+
+    outcome["value"] = ("https://job-boards.greenhouse.io/acme/jobs/4455667", True)   # settled: cached
+    assert (await client.get("/submit/applications")).json()[0]["retry_eligible"] is False   # still cache-only
+    orch._URL_RESOLUTION_CACHE[orch._resolution_key(job, job.url)] = "https://job-boards.greenhouse.io/acme/jobs/4455667"
+    listed = (await client.get("/submit/applications")).json()[0]
+    assert listed["retry_eligible"] is True and len(probes) == 1       # a cached verdict makes the row eligible

@@ -172,7 +172,7 @@ export default function SubmitPage() {
         <h2 className="font-serif text-xl">Kill switch</h2>
         <p className="text-muted text-sm">
           Halts all submissions for this user until disabled. The file
-          <code className="mx-1 text-ink">data/STOP</code> on the backend host
+          <code className="mx-1 text-ink">backend/data/STOP</code> on the backend host
           also halts globally (system-level override).
         </p>
         <div className="flex items-center gap-3">
