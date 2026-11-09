@@ -1492,7 +1492,19 @@ def test_postal_address_questions_park_but_email_address_does_not(label, expecte
 
 @pytest.mark.parametrize('question,expected', [
     ('How soon would you be able to join us if offered?', '30 days'), ('What is your notice period?', '30 days'),
-    ('When can you start?', None)])
+    ('When can you start?', '30 days'), ('When are you available to start?', '30 days'),
+    ('What is your earliest possible start date?', '30 days'), ('What is your availability to join?', '30 days'),
+    ('When did you start at your current company?', None), ('Start date of your last role', None),
+    ('When can you join?', '30 days'), ('Earliest start date', '30 days'),
+    ('When would you be able to join?', '30 days'),
+    ('When would you like to start receiving updates?', None),
+    ('When is the best time to start a call with you?', None), ('When can you start an interview?', None),
+    ('When can you start the assessment?', None), ('When will you start your degree?', None),
+    ('When are you available for a call to start the process?', None),
+    ('Which days are you available to start the interview process?', None),
+    ('Are you available to join a call this week?', None), ('Are you available to join 5 days WFO?', None),
+    ('When have you started in your current role?', None), ('When had you joined your previous employer?', None),
+    ('Are you available to work weekends?', None), ('Which date are you available for an interview?', None)])
 def test_joining_time_questions_use_the_notice_quote(question, expected):
     from hunt.submit.platforms import _FIXED_ANSWERS
     assert next((v for p, v in _FIXED_ANSWERS if p.search(question)), None) == expected

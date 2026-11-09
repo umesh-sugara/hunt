@@ -160,7 +160,14 @@ _REQUIRED_QUESTIONS_JS = "el => {" + _COMBO_SELECTED_JS + r"""
 
 # Free-text questions answered from fixed outward quotes (D:/hunt/CLAUDE.md), never by the LLM.
 _FIXED_ANSWERS = (
-    (re.compile(r'notice|how soon\b.{0,40}\b(join|start)', re.I), '30 days'),
+    # Joining time, never a past start ("when did you start at ..."): the 30-day notice quote.
+    # Anchored on joining intent ("can/will/are you ... start", "earliest start date") so interview,
+    # call or assessment logistics ("start a call", "join a call") never get the notice quote.
+    (re.compile(r'notice|how soon\b.{0,40}\b(join|start)'
+                r'|\bwhen\b.{0,25}\b(can|could|would|will|are)\s+you\b.{0,20}\b(start|join|begin)\b'
+                r'(?!\s+(a|an|the|your|our|my|this|receiving)\b)'
+                r'|\b(earliest|available|desired|preferred|expected|possible)\s+(start|joining)\s+date'
+                r'|\bavailability\s+to\s+(start|join)\b(?!\s+(a|an|the|your|our|my|this)\b)', re.I), '30 days'),
     (re.compile(r'expect\w*.*(ctc|salary|compensation|pay)|(ctc|salary|compensation|pay).*expect', re.I), '35 LPA'),
     (re.compile(r'current.*(ctc|salary|compensation|pay)', re.I), '22 LPA CTC'),
 )
