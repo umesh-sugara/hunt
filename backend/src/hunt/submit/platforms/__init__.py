@@ -262,7 +262,11 @@ _AUTHORIZED_QUESTION = re.compile(
 # below, with the place an enumerated one (see _work_place). Any other label that looks like an authorization, sponsorship or visa question
 # (the broad detector above, _NEEDS_SPONSOR_QUESTION, _WORK_STATUS) parks. An allow-list, never a deny-list of words.
 _LABEL_LEAD = re.compile(r"^please\s+(?:confirm|indicate|state|advise|specify)\s+(?:whether|if)\s+", re.I)
-_LABEL_TAIL = re.compile(r"\s*\(required\)\s*$|[\s?*]+$", re.I)
+# A trailing "(i.e. H1-B, TN, OPT)" / "(e.g. H-1B or F-1 OPT status)" only lists visa types: stripped so the standard US sponsorship
+# question reaches the allow-list. Only visa-type tokens are allowed inside; any other parenthetical stays and the label parks.
+_VISA_TOKEN = r"(?:h-?1-?b|h-?4|tn|opt|cpt|stem|f-?1|j-?1|l-?1|o-?1|e-?3|green card|visa|visas|status|etc\.?|or|and)"
+_LABEL_TAIL = re.compile(r"\s*\(required\)\s*$|[\s?*]+$"
+                         rf"|\s*\((?:i\.e\.?|e\.g\.?|ie|eg|such as|for example),?\s+{_VISA_TOKEN}(?:[\s,/]+{_VISA_TOKEN})*\s*\)\s*$", re.I)
 _WORK_ADVERBS = r"(?:(?:currently|legally|lawfully) )*"
 _AUTHORIZATION_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
     rf"(?:are you|you are) {_WORK_ADVERBS}(?:authori[sz]ed|eligible|permitted) to work in (?P<place>.+)",
@@ -270,7 +274,8 @@ _AUTHORIZATION_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
     rf"do you {_WORK_ADVERBS}have (?:(?:an?|the) )?(?:(?:unrestricted|valid|legal|full|lawful) )*(?:work|employment) authori[sz]ation (?:in|for) (?P<place>.+)",
 ))
 _SPONSORSHIP_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
-    r"(?:will|do) you (?:now or in the future )?require (?:(?:employment )?visa )?sponsorship(?: to work)?(?: in (?P<place>.+))?",
+    r"(?:will|do) you (?:now or (?:at any (?:point|time) )?in the future )?require (?:(?:employment )?visa )?sponsorship"
+    r"(?: to work| for (?:work authori[sz]ation|employment(?: visa)?(?: status)?|a work visa))?(?: in (?P<place>.+))?",
     r"(?:will|would) you need (?:(?:employment )?visa )?sponsorship(?: to work in (?P<place>.+))?",
 ))
 

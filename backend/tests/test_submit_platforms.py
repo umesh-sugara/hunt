@@ -3222,3 +3222,17 @@ def test_third_party_holder_questions_park(label, country):
 def test_own_oci_question_still_answers_no():
     from hunt.submit.platforms import _yes_no_fact
     assert _yes_no_fact('Are you an OCI cardholder?', 'india') == 'no'
+
+
+@pytest.mark.parametrize('label,country,expected', [
+    ('Will you now or at any point in the future require sponsorship for work authorization in the United States? (i.e. H1-B, TN, OPT)', 'abroad', 'yes'),
+    ('Will you now or at any point in the future require sponsorship for work authorization in the United States? (i.e. H1-B, TN, OPT)', 'india', 'yes'),
+    ('Will you now or in the future require sponsorship for employment visa status in the US?', None, 'yes'),
+    ('Will you now or at any point in the future require sponsorship? (e.g. H-1B)', 'abroad', 'yes'),
+    ('Will you now or at any point in the future require sponsorship? (e.g. H-1B)', None, 'park'),
+    ('Will you now or at any point in the future require sponsorship for work authorization in the United States? (i.e. only for 6 months)', 'abroad', 'park'),
+    ('Do you have the appropriate work authorization for this role?', 'abroad', 'park'),
+])
+def test_standard_us_sponsorship_wording_answers(label, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(label, country) == expected
