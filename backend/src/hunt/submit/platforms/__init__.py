@@ -45,14 +45,21 @@ _COMBO_SELECTED_JS = """const selectedText = f => {
   return '';
 };"""
 
+# A "how did you hear" checkbox group HUNT answered: every box carries data-hunt-hear=<group>, and ticking ONE satisfies all of them
+# (each box may be marked required on its own, but the question only needs one).
+_HEAR_DONE_JS = """const hearDone = f => f.type === 'checkbox' && f.hasAttribute('data-hunt-hear') &&
+  [...el.querySelectorAll('input[type="checkbox"][data-hunt-hear]')]
+    .some(b => b.getAttribute('data-hunt-hear') === f.getAttribute('data-hunt-hear') && b.checked);
+"""
+
 # Every visible required control is valid/filled and no Ashby required question lacks a control.
-_READY_JS = "el => {" + _COMBO_SELECTED_JS + """
+_READY_JS = "el => {" + _COMBO_SELECTED_JS + _HEAR_DONE_JS + """
   return [...el.querySelectorAll('input,select,textarea')].filter(field => field.getClientRects().length && !field.disabled)
-    .every(field => field.checkValidity()) &&
+    .every(field => field.checkValidity() || hearDone(field)) &&
   [...el.querySelectorAll('[aria-required="true"]')]
     .filter(field => field.getClientRects().length && !field.disabled)
     .every(field => field.type==='checkbox' || field.getAttribute('role')==='checkbox'
-        ? field.checked || field.getAttribute('aria-checked')==='true'
+        ? field.checked || field.getAttribute('aria-checked')==='true' || hearDone(field)
         : field.getAttribute('role')==='combobox'
             ? !!selectedText(field)
             : !!String(field.value || field.querySelector('input')?.value || '').trim()) &&
@@ -68,7 +75,7 @@ _READY_JS = "el => {" + _COMBO_SELECTED_JS + """
 
 # Labels (at most 10, 120 chars each) of the visible required controls `_READY_JS` still finds empty: the same three checks,
 # used to say WHY a form is not ready when the filler reported no blocker of its own.
-_UNANSWERED_REQUIRED_JS = "el => {" + _COMBO_SELECTED_JS + r"""
+_UNANSWERED_REQUIRED_JS = "el => {" + _COMBO_SELECTED_JS + _HEAR_DONE_JS + r"""
   const out = [], seen = new Set();
   const clean = s => String(s || '').replace(/[*✱✲✳∗＊]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
   const labelOf = f => {
@@ -80,10 +87,10 @@ _UNANSWERED_REQUIRED_JS = "el => {" + _COMBO_SELECTED_JS + r"""
   };
   const add = text => { text = clean(text) || 'unlabelled required field'; if (out.length < 10 && !seen.has(text)) { seen.add(text); out.push(text); } };
   const shown = f => f.getClientRects().length && !f.disabled;
-  for (const f of el.querySelectorAll('input,select,textarea')) if (shown(f) && !f.checkValidity()) add(labelOf(f));
+  for (const f of el.querySelectorAll('input,select,textarea')) if (shown(f) && !f.checkValidity() && !hearDone(f)) add(labelOf(f));
   for (const f of el.querySelectorAll('[aria-required="true"]')) {
     if (!shown(f)) continue;
-    const done = f.type === 'checkbox' || f.getAttribute('role') === 'checkbox' ? f.checked || f.getAttribute('aria-checked') === 'true'
+    const done = f.type === 'checkbox' || f.getAttribute('role') === 'checkbox' ? f.checked || f.getAttribute('aria-checked') === 'true' || hearDone(f)
       : f.getAttribute('role') === 'combobox' ? !!selectedText(f)
       : !!String(f.value || (f.querySelector('input') && f.querySelector('input').value) || '').trim();
     if (!done) add(labelOf(f));
@@ -101,7 +108,8 @@ _UNANSWERED_REQUIRED_JS = "el => {" + _COMBO_SELECTED_JS + r"""
 
 # Required questions still empty, each tagged data-hunt-q=<index> (radio options data-hunt-opt/-lbl=<q>-<n>).
 # kind: text | radio | yesno | select | combobox (react-select, options read by opening it) | autocomplete
-# (Ashby location: type and pick) | checkbox | unsupported (a control HUNT cannot fill).
+# (Ashby location: type and pick) | checkbox | checkgroup (a titled group of short-labelled boxes, options tagged like radios) |
+# unsupported (a control HUNT cannot fill).
 _REQUIRED_QUESTIONS_JS = "el => {" + _COMBO_SELECTED_JS + r"""
   const shown = n => !!n && n.getClientRects().length > 0;
   // Required markers: '*' and Lever's heavy asterisk U+2731 (plus its look-alikes).
@@ -183,9 +191,51 @@ _REQUIRED_QUESTIONS_JS = "el => {" + _COMBO_SELECTED_JS + r"""
     if (!shown(s) || s.disabled || !required(s) || s.value) continue;
     add(s, {kind: 'select', type: 'select', question: labelOf(s), options: [...s.options].filter(o => o.value).map(o => clean(o.textContent))});
   }
+  // A titled group of short-labelled boxes ("How did you hear about us?": Careers site, LinkedIn, ...) is ONE question; a consent
+  // or long-labelled box is never part of a group, so acknowledgements keep their own one-box-one-question path.
+  const consentish = /agree|acknowledg|consent|certif|confirm|privacy|terms|declar|attest|authori[sz]/i;
+  const boxText = b => { const l = optionLabel(b); return clean(l ? l.textContent : b.value); };
+  const groupTitle = (a, boxes) => {
+    const noInput = n => n && !n.querySelector('input') && !boxes.some(b => b.labels && [...b.labels].includes(n));
+    const lg = a.querySelector('legend');
+    if (noInput(lg) && clean(lg.textContent)) return clean(lg.textContent);
+    const ids = a.getAttribute('aria-labelledby'), named = ids && document.getElementById(ids.split(/\s+/)[0]);
+    if (noInput(named) && clean(named.textContent)) return clean(named.textContent);
+    if (clean(a.getAttribute('aria-label'))) return clean(a.getAttribute('aria-label'));
+    for (const n of a.querySelectorAll('label, [class*="label"], [class*="title"], h1, h2, h3, h4, h5, h6, p')) {
+      if (noInput(n) && clean(n.textContent) && (n.compareDocumentPosition(boxes[0]) & Node.DOCUMENT_POSITION_FOLLOWING)) return clean(n.textContent);
+    }
+    let prev = a.previousElementSibling;
+    while (prev && !clean(prev.textContent)) prev = prev.previousElementSibling;
+    return prev && noInput(prev) && clean(prev.textContent).length < 300 ? clean(prev.textContent) : '';
+  };
+  const boxGroup = c => {
+    const depth = (b, top) => { let d = 0; for (let n = b; n && n !== top; n = n.parentElement) d++; return d; };
+    let a = c.parentElement;
+    for (let i = 0; i < 4 && a && a !== el; i++, a = a.parentElement) {
+      const boxes = [...a.querySelectorAll('input[type="checkbox"]')];
+      if (boxes.length < 2) continue;
+      const labels = boxes.map(boxText);
+      if (labels.some(t => !t || t.length > 80 || consentish.test(t))) return null;
+      if (new Set(boxes.map(x => depth(x, a))).size !== 1) return null;  // the options of one question sit alike under it
+      const title = groupTitle(a, boxes);
+      return title ? {node: a, boxes, title, labels} : null;
+    }
+    return null;
+  };
   for (const c of el.querySelectorAll('input[type="checkbox"]')) {
     if (c.checked || c.disabled || !required(c) || seenCheckbox.has(c)) continue;
     if (!shown(c) && !(c.labels && shown(c.labels[0]))) continue;
+    const g = boxGroup(c);
+    if (g) {
+      g.boxes.forEach(b => seenCheckbox.add(b));
+      if (g.boxes.some(b => b.checked)) continue;  // one already ticked: the group is answered
+      const q = out.length;
+      g.boxes.forEach((b, n) => { b.setAttribute('data-hunt-opt', q + '-' + n);
+        const lbl = optionLabel(b); if (lbl) lbl.setAttribute('data-hunt-lbl', q + '-' + n); });
+      add(g.node, {kind: 'checkgroup', type: 'checkbox', question: g.title, options: g.labels});
+      continue;
+    }
     add(c, {kind: 'checkbox', type: 'checkbox', question: labelOf(c), options: []});
   }
   return out;
@@ -201,9 +251,61 @@ _FIXED_ANSWERS = (
                 r'(?!\s+(a|an|the|your|our|my|this|receiving)\b)'
                 r'|\b(earliest|available|desired|preferred|expected|possible)\s+(start|joining)\s+date'
                 r'|\bavailability\s+to\s+(start|join)\b(?!\s+(a|an|the|your|our|my|this)\b)', re.I), '30 days'),
-    (re.compile(r'expect\w*.*(ctc|salary|compensation|pay)|(ctc|salary|compensation|pay).*expect', re.I), '35 LPA'),
+    (re.compile(r'expect\w*.*(ctc|salary|compensation|pay)|(ctc|salary|compensation|pay).*expect', re.I), '35 LPA (INR 3,500,000 per year)'),
     (re.compile(r'current.*(ctc|salary|compensation|pay)', re.I), '22 LPA CTC'),
 )
+# The 22 / 35 LPA quotes are TOTAL gross annual CTC. A label asking for a part of it (fixed, variable, base, bonus, stock), a net or
+# in-hand figure, a hike / increment / percentage, a band, a date, a payroll detail or a one-off payment is a different fact: parked.
+_COMP_SUBTYPE = re.compile(r'\b(fixed|variable|base|basic|bonus\w*|incentives?|stock|esops?|equity|rsus?|shares?|commissions?|allowances?|perks?|benefits?|'
+                           r'gross|net|take[- ]?home|in[- ]?hand|hikes?|increments?|raises?|percent\w*|percentage|band|grade|slab|date|slips?|payroll|payments?|payable|payday|paycheck|paying|'
+                           r'currency|joining|signing|retention|relocation|quarter\w*|qtr|fortnight\w*|bi[- ]?weekly|rate|deduct\w*|tax\w*|pf|'
+                           r'provident|gratuity|insurance|reimburse\w*|history|reason|breakup|break[- ]?up|structure|components?|per\s+h\w*|pm|p\.m|hr)\b'
+                           r'|%|/\s*h\b|excluding|including|without|before|after', re.I)
+# A numeric box takes the comp figure only when the whole label is the plain ask, with at most one INR / per-year / lakh unit.
+_PLAIN_COMP_UNIT = (r'(?:inr|rs\.?|rupees?|lpa|lakhs?|lacs?|per\s+(?:year|annum)|p\.?a\.?|annual|yearly'
+                    r'|(?:inr|rs\.?|rupees?)\s+per\s+(?:year|annum|annually)|in\s+(?:inr|rs\.?|rupees?|lpa|lakhs?|lacs?)(?:\s+per\s+(?:year|annum))?)')
+_PLAIN_COMP_LABEL = re.compile(r'(?:what\s+(?:is|are)\s+)?(?:your\s+)?(?:(?:current|expected|present)\s+)?(?:(?:annual|yearly|total)\s+)?'
+                               r'(?:ctc|salary|compensation|pay)(?:\s+expectations?)?'
+                               rf'(?:\s+{_PLAIN_COMP_UNIT}|\s*\(\s*{_PLAIN_COMP_UNIT}\s*\))?\s*:?', re.I)
+# A numeric box (<input type=number>) cannot take "35 LPA": Playwright raises a bare Error. It gets the INR amount per year
+# (35 LPA = 3500000, 22 LPA = 2200000), the lakh figure when the label asks in LPA / lakhs, and the notice quote in days when the
+# label says days. A bare box (no currency or lakh/LPA unit in its label) gets the INR amount ONLY for a job in India: on a US / EU
+# form the same number would read as 3.5 million in the local currency. A label naming any other currency, a monthly / hourly /
+# weekly period, thousands / millions / crores / a bare K, L, M or Cr unit, '000, a range or a minimum / maximum is parked.
+_LPA_QUOTE = re.compile(r'^(\d+) LPA\b')
+_LAKH_UNIT = re.compile(r'\b(lpa|lakhs?|lacs?)\b', re.I)
+_OTHER_CURRENCY = re.compile(r'\b(usd|eur|gbp|cad|aud|sgd|aed|chf|jpy|dollars?|euros?|pounds?)\b|[$€£]', re.I)
+_INR_CURRENCY = re.compile(r'\b(inr|rs|rupees?)\b|₹', re.I)
+_NOT_PER_YEAR = re.compile(r'month|hour|week|daily|per day|/\s*(mo|hr|wk|day)\b|thousand|million|\bcrores?\b', re.I)
+_AMBIGUOUS_UNIT = re.compile(r"(?<![\w])\d*\s*k\b|['’`]\s*0{3}|\b0{3}s?\b|\bcr\b|\b(?:mn|mm|bn)\b"
+                             r"|\b(?:in|of)\s+(?:k|l|m|cr|mn)\b(?!\w)|\(\s*(?:k|l|m|cr|mn)\s*\)"
+                             r"|\branges?\b|\bmin(?:imum)?\b|\bmax(?:imum)?\b|\bbetween\b|\bfrom\b.{0,30}\bto\b|\d\s*(?:-|to)\s*\d", re.I)
+
+
+def _fixed_text_answer(question: str, input_type: str, job_country: str | None = None) -> str | None:
+    '''The fixed outward quote for a free-text question, shaped for the input it goes into. None: no fixed answer (the question
+    is open); '': a fixed answer exists but this numeric box cannot take it truthfully (park).'''
+    if _RESIDENCE_QUESTION.fullmatch(_normalize_label(question)):
+        return '' if input_type == 'number' else 'India'
+    value = next((v for pattern, v in _FIXED_ANSWERS if pattern.search(question)), None)
+    if value is not None and 'LPA' in value and _COMP_SUBTYPE.search(question):
+        return ''  # a part of the pay, a net figure, a hike, a date ...: not the total CTC the quote states
+    if value is None or input_type != 'number':
+        return value
+    lpa = _LPA_QUOTE.match(value)
+    if lpa:
+        if not _PLAIN_COMP_LABEL.fullmatch(_normalize_label(question)):
+            return ''  # a numeric box is typed only for the plain "Expected CTC (in LPA)" kind of label
+        if (_NOT_PER_YEAR.search(question) or _AMBIGUOUS_UNIT.search(question) or _OTHER_CURRENCY.search(question)
+                or (_LAKH_UNIT.search(question) and _INR_CURRENCY.search(question) and re.search(r'\b(thousands?|crores?)\b', question, re.I))):
+            return ''
+        if _LAKH_UNIT.search(question):
+            return lpa.group(1)
+        if not _INR_CURRENCY.search(question) and job_country != 'india':
+            return ''  # a bare amount is INR only for a job in India
+        return str(int(lpa.group(1)) * 100000)
+    days = re.match(r'^(\d+) days$', value)
+    return days.group(1) if days and re.search(r'\bdays?\b', question, re.I) else ''
 # Facts not in the persona or identity/secret fields: leave unanswered so the job is parked.
 # A street address / postal code is never in the persona, so it is parked rather than generated.
 _PARK_QUESTION = re.compile(r'password|passport|aadhaar|\bpan\b|ssn|social security|date of birth|\bdob\b'
@@ -229,6 +331,11 @@ _INDIA_OPTION = re.compile(r'\s*(india|indian)\s*', re.I)
 # A "location" question about willingness or preference, not about where he is: never typed into.
 _NOT_A_PLACE = re.compile(r'relocat|willing|open to|comfortable|prefer', re.I)
 _LOCATION_QUESTION = re.compile(r'locat|\bcity\b|where.{0,30}(based|live|reside)', re.I)
+# A plain text / combobox box is promoted to "his own city" only when its label is not about a company office, hub, preferred place or
+# the job he is applying to ("Which office location are you applying to?"): those are not where he lives.
+_NOT_HIS_CITY = re.compile(r'office|appl(?:y|ying|ied|ication)|preferred|\bhubs?\b|relocat'
+                           r'|employer|company|previous|former|prior|birth|\bborn\b|spouse|partner|universit|college|school|interview|desired|interest\w*'
+                           r'|\bjob\b|\bwork\w*|\brole\b|permanent|hometown|branch|nearest|closest|consider|would\s+like|\bwant|\bwish', re.I)
 # Contact fields answered only from settings (APPLICANT_PHONE / APPLICANT_LINKEDIN_URL); unset = park.
 # The label must BE the contact field ("Phone number", "LinkedIn profile"); a question that merely
 # mentions the word ("mobile app experience", "heard about us on LinkedIn?") is a normal question.
@@ -275,7 +382,11 @@ _WORK_ADVERBS = r"(?:(?:currently|legally|lawfully) )*"
 _ANY_EMPLOYER = r"(?:,? for any employer)?"
 # "now or in the future" in the wordings the forms use: "now or will you in the future", "now, or in the future,", "now or at any point in the future".
 _NOW_OR_FUTURE = r"(?:now,? or (?:will you )?(?:at any (?:point|time) )?in the future,? )?"
+# "your country of residence" / "your current location" is where he lives and is a citizen: India (named group `home`, never `place`).
+# These templates come first so the general `place` ones never see them.
+_HOME_COUNTRY = r"your (?:current )?country of residence"
 _AUTHORIZATION_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
+    rf"(?:are you|you are) {_WORK_ADVERBS}(?:authori[sz]ed|eligible|permitted) to work in (?P<home>{_HOME_COUNTRY}){_ANY_EMPLOYER}",
     rf"(?:are you|you are) {_WORK_ADVERBS}(?:authori[sz]ed|eligible|permitted) to work in (?P<place>.+?){_ANY_EMPLOYER}",
     rf"do you {_WORK_ADVERBS}have (?:the )?(?:legal )?(?:right|authori[sz]ation) to work in (?P<place>.+?){_ANY_EMPLOYER}",
     rf"do you {_WORK_ADVERBS}have (?:(?:an?|the) )?(?:(?:unrestricted|valid|legal|full|lawful) )*(?:work|employment) authori[sz]ation (?:in|for) (?P<place>.+?){_ANY_EMPLOYER}",
@@ -283,6 +394,8 @@ _AUTHORIZATION_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
     rf"do you {_WORK_ADVERBS}have (?:the )?(?:appropriate|required|necessary|proper) (?:work|employment) authori[sz]ation(?: for (?:this|the) (?:role|job|position))?{_ANY_EMPLOYER}",
 ))
 _SPONSORSHIP_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
+    rf"(?:will|do) you,? {_NOW_OR_FUTURE}require (?:(?:(?:employment|work)(?:[- ]based)? )?visa )?sponsorship to continue working in (?P<home>{_HOME_COUNTRY})",
+    rf"(?:will|do) you,? {_NOW_OR_FUTURE}require sponsorship for a visa to remain in (?P<home>your current location|{_HOME_COUNTRY})",
     rf"(?:will|do) you,? {_NOW_OR_FUTURE}require (?:(?:(?:employment|work)(?:[- ]based)? )?visa )?sponsorship"
     r"(?: to work| for (?:work authori[sz]ation|employment(?: visa)?(?: status)?|a work visa))?(?: in (?P<place>.+))?",
     r"(?:will|would) you need (?:(?:employment )?visa )?sponsorship(?: to work in (?P<place>.+))?",
@@ -290,6 +403,12 @@ _SPONSORSHIP_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
     rf"(?:will|do) you,? {_NOW_OR_FUTURE}require (?:a )?work permit,? (?:a )?visa,? or (?:any )?additional right to work support"
     r"(?: (?:for|in) (?P<place>.+))?",
 ))
+
+
+# "What is your current country of residence": he lives in India. Answered ONLY for this whole-label shape; the option has to be exactly
+# "India" (a free-text box gets "India"). Any other label naming a country of residence parks.
+_COUNTRY_OF_RESIDENCE = re.compile(r'country\s+of\s+residence', re.I)
+_RESIDENCE_QUESTION = re.compile(r"(?:please (?:select|enter|choose|provide|confirm) )?(?:what(?: is|'s) )?(?:your )?(?:current )?country of residence", re.I)
 
 
 def _normalize_label(question: str) -> str:
@@ -403,7 +522,9 @@ _FOREIGN_PLACE = re.compile(
 _WORK_ROLE_COUNTRY = re.compile(
     r'the\s+country\s+(?:where|in\s+which)\s+(?:this|the)\s+(?:role|job|position)(?:\s+you\s+are\s+applying\s+(?:for|to))?\s+is\s+(?:located|based)'
     # "the country where you are applying to work": the country of the job he is applying to
-    r'|the\s+country\s+(?:where|in\s+which)\s+you\s+are\s+applying(?:\s+to\s+work)?',
+    r'|the\s+country\s+(?:where|in\s+which)\s+you\s+are\s+applying(?:\s+to\s+work)?'
+    # "the country for which you are applying": the same job country
+    r'|the\s+country\s+for\s+which\s+you\s+are\s+applying(?:\s+to\s+work)?',
     re.I)
 
 
@@ -439,8 +560,9 @@ def _work_authorization_fact(label: str, job_country: str | None) -> str:
             match = template.fullmatch(label)
             if match is None:
                 continue
-            place = match.groupdict().get('place')
-            country = _work_place(place, job_country) if place else job_country
+            groups = match.groupdict()
+            place = groups.get('place')
+            country = 'india' if groups.get('home') else _work_place(place, job_country) if place else job_country
             if country is None:
                 return 'park'
             return ('yes' if country == 'india' else 'no') if authorized else ('no' if country == 'india' else 'yes')
@@ -457,6 +579,8 @@ def _yes_no_fact(question: str, job_country: str | None) -> str | None:
         return fact  # the whole label fully matched one authorization / sponsorship template
     if _AUTHORIZED_QUESTION.search(question) or _NEEDS_SPONSOR_QUESTION.search(question):
         return 'park'
+    if _COUNTRY_OF_RESIDENCE.search(label):
+        return None if _RESIDENCE_QUESTION.fullmatch(label) else 'park'  # only the plain question is his India; every other wording parks
     if _sanctioned_country_question(question):
         return 'no'  # an Indian citizen living in India is no citizen or resident of Cuba, Iran, North Korea, Syria ...
     if _sanctioned_mention(question):
@@ -564,12 +688,22 @@ _TRUTH_VOCABULARY = frozenset('''
     true accurate correct complete truthful truthfully accuracy completely correctly accurately honest honestly
     best knowledge belief ability understand understanding false misleading incomplete inaccurate untrue omission omissions
     misrepresentation misrepresentations misstatement result results grounds cause disqualification rejection dismissal
-    withdrawal consideration'''.split())
+    withdrawal consideration
+    me other during hiring process recruitment selection company representations representation constitute constitutes
+    obligation obligations notify promptly change changes disclose deemed relevant thereto comply failure'''.split())
+
+
+# The employer's own name ("to Riveron Consulting, LLC"), its defined term ("The Company") and "if employed," are not claims about him.
+_EMPLOYER_NAME = re.compile(r"\bto\s+(?:[A-Z][\w&.'-]*,?\s+){0,4}[A-Z][\w&.'-]*,?\s+"
+                            r"(?:LLC|L\.L\.C\.|Inc|Incorporated|Ltd|Limited|Corp|Corporation|GmbH|PLC|LLP|Pvt|Co)\b\.?")
+_DEFINED_TERM = re.compile(r'\(\s*["\u201c\u2018\']?(the\s+)?(company|employer|we|us)["\u201d\u2019\']?\s*\)', re.I)
+_IF_EMPLOYED = re.compile(r'\bif\s+(i\s+am\s+)?(employed|hired|selected)\b,?')
 
 
 def _truth_certification(label: str) -> bool:
     """True for a checkbox that only certifies that the application is truthful."""
-    text = _REQ_MARK.sub(' ', label or '').lower().replace('\u2019', "'")
+    text = _DEFINED_TERM.sub(' ', _EMPLOYER_NAME.sub('to the company', _REQ_MARK.sub(' ', label or '')))
+    text = _IF_EMPLOYED.sub(' ', text.lower().replace('\u2019', "'"))
     if not (_CERT_VERB.search(text) and _TRUTH_WORD.search(text)):
         return False
     text = _TRUTH_CONSEQUENCE.sub(' ', text)
@@ -602,6 +736,60 @@ def _persona_places(location: str | None) -> tuple[list[str], str | None]:
     if country is None and cities and _INDIA_LOCATION.search(text):
         country = 'india'
     return cities, country
+
+
+# He lives in Noida (Delhi NCR) and his resume says "Delhi, India": when his own location names either, a location box is tried
+# with Noida first and Delhi last (after any other city he gave), and only a suggestion that is in India is ever picked.
+_NCR_HOME = {'noida', 'delhi', 'new delhi'}
+
+
+def _place_queries(cities: list[str], country: str | None) -> list[str]:
+    """The city names to type, in order. His NCR home (Noida / Delhi in his own location, India) becomes Noida first and
+    Delhi as the last fallback; any other city list is typed as given."""
+    queries = list(cities)
+    if (country or '').lower() == 'india' and any(c.lower() in _NCR_HOME for c in queries):
+        queries = ['Noida'] + [c for c in queries if c.lower() != 'noida']
+        if not any(c.lower() in ('delhi', 'new delhi') for c in queries):
+            queries.append('Delhi')
+    return queries
+
+
+_NOIDA_FIRST = re.compile(r'noida(?:\s+sector\s+\d+)?', re.I)
+_DELHI_FIRST = re.compile(r'(?:new\s+)?delhi(?:\s+ncr)?', re.I)
+_NOIDA_REST = frozenset({'uttar pradesh', 'india', 'gautam buddha nagar', 'gautam buddha nagar district'})
+_DELHI_REST = frozenset({'delhi', 'new delhi', 'india', 'uttar pradesh', 'ncr', 'delhi ncr', 'nct', 'nct of delhi', 'national capital region',
+                         'national capital territory', 'national capital territory of delhi'})
+
+
+def _place_matches(city: str, country: str | None, suggestion: str) -> bool:
+    """True when a location suggestion is the city he typed, in his country. For his NCR home the WHOLE suggestion has to be an
+    allow-listed shape, so a mixed one ("Noida, Illinois, India", "Delhi, Ontario, India") parks: Noida = "Noida" (optionally
+    "Sector N") then only Uttar Pradesh / UP / India (and Gautam Buddha Nagar), naming India or Uttar Pradesh; Delhi = "Delhi" /
+    "New Delhi" / "Delhi NCR" then only Delhi / NCR / NCT / India, naming India or the NCR. Any other city: starts with the city
+    plus his country."""
+    name, wanted = city.lower(), (country or '').lower()
+    if wanted == 'india' and name in ('noida', 'delhi', 'new delhi'):
+        parts = [re.sub(r'\s+', ' ', part).strip(' .') for part in suggestion.split(',') if part.strip()]
+        if not parts:
+            return False
+        first, rest = parts[0], parts[1:]
+        if name == 'noida':
+            return bool(_NOIDA_FIRST.fullmatch(first) and all(p == 'UP' or p.lower() in _NOIDA_REST for p in rest)
+                        and any(p == 'UP' or p.lower() in ('uttar pradesh', 'india') for p in rest))
+        return bool(_DELHI_FIRST.fullmatch(first) and all(p.lower() in _DELHI_REST for p in rest)
+                    and (re.search(r'ncr', first, re.I) or any(p.lower() in ('india', 'ncr', 'delhi ncr', 'national capital region') for p in rest)))
+    return bool(re.match(rf'\s*{re.escape(city)}\b', suggestion, re.I)
+                and (re.search(rf'\b{re.escape(country)}\b', suggestion, re.I) if country else not _FOREIGN_PLACE.search(suggestion)))
+
+
+# A location widget's own empty/loading text ("No location found. Try entering a different location", "Loading") ends up inside
+# the label text some forms expose; it is not part of the question and would hide that the box is a location.
+_WIDGET_EMPTY_STATE = re.compile(
+    r'\s*(?:No\s+(?:locations?|results?|options?|matches|cities)\s+found\b|Try entering a different location)[\s\S]*$', re.I)
+
+
+def _strip_widget_text(label: str | None) -> str:
+    return _WIDGET_EMPTY_STATE.sub('', label or '').strip()
 
 
 # His notice period is quoted as 30 days (D:/hunt/CLAUDE.md). A notice question with listed options takes the one that
@@ -682,12 +870,98 @@ def _option_key(option: str) -> str:
     return ' '.join(option.replace('\u2019', "'").lower().split()).strip(' .!')
 
 
+# Export-control (EAR / ITAR) citizenship and permanent-residency radios ("...subject to the U.S. Export Administration Regulations (EAR)...
+# confirm citizenship and permanent residency as defined below. Please check the field that applies to you"). He is an Indian citizen
+# living in India: no US citizenship, no green card, not a protected individual, so not a US person. An EXACT allow-list: an option is
+# picked only when its normalized text (lower case, whitespace collapsed, ends stripped of punctuation, U.S. -> us) IS one of the strings
+# below; every other wording ("non-permanent resident", "not a U.S. citizen", "citizen of another country", a visa status ...) parks.
+# It is picked only when the question names no third party, no embargo / sanctions / other country list and no other, former, birth
+# or pending citizenship; exactly ONE option is on the list; and no other option is itself an "other / dual / elsewhere / visa" option.
+_EXPORT_CONTEXT = re.compile(r'export\s+administration|(?-i:\bEAR\b|\bITAR\b)|international\s+traffic\s+in\s+arms|export[- ]control|export\s+compliance', re.I)
+_EXPORT_STATUS_ASK = re.compile(r'citizen\w*|permanent\s+resid\w*|u\.?s\.?\s+persons?|green\s*card|nationalit\w*|protected\s+individual|asylee|refugee', re.I)
+_EXPORT_EMBARGO = re.compile(r'embargo\w*|sanction\w*|restricted\s+countr\w*|prohibited\s+countr\w*|designated\s+countr\w*|countries\s+of\s+concern'
+                             r'|country\s+group|entity\s+list|denied\s+part\w*', re.I)
+_EXPORT_OTHER_PERSON = re.compile(r'\b(spouse|wife|husband|partner|parents?|famil\w*|relatives?|dependents?|child\w*|mother|father|'
+                                  r'siblings?|brother|sister|friends?)\b', re.I)
+# A list or naming of countries other than the US and India in the question: the question is then about those countries, not his status.
+_EXPORT_COUNTRY_LIST = re.compile(r'following\s+countr|countries\s+(?:listed|below|including|such\s+as|of\b)|\bcountry\s+list'
+                                  r'|\b(?:canada|mexico|china|russia|iran|cuba|syria|belarus|venezuela|sudan|north\s+korea|crimea|pakistan|afghanistan|'
+                                  r'myanmar|burma|libya|yemen|somalia|hong\s+kong|united\s+kingdom|germany|france|israel|ukraine|iraq|lebanon)\b', re.I)
+# A question about ANOTHER / second / dual citizenship, or a negated one ("Are you NOT a citizen of India?", "other than India"), is not the
+# plain status question. (The bare word "not" is no signal: the EAR boilerplate says "not U.S. persons".)
+_EXPORT_OTHER_CITIZENSHIP = re.compile(r"\b(another|any\s+other|second|dual|additional|other\s+than|outside|besides|apart\s+from|except)\b"
+                                       r"|\b(?:not|never)\s+(?:an?\s+)?(?:\w+\s+)?(?:citizen|national)\b|\b(?:isn|aren|am\s+not|non)[' -]?(?:t\s+)?(?:an?\s+)?(?:\w+\s+)?(?:citizen|national)\b", re.I)
+# A former / previous / birth / pending / renounced status, a count of citizenships: a fact about something other than his current status.
+_EXPORT_NOT_CURRENT = re.compile(r'\b(?:former|previous|formerly|previously|past|prior\s+(?:citizenship|nationality|residen\w+|status))\b'
+                                 r'|\bbirth\w*|\bborn\b|\borigin\b|how\s+many|\bpending\b|\bapplied\b|\bever\b|renounc\w*|revok\w*|expir\w*|naturali[sz]\w*', re.I)
+# Another option that could also be true of a person who is none of the listed US statuses: the choice is then ambiguous, so it parks.
+_EXPORT_AMBIGUOUS = re.compile(r'\bother\b|\bothers\b|elsewhere|\bdual\b|another|different|outside|non[- ]?permanent|non[- ]?citizen|non[- ]?immigrant'
+                               r'|temporary|visa|permit|nation(?:ality)?\s+other')
+_EXPORT_US_STATUS = re.compile(r'citizen|permanent\s+resident|green\s*card|protected\s+individual|asylee|refugee|u\.?s\.?\s+person')
+# An option that itself states a non-US / foreign / none status: "None of the above" beside one would deny a status the form lists.
+_EXPORT_NEGATIVE = re.compile(r'\bnon\b|\bnot\b|n\'t\b|foreign|india|alien|international|neither|\bnone\b|passport|outside|abroad'
+                              r'|without|no\s+us|ex[- ]?us|other')
+_EXPORT_ALLOWED = {
+    **dict.fromkeys(('i am not a us person', "i'm not a us person", 'not a us person', 'non-us person', 'non us person', 'i am a non-us person',
+                     'foreign national', 'foreign person', 'i am a foreign national', 'i am a foreign person',
+                     'foreign national (non-us person)', 'foreign person (non-us person)'), 'nonus'),
+    **dict.fromkeys(('citizen of india', 'indian citizen', 'india', 'i am a citizen of india', 'i am an indian citizen', 'indian national',
+                     'national of india'), 'india'),
+    **dict.fromkeys(('none of the above', 'none of these', 'none of the above apply', 'none of the above applies'), 'none'),
+}
+
+
+def _export_norm(option: str) -> str:
+    """The option text for the exact allow-list: lower case, U.S. / United States -> us, whitespace collapsed, ends stripped of punctuation."""
+    text = option.replace('\u2019', "'").replace('\u2018', "'").lower()
+    text = re.sub(r'(?<!\w)u\.s\.(?:a\.)?', 'us', text)
+    text = re.sub(r'\bunited\s+states(?:\s+of\s+america)?\b', 'us', text)
+    return ' '.join(text.split()).strip(' .,;:!?"\'')
+
+
+# Negated or role-requirement shapes ("which do NOT describe you", "what citizenship does this role require", "leave blank if none
+# apply"): the listed status would not be the answer to the question, so they park.
+_EXPORT_SHAPE_DENY = re.compile(r"\bdo(?:es)?\s+not\b|n't\b|\bnot\s+(?:apply|describe|hold|meet|qualify|any)\b|\black\b|\bneither\b"
+                                r"|\bleave\s+(?:it\s+)?blank\b|\b(?:applicant|candidate)s?\b"
+                                r"|\b(?:role|position|job)\s+(?:requires?|needs?)\b|\b(?:required|needed)\s+(?:for|by|in)\s+(?:this|the)\s+(?:role|position|job)\b", re.I)
+
+
+def _export_control_option(question: str, options: list[str]) -> str | None:
+    """The option for an export-control citizenship / residency question, 'park' when none states his non-US status, None when the
+    question is not an export-control status question at all."""
+    if not (_EXPORT_CONTEXT.search(question) and _EXPORT_STATUS_ASK.search(question)):
+        return None
+    if (_EXPORT_EMBARGO.search(question) or _sanctioned_mention(question) or _EXPORT_OTHER_PERSON.search(question)
+            or _THIRD_PARTY.search(question) or _EXPORT_COUNTRY_LIST.search(question)
+            or _EXPORT_OTHER_CITIZENSHIP.search(question) or _EXPORT_NOT_CURRENT.search(question)
+            or _EXPORT_SHAPE_DENY.search(question)):
+        return 'park'
+    keys = [_export_norm(o) for o in options]
+    listed = [i for i, key in enumerate(keys) if key in _EXPORT_ALLOWED]
+    if len(listed) != 1:
+        return 'park'  # none states his status, or several do: ambiguity parks
+    i = listed[0]
+    kind, others = _EXPORT_ALLOWED[keys[i]], [k for j, k in enumerate(keys) if j != i]
+    if any(_EXPORT_AMBIGUOUS.search(k) for k in others):
+        return 'park'
+    if kind == 'none':
+        return 'park'  # "None of the above" depends on what every other option means ("Citizen of a South Asian country" ...): never chosen
+    if keys[i] == 'india' and not re.search(r'citizenship|nationality|citizen\b', question, re.I):
+        return 'park'  # a bare "India" answers a citizenship / nationality ask only
+    return options[i]
+
+
 def _fixed_option(question: str, options: list[str], job_country: str | None) -> str | None:
     """The listed option settled by fixed facts, 'park' for a work-status or demographic question that cannot
     be answered for sure, None when these facts do not cover the question (the choice LLM then decides)."""
+    export = _export_control_option(question, options)
+    if export is not None:
+        return export
+    if _RESIDENCE_QUESTION.fullmatch(_normalize_label(question)):
+        return next((o for o in options if _option_key(o) == 'india'), 'park')  # exactly "India", never "Indian" / "India (+91)"
     nationality = bool(_NATIONALITY_QUESTION.search(question))
     # "Nationality" / "Citizenship" as a country dropdown is his India; a sanctioned-country, negated or "other than" wording is not.
-    plain = not (_sanctioned_mention(question) or _FOREIGN_NEGATED.search(question)
+    plain = not (_sanctioned_mention(question) or _FOREIGN_NEGATED.search(question) or _THIRD_PARTY.search(question)
                  or re.search(r'\b(another|any other|second|dual|additional)\b', question, re.I))
     india = next((o for o in options if _INDIA_OPTION.fullmatch(o)), None)
     fact = _yes_no_fact(question, job_country)
@@ -715,6 +989,162 @@ def _fixed_option(question: str, options: list[str], job_country: str | None) ->
     if len(options) == 1 and _CONSENT_QUESTION.search(question) and not _FACT_CLAIM.search(question):
         return options[0]  # an acknowledgement that states no fact about him
     return None
+
+
+# "How did you hear about us": answered from where HUNT discovered the job (Job.source, then the URL host), never from a referral,
+# employee, recruiter, event, blog or podcast option, and never guessed when the source is unknown.
+_HEAR_QUESTION = re.compile(
+    r"\b(?:how|where)\b.{0,15}\b(?:did|do|have|had)\s+you\b.{0,25}?\b(?:hear|heard|learn|learned|learnt|find\s+out|found\s+out"
+    r"|get\s+to\s+know|got\s+to\s+know|come\s+across|came\s+across|discover|discovered)\b.{0,15}?\b(?:about|of)\b(?P<obj>.*)$", re.I)
+_HEAR_FIND = re.compile(r"\b(?:how|where)\s+(?:did|do)\s+you\s+(?:find|found|discover|come\s+across)\s+(?P<obj>.*)$", re.I)
+# What a "hear about" question is about: us, this role / job / position / opportunity / posting / vacancy / opening, or the company.
+# A skill, a policy or any other topic ("how did you hear about Python / the visa policy") is not a source question.
+_HEAR_OBJECT = re.compile(
+    r"(?:us|(?:(?:the|this|that|our|these|those)\s+)?(?:(?!(?:at|with|for|in|on|of|from|and|or|to|about|your|my|his|her|their|last|previous|prior|former|current)\b)\w+\s+){0,4}?"
+    r"(?:roles?|jobs?|positions?|opportunit(?:y|ies)|postings?|vacanc(?:y|ies)|openings?|listings?|requisitions?"
+    r"|company|team|organi[sz]ation|firm))"
+    r"(?:\s+(?:at|with|from|for|in|on)\s+\w+(?:\s+\w+){0,4})?")
+_COMPANY_SUFFIX = {'inc', 'llc', 'ltd', 'limited', 'corp', 'corporation', 'co', 'pvt', 'private', 'plc', 'gmbh', 'ag', 'sa', 'bv', 'llp', 'lp'}
+_HEAR_SOURCE_HOSTS = (('linkedin.com', 'linkedin'), ('indeed.com', 'indeed'), ('naukri.com', 'naukri'), ('wellfound.com', 'wellfound'),
+                      ('angel.co', 'wellfound'), ('foundit.in', 'foundit'), ('remotive.com', 'remotive'))
+_HEAR_NAMED = {'indeed': 'indeed', 'naukri': 'naukri', 'wellfound': r'wellfound|angel\.?list', 'foundit': 'foundit', 'remotive': 'remotive'}
+_HEAR_TEXT = {'linkedin': 'LinkedIn', 'company': 'Company careers page', 'indeed': 'Indeed', 'naukri': 'Naukri', 'wellfound': 'Wellfound',
+              'foundit': 'Foundit', 'remotive': 'Remotive', 'board': 'Job board'}
+_HEAR_AVOID = re.compile(r'refer|employee|recruit|agenc|headhunt|friend|colleague|alumn|event|conference|webinar|meetup|\bfair\b|blog|podcast'
+                         r'|newsletter|social|twitter|\bx\b|facebook|instagram|youtube|reddit|tiktok|whatsapp|telegram|advert|\bads?\b|content'
+                         r'|search engine|google|universit|campus|word of mouth|message|inmail|connection|internal|current|former|sourced'
+                         r'|approach|contact|video|press|media|news', re.I)
+# "LinkedIn Ads" claims he saw an advert, so no ad wording is accepted for a LinkedIn-found job.
+_HEAR_LINKEDIN = re.compile(r'linked\s?in(?:\.com)?(?:\s*[-:\u2013(]?\s*(?:jobs?|job posts?|job postings?|job board|postings?|website|site))?\)?')
+# A company-site option that names another platform ("Company LinkedIn Page", "Company Glassdoor page") is that platform, not the careers page.
+_HEAR_PLATFORM = re.compile(r'linked\s?in|glassdoor|indeed|medium|slack|discord|wikipedia|github|quora|stack\s?overflow|naukri|wellfound|angel|monster'
+                            r'|ziprecruiter|telegram|whatsapp|youtube|twitch|meetup|crunchbase|builtin|tiktok|pinterest|snapchat|mastodon|bluesky|threads')
+_HEAR_JOB_BOARD = re.compile(r'(?:online |internet |other )?(?:job|jobs|employment|recruitment)s?\s*(?:boards?|sites?|portals?|websites?|aggregators?)(?:\s*\(.*\))?')
+_HEAR_COMPANY_SITE = re.compile(r'\b(?:career|careers|company|corporate|employer|official|organi[sz]ation)\b.{0,20}\b(?:site|page|website|web site|webpage|portal)\b'
+                                r'|(?:the |our |your |their )?(?:company |official |careers? )?(?:website|web site|site)'
+                                r'|careers?|jobs? page|careers? (?:page|site|website|portal)')
+# Short source-named boxes that make a run of ungrouped checkboxes ("Careers Website", "LinkedIn", "Glassdoor", ...) one question.
+_HEAR_VOCAB = re.compile(r'linked\s?in|\bcareers?\b|\bwebsite\b|\bsite\b|glassdoor|indeed|naukri|twitter|facebook|instagram|youtube|google'
+                         r'|search engine|job\s*boards?|referral|referred|employee|friend|recruiter|conference|event|blog|podcast|newsletter'
+                         r'|content|advert|\bads?\b|social media|universit|campus|word of mouth|^others?$|wellfound|angel|monster|reddit|github', re.I)
+_HEAR_STRONG = re.compile(r'linked\s?in|glassdoor|indeed|naukri|\bcareers?\b|referral|referred|job\s*boards?|recruiter|conference|social media|company web', re.I)
+
+
+def _hear_object(obj: str, company: str | None) -> bool:
+    """What a "how did you hear about ..." question is about is us / this role / the company, not a skill or a policy."""
+    words = re.findall(r"\w+", re.sub(r"\([^)]*\)", " ", obj.split('?')[0].lower()))
+    if not words:
+        return False
+    tokens = ' '.join(words)
+    if _HEAR_OBJECT.fullmatch(tokens):
+        return True
+    name = re.findall(r"\w+", (company or '').lower())
+    core = [w for w in name if w not in _COMPANY_SUFFIX] or name
+    for variant in (name, core):
+        squashed = ''.join(variant)
+        if len(squashed) < 2:
+            continue
+        pattern = r"\s*".join(re.escape(ch) for ch in squashed)
+        if re.fullmatch(rf"(?:(?:the|our|this)\s+)?{pattern}(?:\s+s)?(?:\s+(?:team|company|careers?|jobs?|roles?|positions?|opportunit(?:y|ies)|openings?))?"
+                        r"(?:\s+(?:at|with|from|for|in|on)\s+\w+(?:\s+\w+){0,4})?", tokens):
+            return True
+    return False
+
+
+def _hear_question(question: str, company: str | None = None) -> bool:
+    """True for "How did you hear / learn / find out about this role / us / <company>?" (a source question, not a skill one:
+    "How did you learn about Python?" is not)."""
+    text = _normalize_label(question or '') if question else ''
+    if not text:
+        return False
+    return any(m and _hear_object(m.group('obj'), company) for m in (_HEAR_QUESTION.search(text), _HEAR_FIND.search(text)))
+
+
+def _discovery_source(job) -> str | None:
+    """Where HUNT found the job: linkedin | company (a company ATS board) | indeed | naukri | wellfound | foundit | remotive |
+    board (any other job board) | None when neither Job.source nor the URL host says."""
+    raw = getattr(job, 'source', None)
+    source = raw.strip().lower() if isinstance(raw, str) else ''
+    if source.startswith('linkedin'):
+        return 'linkedin'
+    if source in ('greenhouse', 'lever', 'ashby', 'workday'):
+        return 'company'
+    if source in _HEAR_NAMED:
+        return source
+    if source in ('board', 'jobboard', 'job_board', 'glassdoor', 'ziprecruiter', 'monster'):
+        return 'board'  # any OTHER source string (referral, recruiter, email, company ...) is not guessed: None, the form parks
+    url = getattr(job, 'url', None)
+    if hosted_ats_platform(url):
+        return 'company'
+    try:
+        host = (urlsplit(url).hostname or '').lower() if isinstance(url, str) else ''
+    except ValueError:
+        return None
+    return next((name for domain, name in _HEAR_SOURCE_HOSTS if host == domain or host.endswith('.' + domain)), None)
+
+
+def _hear_text(source: str | None) -> str | None:
+    """A short truthful phrase for a free-text "how did you hear" field, None when the source is unknown."""
+    return _HEAR_TEXT.get(source or '')
+
+
+def _hear_option(options: list[str], source: str | None, company: str | None = None) -> str | None:
+    """The ONE listed option that truthfully names where HUNT found the job, None when no option fits (the form then parks).
+    LinkedIn -> a LinkedIn option; a company ATS board -> the company's careers / website option; a named job board -> that
+    board; then a plain 'Job board' option (not for a company board) and finally exactly 'Other'. A referral, employee, recruiter,
+    event, blog, podcast or social option is never chosen, and an unknown source only ever gets 'Other'."""
+    keyed = [(o, _option_key(o)) for o in options]
+    company_key = _option_key(company or '')
+
+    def named(key):
+        return re.compile(rf'(?:{_HEAR_NAMED[key]})(?:\.com|\.in|\.co)?(?:\s+(?:jobs?|job board|website|site))?')
+
+    def company_site(k):
+        if _HEAR_AVOID.search(k):
+            return False
+        if _HEAR_PLATFORM.search(k.replace(company_key, ' ') if company_key else k):
+            return False
+        if _HEAR_COMPANY_SITE.fullmatch(k) or re.search(r'\b(?:career|careers|company|corporate|employer|official)\b.{0,20}\b(?:site|page|website|web site|webpage|portal)\b', k):
+            return True
+        return bool(company_key) and bool(re.fullmatch(
+            rf"{re.escape(company_key)}(?:'s)?\s+(?:careers?|jobs?|website|web site|site|careers? (?:page|site|website)|career (?:page|site))", k))
+
+    linkedin = lambda k: bool(_HEAR_LINKEDIN.fullmatch(k))
+    linkedin_exact = lambda k: k in ('linkedin', 'linked in', 'linkedin.com')
+    board = lambda k: bool(_HEAR_JOB_BOARD.fullmatch(k)) and not _HEAR_AVOID.search(k)
+    other = lambda k: k in ('other', 'others')
+    if source == 'linkedin':
+        order = [linkedin_exact, linkedin, board, other]
+    elif source == 'company':
+        order = [company_site, other]
+    elif source in _HEAR_NAMED:
+        order = [lambda k, p=named(source): bool(p.fullmatch(k)), board, other]
+    elif source == 'board':
+        order = [board, other]
+    else:
+        order = [other]
+    for accept in order:
+        chosen = next((o for o, k in keyed if accept(k)), None)
+        if chosen is not None:
+            return chosen
+    return None
+
+
+def _hear_checkbox_run(questions: list[dict]) -> list[int]:
+    """Indices of ungrouped checkbox questions that are really the options of ONE "how did you hear" question: at least three
+    short boxes named after sources, two of them clearly job-source words. A consent or any long label breaks the run."""
+    run = [i for i, q in enumerate(questions) if q.get('kind') == 'checkbox' and _hear_source_label(q.get('question') or '')]
+    return run if _hear_sources([questions[i]['question'] for i in run]) else []
+
+
+def _hear_source_label(label: str) -> bool:
+    return 0 < len(label) <= 60 and bool(_HEAR_VOCAB.search(label)) and not _CONSENT_QUESTION.search(label)
+
+
+def _hear_sources(labels: list[str]) -> bool:
+    """These option labels are a list of job sources: at least three short source names, two of them clearly job-source words."""
+    return (len(labels) >= 3 and all(_hear_source_label(t) for t in labels)
+            and sum(1 for t in labels if _HEAR_STRONG.search(t)) >= 2)
 
 
 async def _eval_retry(locator, js, tries=3):
@@ -971,10 +1401,10 @@ class HostedATSSubmitter(PlatformSubmitter):
         return [o for o in listed if o]
 
     async def _pick_place(self, form, node, cities: list[str], country: str | None) -> str | None:
-        """Type each city he gave, in order, into a location box and pick the first suggestion that names that city and his
-        country. Returns the picked text, or None (box left empty) when no suggestion qualifies; nothing else is ever typed."""
+        """Type each city he gave (his NCR home: Noida first, Delhi last), in order, into a location box and pick the first
+        suggestion that names that city and his country. Returns the picked text, or None (box left empty) when no suggestion qualifies; nothing else is ever typed."""
         options = form.page.locator('[role="option"]:visible')
-        for city in cities:
+        for city in _place_queries(cities, country):
             await node.click(timeout=5000)
             await node.fill('', timeout=5000)
             await node.press_sequentially(city, delay=40, timeout=5000)
@@ -984,8 +1414,7 @@ class HostedATSSubmitter(PlatformSubmitter):
                 continue  # this city lists nothing: try the next one he gave
             await asyncio.sleep(.4)  # the suggestion list can still be filling
             listed = [re.sub(r'\s+', ' ', t).strip() for t in await options.all_text_contents()]
-            pick = next((n for n, t in enumerate(listed) if re.match(rf'\s*{re.escape(city)}\b', t, re.I)
-                         and (re.search(rf'\b{re.escape(country)}\b', t, re.I) if country else not _FOREIGN_PLACE.search(t))), None)
+            pick = next((n for n, t in enumerate(listed) if _place_matches(city, country, t)), None)
             if pick is not None:
                 await options.nth(pick).click(timeout=5000)
                 return listed[pick]
@@ -1035,12 +1464,55 @@ class HostedATSSubmitter(PlatformSubmitter):
         job_country = _job_country(job.location)
         answers: dict[int, str] = {}
         open_text, open_choice = [], []
+        hear_source = _discovery_source(job)
+        hear_tags: dict[int, tuple[str, list[str]]] = {}   # answered "how did you hear" box -> (group tag, selectors of every box of the group)
+        handled: set[int] = set()
+        run = _hear_checkbox_run(questions)  # ungrouped source-named boxes: one question, ONE box ticked, never the rest
+        if run:
+            handled.update(run)
+            labels = [questions[j]['question'] for j in run]
+            picked_label = _hear_option(labels, hear_source, job.company)
+            if picked_label is None:
+                park(questions[run[0]], 'no truthful "how did you hear" option for where the job was found')
+            else:
+                chosen = run[labels.index(picked_label)]
+                answers[chosen] = 'checked'
+                hear_tags[chosen] = (f'g{run[0]}', [f'[data-hunt-q="{j}"]' for j in run])
         for i, q in enumerate(questions):
-            if i in parked:
+            if i in parked or i in handled:
                 continue
             text, kind = q['question'], q['kind']
+            clean_text = _strip_widget_text(text)
+            if clean_text != text:  # "Current location No location found. ...Loading": the widget's empty state, not the question
+                q['question'] = text = clean_text
+                if (kind == 'text' and _LOCATION_QUESTION.search(text) and not _NOT_A_PLACE.search(text)
+                        and not _NOT_HIS_CITY.search(text)):
+                    q['kind'] = kind = 'autocomplete'
             if not text or kind == 'unsupported':
                 park(q, 'a control HUNT cannot fill' if text else 'the question has no readable label')
+                continue
+            # A titled checkbox group is a source question only if its TITLE says so; options that merely look like sources
+            # ("Which do you use? LinkedIn / GitHub / Indeed") never make it one (the source-list test is for untitled runs only).
+            if kind in ('text', 'radio', 'yesno', 'select', 'combobox', 'checkgroup') and _hear_question(text, job.company):
+                if kind == 'text':
+                    value = _hear_text(hear_source)
+                    if value:
+                        answers[i] = value
+                    else:
+                        park(q, 'where the job was found is unknown')
+                elif not q['options']:
+                    park(q, 'no listed options to choose from')
+                else:
+                    option = _hear_option(q['options'], hear_source, job.company)
+                    if option is None:
+                        park(q, 'no truthful "how did you hear" option for where the job was found')
+                    else:
+                        answers[i] = option
+                        if kind == 'checkgroup':
+                            hear_tags[i] = (str(i), [f'[data-hunt-opt^="{i}-"]'])
+                continue
+            if kind == 'checkgroup':
+                park(q, 'checkbox group that is not a "how did you hear" question')
                 continue
             # "OCI cardholder holding a foreign passport?" is a yes/no he settles himself (Indian passport); the passport
             # number and every other record-only fact still park.
@@ -1054,7 +1526,8 @@ class HostedATSSubmitter(PlatformSubmitter):
             if kind == 'text' and _EEO_QUESTION.search(text):
                 park(q, 'demographic (EEO) question')  # never typed for him, and never left to the LLM
                 continue
-            if kind == 'combobox' and not q['options'] and _LOCATION_QUESTION.search(text) and not _NOT_A_PLACE.search(text):
+            if (kind == 'combobox' and not q['options'] and _LOCATION_QUESTION.search(text) and not _NOT_A_PLACE.search(text)
+                    and not _NOT_HIS_CITY.search(text)):
                 q['kind'] = kind = 'autocomplete'  # Greenhouse 'Location (City)': a react-select that lists options only once typed into
             if kind == 'autocomplete':  # Ashby / Greenhouse location: his own city from the persona, never a guess
                 if not _LOCATION_QUESTION.search(text):
@@ -1077,13 +1550,13 @@ class HostedATSSubmitter(PlatformSubmitter):
                     if fact == 'park':
                         park(q, 'work-status question that fixed facts cannot settle')
                         continue
-                    value = fact.capitalize() if fact else next(
-                        (v for pattern, v in _FIXED_ANSWERS if pattern.search(text)), None)
+                    value = fact.capitalize() if fact else _fixed_text_answer(text, q['type'], job_country)
                     if value is None:
                         open_text.append(i)
                         continue
                 if not value:
-                    park(q, 'contact or link field with no configured value')
+                    park(q, 'numeric box whose currency, period or unit HUNT cannot state truthfully' if q['type'] == 'number'
+                         else 'contact or link field with no configured value')
                     continue
                 answers[i] = value
             else:  # radio / yesno / select / combobox
@@ -1127,6 +1600,9 @@ class HostedATSSubmitter(PlatformSubmitter):
             if i not in answers:
                 continue
             node, value = form.locator(f'[data-hunt-q="{i}"]'), answers[i]
+            if q['kind'] == 'text' and q['type'] == 'number' and not re.fullmatch(r'\d+(\.\d+)?', value):
+                park(q, 'numeric box and the answer is not a number')  # Playwright cannot type text into <input type=number>
+                continue
             try:
                 if q['kind'] == 'text':
                     await node.fill(value, timeout=5000)
@@ -1171,6 +1647,10 @@ class HostedATSSubmitter(PlatformSubmitter):
                     ok = await radio.is_checked(timeout=5000)
                 if not ok:
                     park(q, 'the control did not keep the answer')
+                elif i in hear_tags:  # the group is answered by this one box: the others must not read as unanswered
+                    tag, selectors = hear_tags[i]
+                    for selector in selectors:
+                        await form.locator(selector).evaluate_all("(els, t) => els.forEach(e => e.setAttribute('data-hunt-hear', t))", tag)
             except Exception as exc:  # a control that would not take the answer blocks only itself, never crashes the run
                 park(q, f'filling failed: {type(exc).__name__}')
                 try:

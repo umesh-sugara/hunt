@@ -1247,7 +1247,7 @@ def test_consent_checkbox_with_a_second_claim_parks(label):
 # ---- Live-run defects of 2026-11-08 (Greenhouse hydration/react-select, Ashby legal names/location, Lever glyphs/captcha) ----
 
 async def _run_hosted(monkeypatch, tmp_path, *, provider, url, html, location='Bengaluru, India', persona_location=None,
-                      phone='', linkedin='', answers=None, choices=None, route=None, after=None, timeout=40, shot=None):
+                      phone='', linkedin='', answers=None, choices=None, route=None, after=None, timeout=40, shot=None, source=None):
     """Run the real submitter in AUTO mode against a local HTML page that mimics a hosted ATS form."""
     import asyncio
     from types import SimpleNamespace
@@ -1259,7 +1259,7 @@ async def _run_hosted(monkeypatch, tmp_path, *, provider, url, html, location='B
     from hunt.config import get_settings
     from hunt.cockpit.bus import event_bus
     classes = {'greenhouse': platforms.GreenhouseSubmitter, 'lever': platforms.LeverSubmitter, 'ashby': platforms.AshbySubmitter}
-    job = _job(); job.user_id = 'owner'; job.id = 'job'; job.source = provider; job.url = url; job.location = location
+    job = _job(); job.user_id = 'owner'; job.id = 'job'; job.source = source or provider; job.url = url; job.location = location
     artifact = _artifact(); artifact.user_id = 'owner'; artifact.job_id = 'job'; artifact.id = 'artifact'
     pdf = tmp_path / 'artifact.pdf'; pdf.write_bytes(b'fixture exact PDF'); artifact.pdf_path = str(pdf)
     monkeypatch.setattr(pdf_module, 'resume_pdf_path', lambda *args: pdf)
@@ -2508,7 +2508,8 @@ _LINKED_LABEL = ('<label for="cert" style="display:block;position:relative;width
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('scenario', ['answers_all', 'second_city', 'fact_checkbox_parks', 'no_city_in_persona_parks', 'no_indian_suggestion_parks',
-                                      'zero_size_checkbox', 'label_with_link', 'indiana_is_not_india_parks'])
+                                      'zero_size_checkbox', 'label_with_link', 'indiana_is_not_india_parks', 'delhi_persona_types_noida_first',
+                                      'noida_missing_falls_back_to_delhi'])
 async def test_ashby_oci_certification_notice_and_current_location(monkeypatch, tmp_path, scenario):
     blocks = [_ashby_text('_systemfield_name', 'Full Name'), _ashby_text('_systemfield_email', 'Email', 'email'),
               '<div class="ashby-application-form-field-entry"><label ' + _ASHBY_REQ + ' for="_systemfield_resume">Resume</label>'
@@ -2520,17 +2521,21 @@ async def test_ashby_oci_certification_notice_and_current_location(monkeypatch, 
                           'position:absolute;width:0;height:0;opacity:0;pointer-events:none' if scenario in ('zero_size_checkbox', 'label_with_link')
                           else 'position:absolute;opacity:0',
                           _LINKED_LABEL if scenario == 'label_with_link' else '<label for="cert">Yes</label>')]
-    marker = {'second_city': '<i id="no_noida"></i>', 'no_indian_suggestion_parks': '<i id="no_noida"></i>',
+    marker = {'second_city': '<i id="no_noida"></i>', 'no_indian_suggestion_parks': '<i id="no_noida"></i><i id="no_delhi"></i>',
+              'noida_missing_falls_back_to_delhi': '<i id="no_noida"></i>',
               'indiana_is_not_india_parks': '<i id="only_indiana"></i>'}.get(scenario, '')
     html = ('<div id="form" role="tabpanel">' + ''.join(blocks) + marker + '<button>Submit Application</button></div><script>' + _NEW_ASHBY_SCRIPT + '</script>')
     persona = {'second_city': 'Noida / Gurugram, India', 'no_indian_suggestion_parks': 'Noida, India / NCR / Remote',
-               'no_city_in_persona_parks': 'NCR / Remote'}.get(scenario, 'Noida, India / NCR / Remote')
+               'no_city_in_persona_parks': 'NCR / Remote', 'delhi_persona_types_noida_first': 'Delhi, India',
+               'noida_missing_falls_back_to_delhi': 'Delhi, India'}.get(scenario, 'Noida, India / NCR / Remote')
     result, posted, asked = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=html, location='Berlin, Germany',
                                               persona_location=persona, after=lambda page: page.evaluate('window.posted ?? null'))
-    if scenario in ('answers_all', 'second_city', 'zero_size_checkbox', 'label_with_link'):
+    if scenario in ('answers_all', 'second_city', 'zero_size_checkbox', 'label_with_link', 'delhi_persona_types_noida_first',
+                    'noida_missing_falls_back_to_delhi'):
         assert result.status == SubmitStatus.SUBMITTED, (result.error,)
         assert posted == {'oci': 'No', 'np': '15-30 days', 'cert': True,
-                          'loc': 'Gurugram, Uttar Pradesh, India' if scenario == 'second_city' else 'Noida, Uttar Pradesh, India'}
+                          'loc': {'second_city': 'Gurugram, Uttar Pradesh, India',
+                                  'noida_missing_falls_back_to_delhi': 'Delhi, Uttar Pradesh, India'}.get(scenario, 'Noida, Uttar Pradesh, India')}
         assert asked['choice'] == [] and asked['text'] == []        # all fixed facts: the LLM is never asked
     else:
         assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
@@ -2560,6 +2565,136 @@ async def test_pick_place_needs_the_suggestion_to_start_with_the_city(suggestion
     assert got == expected
 
 
+class _FakeLocationBox:
+    """A location autocomplete whose suggestions depend on what was last typed: {typed text lower-case: [suggestions]}."""
+    def __init__(self, by_query):
+        self.by_query, self.typed, self.clicked = by_query, [], None
+        box = self
+        class Options:
+            @property
+            def first(self_inner):
+                async def wait_for(**kwargs):
+                    if not box.by_query.get(box.typed[-1].lower()):
+                        raise TimeoutError('no suggestion list')
+                return MagicMock(wait_for=wait_for)
+            async def all_text_contents(self_inner): return list(box.by_query.get(box.typed[-1].lower(), []))
+            def nth(self_inner, n):
+                async def click(**kwargs): box.clicked = n
+                return MagicMock(click=click)
+        self.options = Options()
+        async def typed(text, **kwargs): box.typed.append(text)
+        self.node = MagicMock(click=AsyncMock(), fill=AsyncMock(), press_sequentially=typed)
+        self.form = MagicMock()
+        self.form.page.locator.return_value = self.options
+        self.form.page.keyboard.press = AsyncMock()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cities,by_query,expected,typed', [
+    # Noida first, accepted with India, Uttar Pradesh or UP (the country word is not required for the state)
+    (['Delhi'], {'noida': ['Noida, Uttar Pradesh, India'], 'delhi': ['Delhi, India']}, 'Noida, Uttar Pradesh, India', ['Noida']),
+    (['Noida'], {'noida': ['Noida, Uttar Pradesh']}, 'Noida, Uttar Pradesh', ['Noida']),
+    (['Noida'], {'noida': ['Noida, UP']}, 'Noida, UP', ['Noida']),
+    (['Noida'], {'noida': ['Noida, Illinois, United States', 'Noida, Uttar Pradesh, India']}, 'Noida, Uttar Pradesh, India', ['Noida']),
+    # Noida lists nothing Indian: retry with Delhi (New Delhi / Delhi, India / Delhi NCR), never a non-India Delhi
+    (['Noida'], {'noida': ['Noida, Illinois, United States'], 'delhi': ['Delhi, India']}, 'Delhi, India', ['Noida', 'Delhi']),
+    (['Delhi'], {'delhi': ['Delhi, NY, United States', 'New Delhi, Delhi, India']}, 'New Delhi, Delhi, India', ['Noida', 'Delhi']),
+    (['Delhi'], {'delhi': ['Delhi NCR']}, 'Delhi NCR', ['Noida', 'Delhi']),
+    (['Delhi'], {'delhi': ['Delhi, Delhi, India']}, 'Delhi, Delhi, India', ['Noida', 'Delhi']),
+    (['Delhi'], {'noida': [], 'delhi': ['Delhi, New York, United States', 'Delhi, Ontario, Canada', 'Delhi, Louisiana, USA']}, None, ['Noida', 'Delhi']),
+    (['Noida'], {'noida': ['Noida, Illinois, United States', 'Noida Park, Texas, United States'], 'delhi': ['Delhi, NY, US']}, None, ['Noida', 'Delhi']),
+    # a second city he gave comes before the Delhi fallback
+    (['Noida', 'Gurugram'], {'noida': [], 'gurugram': ['Gurugram, Haryana, India'], 'delhi': ['Delhi, India']}, 'Gurugram, Haryana, India', ['Noida', 'Gurugram']),
+    # another home city: nothing is added
+    (['Pune'], {'pune': ['Pune, Maharashtra, India']}, 'Pune, Maharashtra, India', ['Pune']),
+    (['Pune'], {'pune': ['Pune, Illinois, United States'], 'noida': ['Noida, UP, India'], 'delhi': ['Delhi, India']}, None, ['Pune'])])
+async def test_pick_place_tries_noida_then_delhi_and_stays_in_india(cities, by_query, expected, typed):
+    from hunt.submit.platforms import HostedATSSubmitter
+    fake = _FakeLocationBox(by_query)
+    got = await HostedATSSubmitter()._pick_place(fake.form, fake.node, cities, 'india')
+    assert got == expected
+    assert fake.typed == typed
+    assert (fake.clicked is not None) == (expected is not None)
+
+
+@pytest.mark.parametrize('suggestion,expected', [
+    ('Noida, Uttar Pradesh, India', True), ('Noida, Uttar Pradesh', True), ('Noida, UP', True), ('Noida, India', True),
+    ('Noida Sector 62, Uttar Pradesh', True), ('Noida, Gautam Buddha Nagar, Uttar Pradesh, India', True),
+    # mixed suggestions: one foreign or unknown part parks, whatever else is named
+    ('Noida, Illinois, India', False), ('Noida, Georgia, UP', False), ('Noida, Uttar Pradesh, Ontario', False),
+    ('Noida, Uttar Pradesh, Philippines', False), ('Noida, Illinois, United States', False), ('Noida, Illinois', False),
+    ('Noida, Uttar Pradesh, India, Canada', False), ('Noida, IN', False), ('Noida', False), ('Noida, up', False),
+    ('Greater Noida, Uttar Pradesh, India', False), ('New Noida, UP', False), ('Noidaville, UP, India', False)])
+def test_noida_suggestion_must_be_an_allow_listed_shape(suggestion, expected):
+    from hunt.submit.platforms import _place_matches
+    assert _place_matches('Noida', 'india', suggestion) is expected
+
+
+@pytest.mark.parametrize('suggestion,expected', [
+    ('Delhi, India', True), ('New Delhi, Delhi, India', True), ('Delhi NCR', True), ('Delhi, Delhi, India', True),
+    ('Delhi, National Capital Territory of Delhi, India', True),
+    ('Delhi, Ontario, India', False), ('Delhi, NY', False), ('Delhi, Louisiana, USA', False), ('Delhi', False), ('Delhi, Pakistan', False),
+    ('Delhi Township, Michigan', False)])
+def test_delhi_suggestion_must_be_an_allow_listed_shape(suggestion, expected):
+    from hunt.submit.platforms import _place_matches
+    assert _place_matches('Delhi', 'india', suggestion) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', [
+    'Which office location are you applying to? No location found. Try entering a different location',
+    'Preferred location No location found. Try entering a different location',
+    'Which hub would you like to join? Location No location found.',
+    'Location of the office you are applying for No results found',
+    'Where would you relocate? Location No location found.',
+    'Which location are you applying for? No results found'])
+async def test_polluted_location_label_about_an_office_or_application_is_not_his_city(monkeypatch, tmp_path, label):
+    extra = (f'<label for="curloc">{label}</label><input id="curloc" type="text" aria-required="true" autocomplete="off">'
+             '<div id="curloc_opts"></div>')
+    html = _gh_page(extra=extra, hydrate_ms=300) + '<script>' + _POLLUTED_LOCATION_SCRIPT + '</script>'
+    result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html,
+                                            persona_location='Delhi, India', location='Berlin, Germany',
+                                            after=lambda page: page.evaluate('window.picked || {}'))
+    assert seen == {}                       # no suggestion was picked: the box is not his city
+
+
+@pytest.mark.parametrize('label', [
+    'Which office location are you applying to?', 'Preferred location', 'Hub location', 'Where would you relocate? Location',
+    'Location of the role you apply for'])
+def test_location_promotion_exclusion_covers_office_applying_preferred_hub_relocate(label):
+    from hunt.submit.platforms import _NOT_HIS_CITY
+    assert _NOT_HIS_CITY.search(label)
+    for his_own in ('Current location', 'Location (City)', 'Where are you located?', 'City'):
+        assert not _NOT_HIS_CITY.search(his_own)
+
+
+@pytest.mark.parametrize('cities,country,queries', [
+    (['Delhi'], 'india', ['Noida', 'Delhi']),
+    (['Noida'], 'india', ['Noida', 'Delhi']),
+    (['Noida', 'Gurugram'], 'india', ['Noida', 'Gurugram', 'Delhi']),
+    (['Gurugram', 'Delhi'], 'india', ['Noida', 'Gurugram', 'Delhi']),
+    (['Pune'], 'india', ['Pune']),
+    (['Delhi'], 'germany', ['Delhi']),
+    (['Delhi'], None, ['Delhi']),
+    ([], 'india', [])])
+def test_place_queries_put_noida_first_and_delhi_last_for_his_ncr_home(cities, country, queries):
+    from hunt.submit.platforms import _place_queries
+    assert _place_queries(cities, country) == queries
+
+
+@pytest.mark.parametrize('label,expected', [
+    ('Current location No location found. Try entering a different locationLoading', 'Current location'),
+    ('Current location No location found. Try entering a different location', 'Current location'),
+    ('Location No results found', 'Location'),
+    ('Location', 'Location'),
+    ('Where are you located?', 'Where are you located?'),
+    ('Do you have a location in mind? No location found.', 'Do you have a location in mind?'),
+    ('', '')])
+def test_widget_empty_state_text_is_stripped_from_a_question_label(label, expected):
+    from hunt.submit.platforms import _strip_widget_text
+    assert _strip_widget_text(label) == expected
+
+
 _GH_LOCATION_SCRIPT = """
 (() => {
   const input = document.getElementById('loc'), shell = input.closest('.select-shell'), menu = shell.querySelector('.menu'),
@@ -2584,7 +2719,7 @@ async def test_greenhouse_location_city_typeahead_oci_notice_and_certification(m
              + _react_select('loc', 'Location (City)', [])
              + _react_select('q_oci', 'Are you an Overseas Citizen of India (OCI) cardholder holding a foreign passport?', ['Yes', 'No'])
              + _react_select('q_np', 'Notice Period', ['Immediate', '15 days', '30 days', '60 days']))
-    marker = '<i id="no_noida"></i>' if scenario != 'answers_all' else ''
+    marker = '<i id="no_noida"></i><i id="no_delhi"></i>' if scenario == 'no_indian_suggestion_parks' else '<i id="no_noida"></i>' if scenario == 'second_city' else ''
     html = _gh_page(extra=extra + marker, hydrate_ms=300) + '<script>' + _RS_SCRIPT + _GH_LOCATION_SCRIPT + '</script>'
     persona = 'Noida / Gurugram, India' if scenario == 'second_city' else 'Noida, India / NCR / Remote'
     result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, persona_location=persona,
@@ -3369,9 +3504,797 @@ def test_work_status_negation_near_misses_park(question, country):
     assert _yes_no_fact(question, country) == 'park'
 
 
+# Wordings parked in the live run (2026-11-09): strict whole-label templates; "residence" / "current location" is India, the job country comes from the posting.
+@pytest.mark.parametrize('question,country,expected', [
+    ('Will you now or at any point in the future require visa sponsorship to work in the country for which you are applying?', 'india', 'no'),
+    ('Will you now or at any point in the future require visa sponsorship to work in the country for which you are applying?', 'abroad', 'yes'),
+    ('Will you now or at any point in the future require visa sponsorship to work in the country for which you are applying?', None, 'park'),
+    ('Will you now or at any point in the future require visa sponsorship to work in the country for which you are applying? *', 'abroad', 'yes'),
+    ('Are you currently eligible to work in your country of residence?', 'india', 'yes'),
+    ('Are you currently eligible to work in your country of residence?', 'abroad', 'yes'),     # where he lives, not where the job is
+    ('Are you currently eligible to work in your country of residence?', None, 'yes'),
+    ('Are you eligible to work in your current country of residence', None, 'yes'),
+    ('Do you now or in the future require visa sponsorship to continue working in your country of residence?', 'abroad', 'no'),
+    ('Do you now or in the future require visa sponsorship to continue working in your country of residence?', None, 'no'),
+    ('Will you now or in the future require sponsorship for a visa to remain in your current location?', 'abroad', 'no'),
+    ('Will you now or in the future require sponsorship for a visa to remain in your current location?', None, 'no'),
+    ('Do you now or in the future require sponsorship for a visa to remain in your current location? (required)', 'india', 'no')])
+def test_residence_and_job_country_work_status_wordings(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+# Near misses of those wordings: another person, a second condition, a different place, a different tense or subject all park.
+@pytest.mark.parametrize('question', [
+    'Will you now or at any point in the future require visa sponsorship to work in the country for which you are applying or the US?',
+    'Will you now or at any point in the future require visa sponsorship to work in the country for which your spouse is applying?',
+    'Will you now or at any point in the future require visa sponsorship to work in the country for which you are applying, and are you a US citizen?',
+    'Will you now or at any point in the future require visa sponsorship to work in the country for which you are not applying?',
+    'Are you currently eligible to work in your country of residence or the US?',
+    'Are you currently eligible to work in your spouse\'s country of residence?',
+    'Are you currently eligible to work in your previous country of residence?',
+    'Are you currently eligible to work in your country of residence and the EU?',
+    'Is your spouse currently eligible to work in your country of residence?',
+    'Are you not currently eligible to work in your country of residence?',
+    'Do you now or in the future require visa sponsorship to continue working in your country of residence or the US?',
+    'Do you now or in the future require visa sponsorship to continue working in your previous country of residence?',
+    'Do you now or in the future require visa sponsorship for your spouse to continue working in your country of residence?',
+    'Do you now or in the future not require visa sponsorship to continue working in your country of residence?',
+    'Will you now or in the future require sponsorship for a visa to remain in your current location or move to the US?',
+    'Will you now or in the future require sponsorship for a visa to remain in your current location for more than 6 months?',
+    'Will you now or in the future require sponsorship for a visa to remain in your previous location?',
+    'Will you now or in the future require sponsorship for a visa to remain in your spouse\'s current location?',
+    'Will you now or in the future require sponsorship for a green card to remain in your current location?',
+    'Will you now or in the future not require sponsorship for a visa to remain in your current location?'])
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+def test_residence_work_status_near_misses_park(question, country):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == 'park'
+
+
+@pytest.mark.parametrize('question,options,expected', [
+    ('What is your current country of residence?', ['Germany', 'India', 'Japan'], 'India'),
+    ('What is your current country of residence', ['Germany', 'India'], 'India'),
+    ('What is your country of residence? *', ['Germany', 'India'], 'India'),
+    ('Country of residence', ['Germany', 'India'], 'India'),
+    ('What is your current country of residence?', ['Germany', 'Indian', 'Japan'], 'park'),          # not exactly "India"
+    ('What is your current country of residence?', ['Germany', 'India (+91)', 'Japan'], 'park'),
+    ('What is your current country of residence?', ['Germany', 'Japan'], 'park'),
+    ('What was your previous country of residence?', ['Germany', 'India', 'Japan'], 'park'),
+    ('What is your spouse\'s country of residence?', ['Germany', 'India', 'Japan'], 'park'),
+    ('What is your current country of residence and citizenship?', ['Germany', 'India', 'Japan'], 'India'),   # both are India (the nationality path)
+    ('Do you plan to change your country of residence?', ['Yes', 'No'], 'park'),
+    ('What is your current country of residence or work location?', ['Germany', 'India'], 'park'),
+    ('What is your future country of residence?', ['Germany', 'India'], 'park')])
+def test_country_of_residence_question_picks_exactly_india_or_parks(question, options, expected):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(question, options, 'abroad') == expected
+
+
+@pytest.mark.parametrize('question,input_type,expected', [
+    ('What is your current country of residence?', 'text', 'India'),
+    ('Country of residence', 'text', 'India'),
+    ('What is your current country of residence?', 'number', ''),
+    ('What was your previous country of residence?', 'text', None)])
+def test_country_of_residence_text_box_gets_india(question, input_type, expected):
+    from hunt.submit.platforms import _fixed_text_answer
+    assert _fixed_text_answer(question, input_type, 'abroad') == expected
+
+
+@pytest.mark.parametrize('question', ['What was your previous country of residence?', 'What is your spouse\'s country of residence?',
+                                      'Do you plan to change your country of residence?', 'Country of residence of your reference'])
+def test_other_country_of_residence_wordings_park_before_the_llm(question):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, 'abroad') == 'park'
+
+
 def test_github_field_parks_when_no_github_url_is_configured():
     from types import SimpleNamespace
     from hunt.submit.platforms import _contact_answer
     unset = SimpleNamespace(applicant_phone='P', applicant_linkedin_url='L', applicant_github_url='')
     assert _contact_answer('Link to your Github profile', 'text', unset) == ''
     assert _contact_answer('Link to your Github profile', 'text', SimpleNamespace(applicant_phone='P', applicant_linkedin_url='L')) == ''
+
+
+_POLLUTED_LOCATION_SCRIPT = """
+(() => {
+  const input = document.getElementById('curloc'), box = document.getElementById('curloc_opts');
+  input.addEventListener('input', () => {
+    const v = input.value;
+    box.innerHTML = v.length < 3 ? '' : '<div role="option">' + v + ', Illinois, United States</div><div role="option">' + v + ', Uttar Pradesh, India</div>';
+    box.querySelectorAll('[role=option]').forEach(o => o.addEventListener('click', () => {
+      input.value = o.textContent; box.innerHTML = ''; (window.picked = window.picked || {}).loc = o.textContent; }));
+  });
+})();
+"""
+
+
+@pytest.mark.asyncio
+async def test_location_box_whose_label_carries_the_widget_empty_state_is_still_a_location(monkeypatch, tmp_path):
+    label = 'Current location No location found. Try entering a different locationLoading'
+    extra = (f'<label for="curloc">{label}</label><input id="curloc" type="text" aria-required="true" autocomplete="off">'
+             '<div id="curloc_opts"></div>')
+    html = _gh_page(extra=extra, hydrate_ms=300) + '<script>' + _POLLUTED_LOCATION_SCRIPT + '</script>'
+    result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html,
+                                            persona_location='Delhi, India', location='Berlin, Germany',
+                                            after=lambda page: page.evaluate('window.picked || {}'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert seen == {'loc': 'Noida, Uttar Pradesh, India'}
+    assert asked['text'] == [] and asked['choice'] == []      # a place is never left to the LLM
+
+
+# ---- "How did you hear about us" (2026-11-09): answered truthfully from where HUNT discovered the job ----
+
+@pytest.mark.parametrize('question,company', [
+    ('How did you hear about ElevenLabs?', 'ElevenLabs'), ('How did you hear about this role?', 'Riveron'),
+    ('How did you learn about this job?', 'Riveron'), ('How did you find Riveron?', 'Riveron'),
+    ('How did you get to know about this role?', 'Riveron'), ('Where did you find out about this role?', 'Riveron'),
+    ('How did you hear about us?*', 'Riveron'), ('Where did you hear about this position?', 'Riveron'),
+    ('How did you find this job?', 'Riveron'), ('How did you come across this opportunity?', 'Riveron'),
+    ('How did you discover this role?', 'Riveron'), ('How did you hear of this opening', 'Riveron'),
+    ('How did you hear about Test Co?', 'Test Co'), ('How did you hear about Twilio?', 'Twilio Inc.'),
+    ('How did you hear about this role? (LinkedIn, referral, other)', 'Riveron'),
+    ('How did you hear about the Senior AI Engineer role at Acme?', 'Acme'),
+    ('How did you hear about Eleven Labs?', 'ElevenLabs')])
+def test_hear_question_matches_the_discovery_wordings(question, company):
+    from hunt.submit.platforms import _hear_question
+    assert _hear_question(question, company)
+
+
+@pytest.mark.parametrize('question', [
+    'Why do you want to work here?', 'How did you learn Python?', 'How did you find your last job?', 'Have you heard about our product?',
+    'Were you referred by an employee?', 'LinkedIn Profile', 'How many years of experience do you have?',
+    'Careers Website', 'LinkedIn', 'I agree to the privacy notice', 'Are you comfortable completing a live coding interview?',
+    # a skill / policy / topic is not a source question, whatever follows "about"
+    'How did you first learn about machine learning?', 'How did you learn about prompt engineering?', 'How did you hear about Python?',
+    'How did you hear about LangGraph?', 'How did you hear about the visa sponsorship policy?',
+    'How did you learn about data engineering and what drew you to it?', 'How did you find the interview process?',
+    'How did you hear about Test Co competitors?'])
+def test_hear_question_ignores_everything_else(question):
+    from hunt.submit.platforms import _hear_question
+    assert not _hear_question(question, 'Test Co')
+
+
+@pytest.mark.parametrize('source,url,expected', [
+    ('linkedin', 'https://boards.greenhouse.io/acme/jobs/1', 'linkedin'),
+    ('LinkedIn', 'https://www.linkedin.com/jobs/view/1', 'linkedin'),
+    ('greenhouse', 'https://boards.greenhouse.io/acme/jobs/1', 'company'),
+    ('lever', 'https://jobs.lever.co/acme/1', 'company'),
+    ('ashby', 'https://jobs.ashbyhq.com/acme/1', 'company'),
+    ('indeed', 'https://in.indeed.com/viewjob?jk=1', 'indeed'),
+    ('naukri', 'https://www.naukri.com/job-listings-1', 'naukri'),
+    ('wellfound', 'https://wellfound.com/jobs/1', 'wellfound'),
+    ('remotive', 'https://remotive.com/remote-jobs/1', 'remotive'),
+    ('url', 'https://jobs.lever.co/acme/1', 'company'),
+    ('url', 'https://www.linkedin.com/jobs/view/1', 'linkedin'),
+    ('url', 'https://acme.example/careers/1', None),
+    ('', 'https://acme.example/careers/1', None),
+    (None, 'https://jobs.ashbyhq.com/acme/1', 'company'),
+    ('glassdoor', 'https://glassdoor.example/1', 'board'),
+    # an unrecognised source string is never guessed to be a job board
+    ('someboard', 'https://someboard.example/1', None), ('referral', 'https://x.example/1', None), ('recruiter', 'https://x.example/1', None),
+    ('employee', 'https://x.example/1', None), ('email', 'https://x.example/1', None), ('company', 'https://x.example/1', None),
+    (5, 'https://x.example/1', None)])
+def test_discovery_source_comes_from_the_job_source_then_the_url_host(source, url, expected):
+    from types import SimpleNamespace
+    from hunt.submit.platforms import _discovery_source
+    assert _discovery_source(SimpleNamespace(source=source, url=url)) == expected
+
+
+@pytest.mark.parametrize('source,options,expected', [
+    # LinkedIn: exactly / clearly LinkedIn, never a LinkedIn recruiter / employee / message option
+    ('linkedin', ['Company website', 'LinkedIn', 'Employee referral', 'Other'], 'LinkedIn'),
+    ('linkedin', ['Job board', 'LinkedIn Jobs', 'Other'], 'LinkedIn Jobs'),
+    ('linkedin', ['LinkedIn message from a recruiter', 'Employee referral', 'Job board'], 'Job board'),
+    ('linkedin', ['Referral', 'Event', 'Other'], 'Other'),
+    ('linkedin', ['Referral', 'Event', 'Podcast'], None),
+    # company ATS board -> the company's careers page
+    ('company', ['LinkedIn', 'Careers Website', 'Employee referral'], 'Careers Website'),
+    ('company', ['Company Website', 'LinkedIn', 'Other'], 'Company Website'),
+    ('company', ['Careers page', 'Other'], 'Careers page'),
+    ('company', ['Company Careers Site', 'Other'], 'Company Careers Site'),
+    ('company', ['Test Co careers page', 'Other'], 'Test Co careers page'),
+    ('company', ['LinkedIn', 'Glassdoor', 'Other'], 'Other'),
+    ('company', ['LinkedIn', 'Employee referral', 'Company social media page'], None),
+    ('company', ['LinkedIn', 'Job board', 'Referral'], None),
+    # a named job board
+    ('indeed', ['LinkedIn', 'Indeed', 'Job board'], 'Indeed'),
+    ('indeed', ['LinkedIn', 'Job board', 'Other'], 'Job board'),
+    ('naukri', ['Naukri.com', 'Job board'], 'Naukri.com'),
+    ('remotive', ['LinkedIn', 'Online job board', 'Other'], 'Online job board'),
+    ('board', ['LinkedIn', 'Job Boards (Indeed, Glassdoor)', 'Other'], 'Job Boards (Indeed, Glassdoor)'),
+    ('board', ['LinkedIn', 'Referral'], None),
+    # never referral / employee / recruiter / event / blog / podcast, and an unknown source is not guessed
+    ('company', ['Employee Referral', 'Recruiter', 'Conference or Event', 'Blog', 'Podcast'], None),
+    (None, ['LinkedIn', 'Company website', 'Job board'], None),
+    (None, ['LinkedIn', 'Other'], 'Other'),
+    ('linkedin', [], None),
+    # LinkedIn: the plain "LinkedIn" beats an ad option, an ad option is never claimed
+    ('linkedin', ['LinkedIn Ads', 'LinkedIn'], 'LinkedIn'),
+    ('linkedin', ['LinkedIn Ads', 'Other'], 'Other'),
+    ('linkedin', ['LinkedIn Ads', 'LinkedIn Jobs'], 'LinkedIn Jobs'),
+    ('linkedin', ['LinkedIn Jobs', 'LinkedIn'], 'LinkedIn'),
+    # a company board never gets another platform's page as "the company site"
+    ('company', ['Company LinkedIn Page', 'Other'], 'Other'),
+    ('company', ['Company Glassdoor page', 'Company Indeed page', 'Company Medium page'], None),
+    ('company', ['Company Slack page', 'Company Discord site', 'Company Wikipedia page', 'Company GitHub page', 'Company Quora page'], None),
+    ('company', ['Company LinkedIn Page', 'Company Careers Page'], 'Company Careers Page')])
+def test_hear_option_picks_one_truthful_option_or_none(source, options, expected):
+    from hunt.submit.platforms import _hear_option
+    assert _hear_option(options, source, 'Test Co') == expected
+
+
+@pytest.mark.parametrize('source,expected', [
+    ('linkedin', 'LinkedIn'), ('company', 'Company careers page'), ('indeed', 'Indeed'), ('naukri', 'Naukri'),
+    ('wellfound', 'Wellfound'), ('foundit', 'Foundit'), ('remotive', 'Remotive'), ('board', 'Job board'), (None, None)])
+def test_hear_text_is_a_short_truthful_phrase(source, expected):
+    from hunt.submit.platforms import _hear_text
+    assert _hear_text(source) == expected
+
+
+@pytest.mark.parametrize('source,company', [('linkedin', 'Indeed'), ('company', 'Indeed')])
+def test_hear_option_company_named_like_a_source(source, company):
+    from hunt.submit.platforms import _hear_option
+    assert _hear_option(['Indeed careers page', 'Other'], source, company) == ('Indeed careers page' if source == 'company' else 'Other')
+
+
+def _gh_checkgroup(title, options, *, legend=True, required='aria-required="true"'):
+    boxes = ''.join(f'<div class="checkbox__wrapper"><input type="checkbox" id="{title[:3]}{i}" name="{title[:3]}" {required}>'
+                    f'<label for="{title[:3]}{i}">{text}</label></div>' for i, text in enumerate(options))
+    head = f'<legend>{title}<span> *</span></legend>' if legend else ''
+    return f'<fieldset class="checkbox">{head}{boxes}</fieldset>'
+
+
+_SUBMIT_TICKED = 'window.final = window.ticked();'
+_TICKED_JS = 'window.ticked = () => [...document.querySelectorAll("input[type=checkbox]:checked")].map(i => document.querySelector(`label[for="${i.id}"]`).parentElement.textContent.trim());'
+_HEAR_OPTIONS = ['Careers Website', 'LinkedIn', 'Twitter', 'Glassdoor', 'Indeed', 'Twilio Blog', 'Conference or Event',
+                 'Content (e.g. videos, ads, billboards etc)', 'Other']
+
+
+def _after_ticked(page):
+    return page.evaluate('window.final ?? window.ticked()')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,legend,expected', [
+    ('greenhouse', True, ['Careers Website']),
+    ('linkedin', True, ['LinkedIn']),
+    ('indeed', True, ['Indeed']),
+    ('greenhouse', False, ['Careers Website']),        # no readable group title: the run of source-named boxes is still one question
+    ('linkedin', False, ['LinkedIn'])])
+async def test_greenhouse_hear_checkbox_group_ticks_exactly_one_truthful_box(monkeypatch, tmp_path, source, legend, expected):
+    extra = (_gh_checkgroup('How did you hear about this job?', _HEAR_OPTIONS, legend=legend)
+             + '<div><input id="consent" type="checkbox" aria-required="true"><label for="consent">I agree to the privacy notice</label></div>')
+    html = _gh_page(extra=extra, hydrate_ms=300, script=_SUBMIT_TICKED, tail_script=_TICKED_JS)
+    result, ticked, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, source=source,
+                                              after=_after_ticked)
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert sorted(ticked) == sorted(expected + ['I agree to the privacy notice'])
+    assert asked['choice'] == [] and asked['text'] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('legend', [True, False])
+async def test_greenhouse_hear_checkbox_group_without_a_truthful_option_parks_and_ticks_nothing(monkeypatch, tmp_path, legend):
+    extra = _gh_checkgroup('How did you hear about this job?', ['LinkedIn', 'Twitter', 'Glassdoor', 'Employee referral', 'Twilio Blog', 'Podcast'],
+                           legend=legend)
+    html = _gh_page(extra=extra, hydrate_ms=300, script=_SUBMIT_TICKED, tail_script=_TICKED_JS)
+    result, ticked, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, after=_after_ticked)
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    assert ticked == [] and asked['choice'] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('title,options', [
+    ('Which do you use?', ['LinkedIn', 'GitHub', 'Indeed']),
+    ('Which platforms are you active on?', ['LinkedIn', 'Glassdoor', 'Indeed', 'Twitter']),
+    ('How did you first learn about machine learning?', ['Careers Website', 'LinkedIn', 'Indeed', 'Other'])])
+async def test_greenhouse_titled_checkbox_group_of_source_words_is_not_a_hear_question_unless_its_title_says_so(monkeypatch, tmp_path, title, options):
+    html = _gh_page(extra=_gh_checkgroup(title, options), hydrate_ms=300, script=_SUBMIT_TICKED, tail_script=_TICKED_JS)
+    result, ticked, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, source='linkedin',
+                                              after=_after_ticked)
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    assert ticked == [] and asked['choice'] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('question', ['How did you hear about Python?', 'How did you learn about prompt engineering?'])
+async def test_free_text_skill_question_is_not_typed_a_source(monkeypatch, tmp_path, question):
+    html = _gh_page(extra=f'<label for="hear">{question}<input id="hear" type="text" aria-required="true"></label>',
+                    hydrate_ms=300, script='window.heard = document.getElementById("hear").value;')
+    result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, source='linkedin',
+                                            after=lambda page: page.evaluate('window.heard'))
+    assert seen not in ('LinkedIn', 'Company careers page', 'Job board')
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_other_checkbox_groups_are_never_ticked(monkeypatch, tmp_path):
+    extra = _gh_checkgroup('Which of these locations would you work from?', ['Berlin', 'London', 'Remote'])
+    html = _gh_page(extra=extra, hydrate_ms=300, script=_SUBMIT_TICKED, tail_script=_TICKED_JS)
+    result, ticked, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, after=_after_ticked)
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    assert ticked == [] and asked['choice'] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('required', ['required', 'aria-required="true"'])
+async def test_greenhouse_hear_group_is_ready_once_one_box_is_ticked_even_if_every_box_is_marked_required(monkeypatch, tmp_path, required):
+    # every box carries the required marker, yet ticking ONE satisfies the group
+    html = _gh_page(extra=_gh_checkgroup('How did you hear about us?', _HEAR_OPTIONS, required=required), hydrate_ms=300,
+                    script=_SUBMIT_TICKED, tail_script=_TICKED_JS)
+    result, ticked, _ = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, after=_after_ticked)
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert ticked == ['Careers Website']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,options,expected', [
+    ('greenhouse', ['LinkedIn', 'Company website', 'Employee referral'], 'Company website'),
+    ('linkedin', ['LinkedIn', 'Company website', 'Employee referral'], 'LinkedIn'),
+    ('indeed', ['LinkedIn', 'Job board', 'Employee referral', 'Other'], 'Job board')])
+async def test_greenhouse_react_select_hear_question_uses_the_discovery_source(monkeypatch, tmp_path, source, options, expected):
+    extra = _react_select('q_hear', 'How did you hear about Test Co?', options)
+    html = _gh_page(extra=extra, hydrate_ms=300) + '<script>' + _RS_SCRIPT + '</script>'
+    result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, source=source,
+                                            after=lambda page: page.evaluate('window.picked || {}'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert seen == {'q_hear': expected} and asked['choice'] == []
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_react_select_hear_question_with_only_referral_style_options_parks(monkeypatch, tmp_path):
+    extra = _react_select('q_hear', 'How did you hear about Test Co?', ['Employee referral', 'Recruiter', 'Conference or Event'])
+    html = _gh_page(extra=extra, hydrate_ms=300) + '<script>' + _RS_SCRIPT + '</script>'
+    result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html,
+                                            after=lambda page: page.evaluate('window.picked || {}'))
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    assert seen == {} and asked['choice'] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,expected', [('ashby', 'Company website'), ('linkedin', 'LinkedIn')])
+async def test_ashby_radio_hear_question_uses_the_discovery_source(monkeypatch, tmp_path, source, expected):
+    blocks = [_ashby_text('_systemfield_name', 'Full Name'), _ashby_text('_systemfield_email', 'Email', 'email'),
+              '<div class="ashby-application-form-field-entry"><label ' + _ASHBY_REQ + ' for="_systemfield_resume">Resume</label>'
+              '<input type="file" id="_systemfield_resume" required></div>',
+              _ashby_radio('hear', 'How did you hear about Test Co?', ['LinkedIn', 'Company website', 'Referral', 'Other'])]
+    html = ('<div id="form" role="tabpanel">' + ''.join(blocks) + '<button>Submit Application</button></div><script>'
+            "[...document.querySelectorAll('button')].find(b => /Submit Application/.test(b.textContent)).onclick = () => {"
+            "const r = document.querySelector('input[name=hear]:checked');"
+            "window.posted = r ? document.querySelector('label[for=\"' + r.id + '\"]').textContent : null;"
+            "document.querySelector('#form').innerHTML = '<div class=\"ashby-application-form-success\">Thanks</div>';};</script>")
+    result, posted, asked = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=html, source=source,
+                                              after=lambda page: page.evaluate('window.posted ?? null'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert posted == expected and asked['choice'] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,expected', [('lever', 'Company careers page'), ('linkedin', 'LinkedIn')])
+async def test_free_text_hear_question_gets_a_short_truthful_phrase_without_the_llm(monkeypatch, tmp_path, source, expected):
+    html = _gh_page(extra='<label for="hear">How did you hear about this role?<input id="hear" type="text" aria-required="true"></label>',
+                    hydrate_ms=300, script='window.heard = document.getElementById("hear").value;')
+    result, seen, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, source=source,
+                                            after=lambda page: page.evaluate('window.heard'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert seen == expected and asked['text'] == []
+
+
+@pytest.mark.parametrize('labels,expected', [
+    (['Careers Website', 'LinkedIn', 'Twitter', 'Glassdoor', 'Other'], [0, 1, 2, 3, 4]),
+    (['I agree to the privacy notice', 'Careers Website', 'LinkedIn', 'Indeed'], [1, 2, 3]),      # a consent breaks out of the run
+    (['GitHub', 'Google', 'Other'], []),                                                          # source-like words but no job source
+    (['LinkedIn', 'Careers Website'], []),                                                        # two boxes are not a source list
+    (['I agree to the terms', 'I consent to data processing', 'I confirm the above'], [])])
+def test_hear_checkbox_run_needs_a_list_of_job_sources(labels, expected):
+    from hunt.submit.platforms import _hear_checkbox_run
+    assert _hear_checkbox_run([{'kind': 'checkbox', 'question': t} for t in labels]) == expected
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_consent_boxes_in_one_titled_fieldset_stay_individual_acknowledgements(monkeypatch, tmp_path):
+    extra = ('<fieldset><legend>Consent *</legend>'
+             '<div><input id="c1" type="checkbox" aria-required="true"><label for="c1">I agree to the terms of use</label></div>'
+             '<div><input id="c2" type="checkbox" aria-required="true"><label for="c2">I consent to the processing of my data</label></div>'
+             '</fieldset>')
+    html = _gh_page(extra=extra, hydrate_ms=300, script=_SUBMIT_TICKED, tail_script=_TICKED_JS)
+    result, ticked, asked = await _run_hosted(monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, html=html, after=_after_ticked)
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert sorted(ticked) == ['I agree to the terms of use', 'I consent to the processing of my data']
+
+
+# ---- Export-control (EAR / ITAR) citizenship and permanent-residency radios (Cerebras, 2026-11-09): the non-US-person option, or park ----
+_CEREBRAS_EAR = ('Cerebras products, software, source code, technology, and/or services are subject to the U.S. Export Administration '
+                 'Regulations (EAR). Access to controlled source code and technology by our employees may require prior authorization. '
+                 'Cerebras can be required to perform an export compliance assessment to review if an individual is a U.S. person, or may '
+                 'require a license from the U.S. Government in order to release source code and technology to employees who are not U.S. '
+                 'persons. In order to comply with these regulations (and for no other reason), we are asking you to confirm citizenship and '
+                 'permanent residency as defined below. Please check the field that applies to you:')
+
+
+@pytest.mark.parametrize('options,expected', [
+    # the none-of-the-above status, only beside US-status options
+    # "None of the above" is never chosen (its meaning depends on every other option): park
+    (['I am a U.S. citizen', 'I am a lawful permanent resident of the U.S.', 'I am a protected individual (asylee or refugee)',
+      'None of the above'], 'park'),
+    (['U.S. citizen', 'Permanent resident (green card holder)', 'None of these'], 'park'),
+    (['U.S. citizen', 'Permanent resident', 'None of the above apply.'], 'park'),
+    # an explicit non-US-person / foreign-national option
+    (['U.S. Citizen or Permanent Resident', 'Foreign National'], 'Foreign National'),
+    (['U.S. citizen', 'FOREIGN NATIONAL.'], 'FOREIGN NATIONAL.'),
+    (['U.S. citizen', 'Non-U.S. person'], 'Non-U.S. person'),
+    (['I am a U.S. citizen', 'I am not a U.S. person'], 'I am not a U.S. person'),
+    (['U.S. citizen', 'Foreign National (Non-U.S. Person)'], 'Foreign National (Non-U.S. Person)'),
+    (['U.S. citizen', 'Foreign person'], 'Foreign person'),
+    (['U.S. citizen', 'Not a U.S. person.'], 'Not a U.S. person.'),
+    (['U.S. citizen', 'I am a foreign national'], 'I am a foreign national'),
+    # citizenship of India alone
+    (['U.S. citizen', 'Citizen of India'], 'Citizen of India'),
+    (['U.S. citizen', 'Permanent resident', 'Indian citizen'], 'Indian citizen'),
+    (['U.S. citizen', 'India'], 'India'),
+    (['U.S. citizen', 'Citizen of Canada', 'Citizen of India'], 'Citizen of India'),
+])
+def test_export_control_radio_picks_the_non_us_person_option(options, expected):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(_CEREBRAS_EAR, options, 'abroad') == expected
+    assert _fixed_option(_CEREBRAS_EAR, options, 'india') == expected      # the job's country does not change his own status
+    assert _fixed_option(_CEREBRAS_EAR, options, None) == expected
+
+
+_EAR_UNLISTED_NON_US = ['Non-U.S. citizen', 'Non US Citizen', 'Foreign citizen', 'Citizen of a foreign country', 'Citizen/national of India',
+                        'Indian passport holder', 'Citizen of a non-US country', 'Not a U.S. Person (foreign national)', 'Non-resident alien',
+                        'Alien', 'International candidate', 'Not a US citizen or permanent resident', 'Neither', 'None']
+
+
+@pytest.mark.parametrize('unlisted', _EAR_UNLISTED_NON_US)
+def test_export_none_of_the_above_parks_when_another_option_states_a_non_us_status(unlisted):
+    from hunt.submit.platforms import _fixed_option
+    options = ['U.S. Citizen', 'U.S. Permanent Resident', unlisted, 'None of the above']
+    assert _fixed_option(_CEREBRAS_EAR, options, 'abroad') == 'park'
+    assert _fixed_option(_CEREBRAS_EAR, options, 'india') == 'park'
+
+
+@pytest.mark.parametrize('options', [
+    ['US citizen', 'Non-US citizen', 'None of the above'],
+    ['US citizen', 'Not a US citizen', 'None of the above'],
+    ['Non-US person (India)', 'US Citizen', 'None of the above'],
+    ['None of the above']])
+def test_export_none_of_the_above_two_option_variants_park(options):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(_CEREBRAS_EAR, options, 'abroad') == 'park'
+
+
+def test_export_none_of_the_above_parks_even_beside_only_affirmative_us_statuses():
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(_CEREBRAS_EAR, ['U.S. Citizen', 'U.S. Permanent Resident', 'None of the above'], 'abroad') == 'park'
+
+
+@pytest.mark.parametrize('question', [
+    'Which citizenship does this role require for export control (EAR)?',
+    'If you do not hold U.S. citizenship, select the applicable export-control status (EAR).',
+    "What is the candidate's citizenship for export control purposes (EAR)?",
+])
+def test_export_role_requirement_or_negated_question_parks(question):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(question, ['U.S. citizen', 'Foreign National'], 'abroad') == 'park'
+
+
+@pytest.mark.parametrize('options', [
+    ['U.S. citizen', 'Citizen of a Commonwealth country'],
+    ['U.S. citizen', 'South Asian national'],
+    ['U.S. citizen', 'Citizen of a G20 country'],
+])
+def test_export_group_membership_options_park(options):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(_CEREBRAS_EAR, options, 'abroad') == 'park'
+
+
+def test_spouse_nationality_parks_but_own_nationality_answers():
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option("What is your spouse's nationality?", ['India', 'United States', 'Other'], 'india') == 'park'
+
+
+@pytest.mark.parametrize('options', [
+    ['U.S. citizen', 'Lawful permanent resident', 'Protected individual (asylee or refugee)'],        # only US statuses
+    ['I am a U.S. citizen', 'I am a U.S. permanent resident', 'Asylee', 'Refugee'],
+    ['I am not a U.S. citizen', 'I am a U.S. permanent resident'],                                      # the negation misses the green card
+    ['I am not a U.S. citizen', 'Lawful permanent resident', 'Protected individual'],
+    ['I am not a U.S. citizen but I am a permanent resident', 'U.S. citizen'],
+    ['I am not a U.S. citizen, but I am a citizen of Canada', 'U.S. citizen'],
+    ['Foreign national with a U.S. work visa (H-1B)', 'U.S. citizen'],                                  # a visa holder in the US is not "no status"
+    ['Foreign national (H-1B visa holder in the US)', 'U.S. citizen'],
+    ['Citizen of India and the United States', 'U.S. citizen'],                                         # dual: not India alone
+    ['Citizen of India and Canada', 'U.S. citizen'],
+    ['Resident of India', 'U.S. citizen'],                                                              # residence alone says nothing about citizenship
+    ['Citizen of another country', 'U.S. citizen'],                                                     # not India alone
+    ['Citizen of another country', 'None of the above', 'U.S. citizen'],                               # a more specific option exists: never the catch-all
+    ['Non-U.S. citizen holding a visa', 'None of the above', 'U.S. citizen'],
+    ['None of the above', 'Prefer not to say'],                                                         # no US-status option: the catch-all means something else
+    ['None of the above, prefer not to say', 'U.S. citizen'],
+    ['Not applicable', 'U.S. citizen'],
+    ['Prefer not to say', 'U.S. citizen'],
+    ['Yes', 'No'],
+    ['Yes, I am a U.S. person', 'No'],
+    ['No, I am a U.S. citizen', 'Yes'],
+    ['I am not a U.S. citizen, or a citizen of Cuba', 'U.S. citizen'],
+    ['Not a U.S. person except where a license is held', 'U.S. citizen'],
+    ['Nope', 'U.S. citizen'],
+    ['Indian-American', 'U.S. citizen'],
+    ['Citizen of India (U.S. permanent resident)', 'U.S. citizen'],
+    # exact allow-list: a negation or paraphrase that is not on it parks, even when true of him
+    ['I am a U.S. citizen', 'I am a lawful permanent resident (green card holder)', 'I am a protected individual (asylee, refugee)',
+     'I am not a U.S. citizen, permanent resident, asylee or refugee'],
+    ['U.S. citizen', 'Neither a U.S. citizen nor a permanent resident'],
+    ['U.S. citizen', 'Not a U.S. citizen'],
+    ['U.S. citizen', 'Foreign national', 'Citizen of India'],                                             # two options state it: ambiguity parks
+    ['U.S. citizen', 'Non-U.S. person', 'Foreign national'],
+    ['U.S. citizen', 'Non-permanent resident'],                                                         # reviewer probes: US-status wording, not his status
+    ['U.S. citizen', 'Non-citizen national'],
+    ['U.S. citizen', 'Non-permanent resident', 'None of the above'],
+    ['U.S. citizen', 'Non-citizen national', 'None of the above'],
+    ['U.S. citizen', 'Non-citizen national', 'Foreign national'],
+    ['U.S. citizen', 'Lawful permanent resident', 'Citizen of a country other than the U.S.', 'None of the above'],
+    ['U.S. citizen', 'Lawful permanent resident', 'Citizen of another nation', 'None of the above'],
+    ['U.S. citizen', 'Lawful permanent resident', 'Other citizenship', 'None of the above'],
+    ['U.S. citizen', 'Lawful permanent resident', 'Citizen of elsewhere', 'None of the above'],
+    ['U.S. citizen', 'Lawful permanent resident', 'Other', 'None of the above'],
+    ['U.S. citizen', 'Lawful permanent resident', 'Dual citizen', 'None of the above'],
+    ['U.S. citizen', 'Lawful permanent resident', 'Temporary visa holder (H-1B, L-1)', 'None of the above'],
+    ['U.S. citizen', 'Foreign national', 'Other'],
+    ['U.S. citizen', 'Foreign national (H-1B visa holder)'],
+    ['U.S. citizen', 'Indian citizen and U.S. citizen'],
+    ['U.S. citizen', 'India only'],
+    ['U.S. citizen', 'Foreign person in the U.S. on a work permit'],
+])
+def test_export_control_radio_parks_when_no_option_clearly_states_non_us_status(options):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(_CEREBRAS_EAR, options, 'abroad') == 'park'
+    assert _fixed_option(_CEREBRAS_EAR, options, 'india') == 'park'
+
+
+@pytest.mark.parametrize('question', [
+    _CEREBRAS_EAR + ' If you are a citizen or resident of an embargoed country (Cuba, Iran, North Korea, Syria), select Other.',
+    _CEREBRAS_EAR + ' Are you a national of a country subject to a U.S. embargo?',
+    _CEREBRAS_EAR + ' Are you a citizen or resident of a sanctioned country?',
+    _CEREBRAS_EAR + ' This includes countries in Country Group D:1 and E.',
+    'ITAR and EAR: are you a citizen or national of Russia or Belarus, or a permanent resident of the U.S.?',
+    'Under the EAR, is your spouse a U.S. citizen or permanent resident? Please select the option that applies.',
+    'Under the EAR, is a family member of yours a U.S. person (citizen, permanent resident)?',
+])
+def test_export_control_radio_with_embargo_or_third_party_wording_parks(question):
+    from hunt.submit.platforms import _fixed_option
+    options = ['U.S. citizen', 'Permanent resident', 'Foreign national', 'None of the above', 'Citizen of India']
+    assert _fixed_option(question, options, 'abroad') == 'park'
+    assert _fixed_option(question, options, 'india') == 'park'
+
+
+@pytest.mark.parametrize('question', [
+    'Please select your citizenship status',
+    'Are you a U.S. person?',                                       # no export-control context
+    'Select the option that applies to you: citizenship or permanent residency',
+    'Do you have experience with export compliance?',
+])
+def test_status_labels_without_export_control_context_do_not_take_the_export_path(question):
+    from hunt.submit.platforms import _fixed_option
+    result = _fixed_option(question, ['U.S. citizen', 'Foreign national', 'None of the above'], 'abroad')
+    assert result in ('park', None)
+
+
+@pytest.mark.parametrize('question,options', [
+    ('Under the EAR, do you hold any additional nationality or dual citizenship?', ['India', 'None']),
+    ('Country of your second citizenship (EAR)', ['India', 'Canada']),
+    ('Under the EAR, do you hold a citizenship other than India?', ['India', 'Other']),
+    ('Under the EAR: are you NOT a citizen of India?', ['India', 'Other']),
+    ('Export control (EAR): are you not an Indian citizen?', ['Indian citizen', 'Other']),
+    ('Export control (EAR): any other citizenship or nationality?', ['Citizen of India', 'None of the above', 'U.S. citizen']),
+    ('Export control (EAR): citizenship outside India?', ['India', 'Other']),
+    # reviewer probes: a different citizenship / residency attribute is never answered with the bare "India" option
+    ('Under the EAR, what is your former citizenship?', ['India', 'United States']),
+    ('Under the EAR, what is your previous citizenship?', ['India', 'United States']),
+    ('Under the EAR, what is your prior citizenship?', ['India', 'United States']),
+    ('Under the EAR, what is your country of birth (citizenship)?', ['India', 'United States']),
+    ('Under the EAR, what is your country of origin (nationality)?', ['India', 'United States']),
+    ('Under the EAR, how many citizenships do you hold?', ['India', 'United States']),
+    ('Under the EAR, do you have a pending citizenship application?', ['India', 'United States']),
+    ('Under the EAR, have you ever held U.S. citizenship?', ['India', 'United States']),
+    ('Under the EAR, have you renounced citizenship?', ['India', 'United States']),
+    ('Under the EAR, status of your pending U.S. permanent residency or citizenship application', ['India', 'None of the above', 'Green card pending']),
+    ('Under the EAR, how many citizenships do you hold?', ['Citizen of India', 'U.S. citizen']),
+    ('Under the EAR, are you a citizen of Canada or Mexico?', ['India', 'U.S. citizen']),
+])
+def test_export_control_other_or_negated_citizenship_question_parks(question, options):
+    from hunt.submit.platforms import _fixed_option
+    assert _fixed_option(question, options, 'abroad') == 'park'
+    assert _fixed_option(question, options, 'india') == 'park'
+
+
+def test_export_control_bare_india_needs_a_citizenship_ask():
+    from hunt.submit.platforms import _export_control_option
+    assert _export_control_option('Under the EAR, what is your citizenship?', ['India', 'United States']) == 'India'
+    assert _export_control_option('Under the EAR, what is your country of permanent residency?', ['India', 'United States']) == 'park'
+
+
+@pytest.mark.parametrize('option,normalized', [
+    ('  I am NOT a U.S.   Person. ', 'i am not a us person'), ('Non-U.S. Person', 'non-us person'), ('Citizen of India.', 'citizen of india'),
+    ('Not a United States person', 'not a us person'), ('INDIA', 'india'), ('None of the above;', 'none of the above')])
+def test_export_option_normalization(option, normalized):
+    from hunt.submit.platforms import _export_norm
+    assert _export_norm(option) == normalized
+
+
+def test_export_control_text_question_still_parks():
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(_CEREBRAS_EAR, 'abroad') == 'park'
+
+
+
+# --- Compensation expectations: a free-text box gets the INR quote, a numeric box a number (Playwright cannot type text into
+# --- <input type=number>, which parked "Compensation Expectations" as 'filling failed: Error'). Truthfulness attestations tick.
+_RIVERON_CERT = ('I certify that the facts contained in this application and the other information provided by me to Riveron Consulting, '
+                 'LLC ("The Company") during the application and hiring process are true and complete to the best of my knowledge and '
+                 'understand that, if employed, false or misleading representations provided by me to the company will constitute '
+                 'grounds for dismissal. I also understand and agree that, if employed, I have an obligation to notify the company '
+                 'promptly of any change in such facts, that I have an obligation to disclose to the company all information deemed by '
+                 'the company to be relevant thereto, and that my failure to comply with such obligations will constitute grounds for dismissal.')
+
+
+@pytest.mark.parametrize('label,expected', [
+    (_RIVERON_CERT, True),
+    ('I certify that the information provided to Acme Corp. Inc during this process is true and complete.', True),
+    ('I certify that the facts are true and I am currently employed by a competitor.', False),
+    ('I certify that the facts are true and I am employed.', False),
+    ('I certify that the facts are true and authorize a background check.', False),
+    ('I certify that the facts are true and agree to receive marketing text messages.', False),
+    ('I certify that the facts are true and I consent to the sharing of my data with third parties.', False),
+    ('I certify the facts are true and I will relocate to Austin.', False),
+    ('I certify that my statements to Riveron Consulting, LLC are true, and that I am a US citizen.', False)])
+def test_truthfulness_certification_covers_the_keep_facts_current_clause_but_nothing_more(label, expected):
+    from hunt.submit.platforms import _truth_certification
+    assert _truth_certification(label) is expected
+
+
+@pytest.mark.parametrize('question,input_type,expected', [
+    ('Compensation Expectations', 'text', '35 LPA (INR 3,500,000 per year)'),
+    ('Compensation Expectations', 'textarea', '35 LPA (INR 3,500,000 per year)'),
+    ('Expected salary (USD)', 'text', '35 LPA (INR 3,500,000 per year)'),
+    ('Compensation Expectations', 'number', '3500000'),
+    ('Expected CTC', 'number', '3500000'),
+    ('Expected salary (INR per year)', 'number', '3500000'),
+    ('Expected CTC (in LPA)', 'number', '35'),
+    ('Expected CTC (in lakhs)', 'number', '35'),
+    ('Expected CTC (in lakh)', 'number', '35'),
+    ('Expected salary (USD)', 'number', ''),
+    ('Salary expectations ($)', 'number', ''),
+    ('Expected monthly salary', 'number', ''),
+    ('Expected hourly pay', 'number', ''),
+    ('Expected salary (K)', 'number', ''),
+    ('Expected CTC (in Cr)', 'number', ''),
+    ('Expected CTC (in crores)', 'number', ''),
+    ("Expected salary (in '000)", 'number', ''),
+    ('Expected CTC in L', 'number', ''),
+    ('Expected CTC 35k', 'number', ''),
+    ('Expected salary range', 'number', ''),
+    ('Minimum expected salary', 'number', ''),
+    ('Maximum expected CTC', 'number', ''),
+    ('Expected CTC between 30 and 40 lakhs', 'number', ''),
+    ('Expected salary in USD (not INR)', 'number', ''),
+    ('Expected CTC (INR / USD)', 'number', ''),
+    ('Expected CTC in lakhs (INR), not thousands', 'number', ''),
+    ('Current CTC', 'text', '22 LPA CTC'),
+    ('Current CTC', 'number', '2200000'),
+    ('Current CTC (in LPA)', 'number', '22'),
+    ('What is your notice period?', 'text', '30 days'),
+    ('What is your notice period (in days)?', 'number', '30'),
+    ('What is your notice period?', 'number', ''),
+    ('Why do you want to join us?', 'text', None),
+    ('Why do you want to join us?', 'number', None)])
+def test_fixed_comp_and_notice_answers_follow_the_input_type(question, input_type, expected):
+    from hunt.submit.platforms import _fixed_text_answer
+    # '' = a numeric box HUNT cannot honestly fill (park); None = no fixed answer. The job is in India here.
+    assert _fixed_text_answer(question, input_type, 'india') == expected
+
+
+@pytest.mark.parametrize('question,job_country,expected', [
+    ('Compensation Expectations', 'india', '3500000'),
+    ('Compensation Expectations', 'abroad', ''),                  # a bare amount on a non-India form would read as 3.5 million local currency
+    ('Compensation Expectations', None, ''),
+    ('Expected CTC', 'abroad', ''),
+    ('Current CTC', 'india', '2200000'),
+    ('Current CTC', 'abroad', ''),
+    ('Current CTC', None, ''),
+    ('Expected salary (INR per year)', 'abroad', '3500000'),      # the label itself names the currency
+    ('Expected salary (Rs)', None, '3500000'),
+    ('Expected CTC (in LPA)', 'abroad', '35'),
+    ('Expected CTC (in lakhs)', None, '35'),
+    ('Current CTC (in LPA)', 'abroad', '22'),
+    ('Expected CTC (INR) in USD', 'india', ''),
+    ('What is your notice period (in days)?', 'abroad', '30')])
+def test_bare_numeric_compensation_needs_an_india_job(question, job_country, expected):
+    from hunt.submit.platforms import _fixed_text_answer
+    assert _fixed_text_answer(question, 'number', job_country) == expected
+
+
+@pytest.mark.parametrize('question', [
+    'Current CTC (Fixed)', 'Current CTC (Variable)', 'Current variable pay', 'Current base salary', 'Current bonus compensation',
+    'Current stock compensation value', 'Expected hike (%) on current CTC', 'Expected CTC hike percentage', 'Expected increment over current salary',
+    'Expected salary hike', 'Current CTC band', 'Current salary credited date', 'Current company payroll provider', 'Current employer payroll id',
+    'Expected CTC currency', 'Expected joining/signing bonus pay', 'Expected salary per hr', 'Expected pay per hr', 'Expected salary/h',
+    'Expected salary pm', 'Expected salary quarterly', 'Expected salary per quarter', 'Expected fortnightly pay', 'Expected day rate salary',
+    'Expected in-hand salary', 'Expected salary (net / take-home)', 'Expected salary excluding bonus', 'Current payroll id',
+    'Expected salary (PLN)', 'Expected salary in SEK', 'Expected salary in ZAR', 'Expected salary (ILS)', 'Expected salary in yen',
+    'Expected salary in MXN', 'Expected quarterly pay', 'Expected salary (net)', 'Expected CTC (Fixed + Variable)'])
+def test_numeric_comp_box_parks_for_parts_nets_hikes_periods_and_other_currencies(question):
+    from hunt.submit.platforms import _fixed_text_answer
+    assert _fixed_text_answer(question, 'number', 'india') == ''
+    assert _fixed_text_answer(question, 'number', 'abroad') == ''
+
+
+@pytest.mark.parametrize('question', [
+    'Current CTC (Fixed)', 'Current variable pay', 'Current base salary', 'Expected hike (%) on current CTC', 'Current payroll id',
+    'Expected in-hand salary', 'Expected salary excluding bonus', 'Current CTC band'])
+def test_text_comp_box_also_parks_for_parts_nets_and_hikes(question):
+    from hunt.submit.platforms import _fixed_text_answer
+    assert _fixed_text_answer(question, 'text', 'india') == ''
+
+
+@pytest.mark.parametrize('label', [
+    'Employer location', 'Previous employer location', 'Birth location', 'City of birth', 'Current location of your spouse', 'University location',
+    'College city', 'Company location', 'Branch location', 'Job location', 'Work location', 'Desired location', 'Location of interest',
+    'Which city would you like to work in?', 'Which location would you like to interview in?', 'Where did you live previously'])
+def test_location_promotion_exclusion_covers_employer_birth_spouse_school_job_and_desired_places(label):
+    from hunt.submit.platforms import _NOT_HIS_CITY
+    assert _NOT_HIS_CITY.search(label)
+
+
+@pytest.mark.parametrize('job_country', ['india', 'abroad', None])
+def test_text_compensation_quote_does_not_depend_on_the_job_country(job_country):
+    from hunt.submit.platforms import _fixed_text_answer
+    assert _fixed_text_answer('Compensation Expectations', 'text', job_country) == '35 LPA (INR 3,500,000 per year)'
+
+
+_COMP_SCRIPT = """
+const val = id => document.getElementById(id) ? document.getElementById(id).value : null;
+[...document.querySelectorAll('button')].find(b => /Submit Application/.test(b.textContent)).onclick = () => {
+  window.posted = {comp: val('comp'), cur: val('cur'), cert: document.getElementById('cert') ? document.getElementById('cert').checked : null};
+  document.querySelector('#form').innerHTML = '<div class="ashby-application-form-success">Thanks</div>';
+};
+"""
+
+
+def _comp_form(*extra):
+    return ('<div id="form" role="tabpanel">' + ''.join([
+        _ashby_text('_systemfield_name', 'Full Name'), _ashby_text('_systemfield_email', 'Email', 'email'),
+        '<div class="ashby-application-form-field-entry"><label ' + _ASHBY_REQ + ' for="_systemfield_resume">Resume</label>'
+        '<input type="file" id="_systemfield_resume" required></div>', *extra]) +
+        '<button>Submit Application</button></div><script>' + _COMP_SCRIPT + '</script>')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', ['comp_text', 'comp_textarea', 'comp_number', 'cur_number', 'comp_number_usd_parks', 'comp_number_monthly_parks'])
+async def test_ashby_compensation_box_takes_the_inr_quote_or_a_number_or_parks(monkeypatch, tmp_path, scenario):
+    comp = {'comp_text': _ashby_text('comp', 'Compensation Expectations'),
+            'comp_textarea': _ashby_text('comp', 'Compensation Expectations', tag='textarea'),
+            'comp_number': _ashby_text('comp', 'Compensation Expectations', 'number'),
+            'cur_number': _ashby_text('cur', 'Current CTC', 'number'),
+            'comp_number_usd_parks': _ashby_text('comp', 'Expected salary (USD)', 'number'),
+            'comp_number_monthly_parks': _ashby_text('comp', 'Expected monthly salary', 'number')}[scenario]
+    result, posted, asked = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=_comp_form(comp),
+                                              after=lambda page: page.evaluate('window.posted ?? null'))
+    if scenario.endswith('_parks'):
+        assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review'
+        assert posted is None and asked['text'] == []   # a wrong-currency / wrong-period amount is neither typed nor left to the LLM
+    else:
+        assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+        assert asked['text'] == [] and asked['choice'] == []
+        assert posted == {'comp_text': {'comp': '35 LPA (INR 3,500,000 per year)', 'cur': None, 'cert': None},
+                          'comp_textarea': {'comp': '35 LPA (INR 3,500,000 per year)', 'cur': None, 'cert': None},
+                          'comp_number': {'comp': '3500000', 'cur': None, 'cert': None},
+                          'cur_number': {'comp': None, 'cur': '2200000', 'cert': None}}[scenario]
+
+
+@pytest.mark.asyncio
+async def test_ashby_full_riveron_truthfulness_attestation_is_ticked(monkeypatch, tmp_path):
+    result, posted, asked = await _run_hosted(monkeypatch, tmp_path, provider='ashby', url=_ASHBY_URL, html=_comp_form(_ashby_cert(_RIVERON_CERT)),
+                                              after=lambda page: page.evaluate('window.posted ?? null'))
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert posted['cert'] is True and asked['text'] == [] and asked['choice'] == []
