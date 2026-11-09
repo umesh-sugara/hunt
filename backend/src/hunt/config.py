@@ -90,6 +90,8 @@ class Settings(BaseSettings):
     # Contact facts the ATS forms may ask for (kept in .env, never in git). Empty = park the form.
     applicant_phone: str = Field("", alias="APPLICANT_PHONE")
     applicant_linkedin_url: str = Field("", alias="APPLICANT_LINKEDIN_URL")
+    # GitHub profile for forms. Empty (default) parks GitHub fields until Umesh picks which profile to show (resume lists umeshsugara-ai).
+    applicant_github_url: str = Field("", alias="APPLICANT_GITHUB_URL")
     # Outreach ledger (data/outreach/ledger.csv when empty): jobs applied to there are never re-applied.
     outreach_ledger_path: str = Field("", alias="OUTREACH_LEDGER_PATH")
     # Approved packets a platform needs before it may submit without review (0 = no review ramp).

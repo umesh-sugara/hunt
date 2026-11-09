@@ -3231,8 +3231,147 @@ def test_own_oci_question_still_answers_no():
     ('Will you now or at any point in the future require sponsorship? (e.g. H-1B)', 'abroad', 'yes'),
     ('Will you now or at any point in the future require sponsorship? (e.g. H-1B)', None, 'park'),
     ('Will you now or at any point in the future require sponsorship for work authorization in the United States? (i.e. only for 6 months)', 'abroad', 'park'),
-    ('Do you have the appropriate work authorization for this role?', 'abroad', 'park'),
+    ('Do you have the appropriate work authorization for this role?', 'abroad', 'no'),  # now a template (bare form, job country)
 ])
 def test_standard_us_sponsorship_wording_answers(label, country, expected):
     from hunt.submit.platforms import _yes_no_fact
     assert _yes_no_fact(label, country) == expected
+
+
+# --- Template variants for the frequent verbatim wordings (park-cluster mining, 2026-11-09) ---------------------------------------
+# Each verbatim label (true positives) resolves by job country: India -> authorised / no sponsorship, abroad -> the reverse, unknown -> park.
+_SPONSOR_VARIANTS = [
+    'Will you now or will you in the future require employment visa sponsorship?',
+    'Will you now, or in the future, require employment-based visa sponsorship?',
+    'Will you now or in the future require work-based visa sponsorship?',
+    'Do you, now or in the future, require a work permit, visa, or additional right to work support for the country where you are applying to work?',
+    'Do you now or in the future require a work permit, visa or additional right to work support?',
+    'Will you now or at any point in the future require employment visa sponsorship? *',
+]
+_AUTH_VARIANTS = [
+    'Do you have the appropriate work authorization for this role?',
+    'Do you have the appropriate work authorization?',
+    'Are you legally authorized to work in the country where this role is located, for any employer?',
+    'Are you legally authorized to work in the country where this role is located?',
+]
+
+
+@pytest.mark.parametrize('question', _SPONSOR_VARIANTS)
+@pytest.mark.parametrize('country,expected', [('india', 'no'), ('abroad', 'yes'), (None, 'park')])
+def test_sponsorship_wording_variants_resolve_by_job_country(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+@pytest.mark.parametrize('question,country,expected', [
+    # An enumerated place wins over the job country; the unknown job country does not matter then.
+    ('Will you now or will you in the future require employment visa sponsorship in the United States?', None, 'yes'),
+    ('Will you now or will you in the future require employment visa sponsorship in the United States?', 'india', 'yes'),
+    ('Will you now or will you in the future require employment visa sponsorship in India?', 'abroad', 'no'),
+    ('Do you, now or in the future, require a work permit, visa, or additional right to work support for the United Kingdom?', None, 'yes'),
+    ('Do you, now or in the future, require a work permit, visa, or additional right to work support in India?', 'abroad', 'no'),
+])
+def test_sponsorship_wording_variants_with_enumerated_place(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+@pytest.mark.parametrize('question', _AUTH_VARIANTS)
+@pytest.mark.parametrize('country,expected', [('india', 'yes'), ('abroad', 'no'), (None, 'park')])
+def test_authorization_wording_variants_resolve_by_job_country(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+@pytest.mark.parametrize('question,country,expected', [
+    ('Are you legally authorized to work in India, for any employer?', 'abroad', 'yes'),
+    ('Are you legally authorized to work in the United States for any employer?', 'india', 'no'),
+    ('Are you legally authorized to work in the United States for any employer?', None, 'no'),
+])
+def test_for_any_employer_suffix_keeps_the_enumerated_place(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+# Near misses: anything past the template (another person, a second condition, a place that is not enumerated, a different
+# subject) must park for every job country, never fall through to a guess.
+@pytest.mark.parametrize('question', [
+    'Will you now or will you in the future require employment visa sponsorship for your spouse?',
+    'Will you now or will you in the future require employment visa sponsorship, and are you a US citizen?',
+    'Will you now or will you in the future require employment visa sponsorship in the United States or Canada?',
+    'Will you now or will you in the future require employment visa sponsorship to relocate your family?',
+    'Will you now or will you in the future require employment visa sponsorship in the future?',
+    'Will you now or will you in the future require sponsorship for a green card?',
+    'Do you, now or in the future, require a work permit, visa, or additional right to work support for a family member?',
+    'Do you, now or in the future, require a work permit, visa, or additional right to work support for the country where you are applying to work or study?',
+    'Do you, now or in the future, require a work permit, visa, or additional right to work support for the country where your spouse works?',
+    'Do you, now or in the future, require a work permit or a visa or a laptop?',
+    'Do you have the appropriate work authorization for your spouse?',
+    'Do you have the appropriate work authorization for this role in the UK and the US?',
+    'Do you have the appropriate work authorization documents for this role?',
+    'Do you have the appropriate work authorization for this role, and will you need sponsorship?',
+    'Are you legally authorized to work in the country where this role is located, for any employer, without sponsorship?',
+    'Are you legally authorized to work in the country where your spouse is located, for any employer?',
+    'Are you legally authorized to work in the country where this role is located, for any employer and your family?',
+    'Are you legally authorized to work in the country where this role is located or in the EU?',
+    'Is your spouse legally authorized to work in the country where this role is located, for any employer?',
+])
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+def test_work_status_template_near_misses_park(question, country):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == 'park'
+
+
+@pytest.mark.parametrize('question,expected', [
+    ('Link to your Github profile', 'GH'), ("GitHub (we'll need this for the SuperDay)", 'GH'), ('GitHub', 'GH'),
+    ('Github Profile *', 'GH'), ('Your GitHub URL', 'GH'),
+    ('Do you have a GitHub profile?', ''), ('GitHub link of your manager', ''), ('Link to your GitHub repo for this project', ''),
+    ("Link to your Github profile's best repo", ''), ('Share a link to code or a demo', ''),
+    ('GitHub (a repo you are proud of)', ''), ('GitHub (link to your best project)', ''), ('GitHub (organization)', ''),
+    ('GitHub (optional)', 'GH'), ('GitHub (required)', 'GH'),
+])
+def test_github_field_is_his_configured_profile_only(question, expected):
+    from types import SimpleNamespace
+    from hunt.submit.platforms import _contact_answer
+    settings = SimpleNamespace(applicant_phone='PHONE', applicant_linkedin_url='LI', applicant_github_url='GH')
+    assert _contact_answer(question, 'text', settings) == expected
+
+
+# Routing through the template-first path: label shapes around the templates, true positives for each new fragment, and negation near misses.
+@pytest.mark.parametrize('question,country,expected', [
+    ('Please confirm whether you will now or in the future require employment visa sponsorship?', 'abroad', 'park'),  # "you will" order is no template: parks
+    ('Will you now or in the future require employment visa sponsorship? (required)', 'india', 'no'),
+    ('Will you now or at any time in the future require sponsorship? *', 'abroad', 'yes'),
+    ('Would you need visa sponsorship to work in the United States?', 'india', 'yes'),
+    ('Will you need sponsorship?', 'india', 'no'),
+    ('Will you need sponsorship?', None, 'park'),
+    ('Do you have the required work authorization for this role?', 'india', 'yes'),
+    ('Do you have the necessary work authorization?', 'abroad', 'no'),
+    ('Do you have the proper employment authorization for this position?', 'india', 'yes'),
+    ('Do you have the proper employment authorization for this position?', None, 'park'),
+])
+def test_template_first_routing_label_shapes(question, country, expected):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == expected
+
+
+@pytest.mark.parametrize('question', [
+    'Do you now or in the future not require sponsorship?',
+    'Will you not now or in the future require employment visa sponsorship?',
+    'Do you not require sponsorship now or in the future?',
+    'Will you no longer require sponsorship?',
+    'Will you now or at any point in the future require sponsorship, or not?',
+    'Do you not have the appropriate work authorization for this role?',
+])
+@pytest.mark.parametrize('country', ['india', 'abroad', None])
+def test_work_status_negation_near_misses_park(question, country):
+    from hunt.submit.platforms import _yes_no_fact
+    assert _yes_no_fact(question, country) == 'park'
+
+
+def test_github_field_parks_when_no_github_url_is_configured():
+    from types import SimpleNamespace
+    from hunt.submit.platforms import _contact_answer
+    unset = SimpleNamespace(applicant_phone='P', applicant_linkedin_url='L', applicant_github_url='')
+    assert _contact_answer('Link to your Github profile', 'text', unset) == ''
+    assert _contact_answer('Link to your Github profile', 'text', SimpleNamespace(applicant_phone='P', applicant_linkedin_url='L')) == ''

@@ -238,6 +238,9 @@ _PHONE_FIELD = re.compile(rf'^(your\s+)?((primary|personal|home|work|mobile|cell
 _PHONE_ASK = re.compile(rf'\b({_PHONE_WORD}|contact)\s*(number|no\b|#)|whatsapp|\btelephone\b', re.I)
 _LINKEDIN_FIELD = re.compile(r'^(your\s+)?linked\s?in(\s+(profile|url|profile url|link|profile link))?(\s*\(.*\))?\s*:?$', re.I)
 _LINKEDIN_ASK = re.compile(r'linked\s?in.{0,30}\b(profile|url|link)\b|\b(profile|url|link)\b.{0,30}linked\s?in', re.I)
+# His own GitHub profile ("Link to your Github profile", "GitHub (we'll need this for the SuperDay)"); a repo, project or "include a link" question is not.
+_GITHUB_FIELD = re.compile(r'^(your\s+)?(link\s+to\s+your\s+)?git\s?hub(\s+(profile|url|profile url|link|profile link))?(\s*\((?:optional|required|recommended|we(?:\'|\s)?ll need this[^()]*|we need this[^()]*)\))?\s*:?$', re.I)
+_GITHUB_ASK = re.compile(r'^(please\s+)?(share|provide|enter|add|include)?\s*(a\s+)?link\s+to\s+your\s+git\s?hub(\s+profile)?$', re.I)
 # Someone else's profile, or a yes/no about having one: never answered with his URL.
 _LINKEDIN_NOT_HIS = re.compile(r'referen|referr|manager|recruiter|\w\'s\b|do you have|hiring', re.I)
 # Any other link (GitHub, portfolio, "include a link") is never generated: an LLM would invent the URL.
@@ -268,15 +271,24 @@ _VISA_TOKEN = r"(?:h-?1-?b|h-?4|tn|opt|cpt|stem|f-?1|j-?1|l-?1|o-?1|e-?3|green c
 _LABEL_TAIL = re.compile(r"\s*\(required\)\s*$|[\s?*]+$"
                          rf"|\s*\((?:i\.e\.?|e\.g\.?|ie|eg|such as|for example),?\s+{_VISA_TOKEN}(?:[\s,/]+{_VISA_TOKEN})*\s*\)\s*$", re.I)
 _WORK_ADVERBS = r"(?:(?:currently|legally|lawfully) )*"
+# "for any employer" only restates that the authorization is not tied to one employer: the same fact.
+_ANY_EMPLOYER = r"(?:,? for any employer)?"
+# "now or in the future" in the wordings the forms use: "now or will you in the future", "now, or in the future,", "now or at any point in the future".
+_NOW_OR_FUTURE = r"(?:now,? or (?:will you )?(?:at any (?:point|time) )?in the future,? )?"
 _AUTHORIZATION_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
-    rf"(?:are you|you are) {_WORK_ADVERBS}(?:authori[sz]ed|eligible|permitted) to work in (?P<place>.+)",
-    rf"do you {_WORK_ADVERBS}have (?:the )?(?:legal )?(?:right|authori[sz]ation) to work in (?P<place>.+)",
-    rf"do you {_WORK_ADVERBS}have (?:(?:an?|the) )?(?:(?:unrestricted|valid|legal|full|lawful) )*(?:work|employment) authori[sz]ation (?:in|for) (?P<place>.+)",
+    rf"(?:are you|you are) {_WORK_ADVERBS}(?:authori[sz]ed|eligible|permitted) to work in (?P<place>.+?){_ANY_EMPLOYER}",
+    rf"do you {_WORK_ADVERBS}have (?:the )?(?:legal )?(?:right|authori[sz]ation) to work in (?P<place>.+?){_ANY_EMPLOYER}",
+    rf"do you {_WORK_ADVERBS}have (?:(?:an?|the) )?(?:(?:unrestricted|valid|legal|full|lawful) )*(?:work|employment) authori[sz]ation (?:in|for) (?P<place>.+?){_ANY_EMPLOYER}",
+    # Place-less: "the appropriate work authorization for this role" is the job's country (parks when that is unknown).
+    rf"do you {_WORK_ADVERBS}have (?:the )?(?:appropriate|required|necessary|proper) (?:work|employment) authori[sz]ation(?: for (?:this|the) (?:role|job|position))?{_ANY_EMPLOYER}",
 ))
 _SPONSORSHIP_TEMPLATES = tuple(re.compile(pattern, re.I) for pattern in (
-    r"(?:will|do) you (?:now or (?:at any (?:point|time) )?in the future )?require (?:(?:employment )?visa )?sponsorship"
+    rf"(?:will|do) you,? {_NOW_OR_FUTURE}require (?:(?:(?:employment|work)(?:[- ]based)? )?visa )?sponsorship"
     r"(?: to work| for (?:work authori[sz]ation|employment(?: visa)?(?: status)?|a work visa))?(?: in (?P<place>.+))?",
     r"(?:will|would) you need (?:(?:employment )?visa )?sponsorship(?: to work in (?P<place>.+))?",
+    # "Do you, now or in the future, require a work permit, visa, or additional right to work support for <the country you apply to>?"
+    rf"(?:will|do) you,? {_NOW_OR_FUTURE}require (?:a )?work permit,? (?:a )?visa,? or (?:any )?additional right to work support"
+    r"(?: (?:for|in) (?P<place>.+))?",
 ))
 
 
@@ -389,7 +401,9 @@ _FOREIGN_PLACE = re.compile(
     r'|(?-i:,\s*(?:CA|NY|WA|TX|MA|IL|CO|GA|NJ|VA|NC|PA|FL|OR|UT|AZ|MN|OH|MI|MD)\b)', re.I)
 # "the country where this role is located": the one non-place slot a work-authorization question may name; it resolves to the job's country.
 _WORK_ROLE_COUNTRY = re.compile(
-    r'the\s+country\s+(?:where|in\s+which)\s+(?:this|the)\s+(?:role|job|position)(?:\s+you\s+are\s+applying\s+(?:for|to))?\s+is\s+(?:located|based)',
+    r'the\s+country\s+(?:where|in\s+which)\s+(?:this|the)\s+(?:role|job|position)(?:\s+you\s+are\s+applying\s+(?:for|to))?\s+is\s+(?:located|based)'
+    # "the country where you are applying to work": the country of the job he is applying to
+    r'|the\s+country\s+(?:where|in\s+which)\s+you\s+are\s+applying(?:\s+to\s+work)?',
     re.I)
 
 
@@ -437,8 +451,12 @@ def _yes_no_fact(question: str, job_country: str | None) -> str | None:
     """'yes' / 'no' for questions settled by fixed facts, 'park' for a work-status question that cannot
     be answered for sure, None for a question these facts do not cover."""
     question = question.replace('\u2019', "'").replace('\u2018', "'")  # "don\u2019t" negates exactly like "don't"
+    label = _normalize_label(question)
+    fact = _work_authorization_fact(label, job_country)
+    if fact != 'park':
+        return fact  # the whole label fully matched one authorization / sponsorship template
     if _AUTHORIZED_QUESTION.search(question) or _NEEDS_SPONSOR_QUESTION.search(question):
-        return _work_authorization_fact(_normalize_label(question), job_country)
+        return 'park'
     if _sanctioned_country_question(question):
         return 'no'  # an Indian citizen living in India is no citizen or resident of Cuba, Iran, North Korea, Syria ...
     if _sanctioned_mention(question):
@@ -476,6 +494,8 @@ def _contact_answer(question: str, input_type: str, settings) -> str | None:
         return ''
     if _LINKEDIN_FIELD.match(q) or _LINKEDIN_ASK.search(q):
         return '' if _LINKEDIN_NOT_HIS.search(q) else settings.applicant_linkedin_url.strip()
+    if _GITHUB_FIELD.match(q) or _GITHUB_ASK.match(q):
+        return '' if _LINKEDIN_NOT_HIS.search(q) else (getattr(settings, 'applicant_github_url', '') or '').strip()
     if input_type == 'url' or _LINK_QUESTION.search(q):
         return ''
     return None
