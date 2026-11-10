@@ -641,6 +641,44 @@ def test_blocking_human_flag_lets_known_level_wording_rank_only(flag):
     assert blocking_human_flag([flag], gate_on=False) is None
 
 
+@pytest.mark.parametrize("flag", [
+    "Missing observability keywords", "Resume lacks Kafka experience", "No hands-on experience with Spark",
+    "JD wants eval frameworks; not mentioned in resume", "Keyword gap: Kafka, Spark", "Limited exposure to Airflow",
+    "4 yrs vs 5+ required", "JD asks 5+ years, persona has 4 years", "Only 4 years of experience vs 5+",
+    "Years of experience short of the 5+ asked", "Seniority gap: Senior role, persona is mid-level",
+])
+def test_blocking_human_flag_gate_off_ignores_keyword_and_years_gaps(flag):
+    from hunt.apply.orchestrator import blocking_human_flag
+    assert blocking_human_flag([flag], gate_on=False) is None
+
+
+@pytest.mark.parametrize("flag", [
+    "Resume claims Kafka experience the persona does not have", "Fabricated Spark production experience",
+    "Unsupported claim: led a team of 10", "Missing Kafka but the resume claims it",
+    "Requires active TS/SCI security clearance", "Missing US work authorization", "Must be a US citizen",
+    "Location legally required: must reside in Germany", "Eligible to work in the EU only",
+    "Missing Kafka; lacks evidence of an employer", "something odd", "Kafka looks off",
+    # resume-side assertions with a gap word (review 2026-11-10): the resume may hold what the persona lacks
+    "Resume includes Kafka, which the persona lacks", "Resume lists Spark, absent from persona",
+    "Resume says led team of 10; persona has no experience managing",
+    "Persona has no experience with Kafka but resume describes production Kafka work",
+    # hard-requirement eligibility and resume-quality wording
+    "Candidate lacks US-based presence", "Missing Singapore PR", "Lacks fluent German (required)",
+    "Missing required PhD degree", "Missing AWS certification required", "Keyword stuffing detected",
+])
+def test_blocking_human_flag_gate_off_still_blocks_fabrication_eligibility_unknown(flag):
+    from hunt.apply.orchestrator import blocking_human_flag
+    assert blocking_human_flag([flag], gate_on=False) == flag
+
+
+@pytest.mark.parametrize("flag", [
+    "Missing observability keywords", "4 yrs vs 5+ required", "JD asks 10+ years", "Staff-level role",
+])
+def test_blocking_human_flag_gate_on_blocks_gap_and_level_flags(flag):
+    from hunt.apply.orchestrator import blocking_human_flag
+    assert blocking_human_flag([flag], gate_on=True) == flag
+
+
 def test_unsupported_senior_is_stripped_before_the_gate():
     # qwen3 keeps writing 'Senior' into headline/summary; dropping an unsupported adjective is truthful,
     # and it stops every packet failing the fabrication gate on its last attempt (2026-11-08).

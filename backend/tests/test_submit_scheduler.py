@@ -503,7 +503,10 @@ async def test_retire_and_auto_shortlist_queries_without_db(monkeypatch):
     assert await scheduler.retire_expired_runs('u1',now=now)==2
     assert seen[0][0]=={'user_id':'u1','active':True,'lease_expires_at':{'$lte':now}}
     assert seen[0][1]['$set']['active'] is False and seen[0][1]['$set']['state']=='interrupted'
-    picks=[SimpleNamespace(id='a'),SimpleNamespace(id='b')]
+    picks=[SimpleNamespace(id='a',company='Foo',source='lever',url='https://jobs.lever.co/foo/1'),SimpleNamespace(id='b',company='Bar',source='ashby',url='https://jobs.ashbyhq.com/bar/2')]
+    from hunt.submit.safety import blacklist
+    async def no_prefixes(user_id):return []
+    monkeypatch.setattr(blacklist,'blacklist_prefixes',no_prefixes)
     class Find:
         def sort(self,*a):return self
         def limit(self,n):
@@ -541,3 +544,52 @@ def test_continuous_discovery_runs_at_most_once_per_interval(monkeypatch):
     assert scheduler.discovery_due('u2',now)
     monkeypatch.setattr(config,'get_settings',lambda:SimpleNamespace(daily_continuous=False,daily_discovery_minutes=30))
     assert scheduler.discovery_due('u1',now+timedelta(minutes=1))   # daily mode always discovers
+
+
+@pytest.mark.asyncio
+async def test_auto_shortlist_skips_blacklisted_and_unsupported_without_deleting(monkeypatch):
+    from types import SimpleNamespace
+    from hunt.jobs.models import Job
+    from hunt.submit import orchestrator
+    from hunt.submit.safety import blacklist, scheduler
+    def job(i, company, source, url):
+        return SimpleNamespace(id=i, company=company, source=source, url=url, title='ML Engineer')
+    pages = [
+        [job('a', 'OpenAI', 'greenhouse', 'https://job-boards.greenhouse.io/openai/jobs/1'),
+         job('b', 'Acme', 'remotive', 'https://acme.example/careers/7')],
+        [job('c', 'Foo', 'lever', 'https://jobs.lever.co/foo/2'),
+         job('d', 'Bar', 'greenhouse', 'https://www.bar.example/jobs?gh_jid=99')],   # unprobed gh_jid link: undecided, kept
+        [job('e', 'Baz', 'ashby', 'https://jobs.ashbyhq.com/baz/3')],
+    ]
+    queries, marks, limits = [], [], []
+    class Find:
+        def __init__(self, condition): queries.append(condition)
+        def sort(self, *a): return self
+        def limit(self, n): limits.append(n); return self
+        async def to_list(self): return pages.pop(0)
+    async def update_many(condition, mutation):
+        marks.append((condition, mutation)); return SimpleNamespace(modified_count=len(condition['_id']['$in']))
+    async def count_documents(condition): return 0
+    async def attempted(user_id): return []
+    async def prefixes(user_id): return [blacklist.normalize('OpenAI')]
+    monkeypatch.setattr(Job, 'find', Find)
+    monkeypatch.setattr(Job, 'get_motor_collection', lambda: SimpleNamespace(update_many=update_many, count_documents=count_documents))
+    monkeypatch.setattr(orchestrator, '_attempted_job_ids', attempted)
+    monkeypatch.setattr(blacklist, 'blacklist_prefixes', prefixes)
+    assert await scheduler.auto_shortlist('u1', 2) == 2
+    # blacklisted and unsupported jobs are marked (never deleted) so the next cycle does not reselect them
+    assert marks[0] == ({'_id': {'$in': ['a']}, 'user_id': 'u1', 'status': 'discovered'},
+                        {'$set': {'status': 'skipped_blacklisted'}})
+    assert marks[1] == ({'_id': {'$in': ['b']}, 'user_id': 'u1', 'status': 'discovered'},
+                        {'$set': {'status': 'skipped_unsupported_ats'}})
+    assert marks[2][0]['_id'] == {'$in': ['c', 'd']} and marks[2][1] == {'$set': {'status': 'shortlisted'}}
+    assert queries[0] == {'user_id': 'u1', 'status': 'discovered'}
+    assert queries[1]['_id'] == {'$nin': ['a', 'b']}
+    assert limits[0] == 2 and len(marks) == 3 and len(queries) == 2
+
+
+def test_matches_blacklist_is_the_prefix_rule_of_is_blacklisted():
+    from hunt.submit.safety.blacklist import matches_blacklist, normalize
+    prefixes = [normalize('Anthropic'), normalize('Snowflake')]
+    assert matches_blacklist(prefixes, 'Anthropic, PBC') and matches_blacklist(prefixes, 'SNOWFLAKE Inc.')
+    assert not matches_blacklist(prefixes, 'Acme Anthropic') and not matches_blacklist(prefixes, '')

@@ -124,21 +124,61 @@ def discovery_due(user_id: str, now: datetime | None = None) -> bool:
     return last is None or now - last >= timedelta(minutes=settings.daily_discovery_minutes)
 
 
+_SHORTLIST_MAX_PAGES = 40
+
+
 async def auto_shortlist(user_id: str, limit: int) -> int:
     """Continuous auto-submit: top the shortlist up to `limit` with the best-ranked new jobs, so no human
-    shortlisting is needed and an idle cycle never grows the queue."""
+    shortlisting is needed and an idle cycle never grows the queue.
+    Jobs the submit path would only skip never take a slot: a blacklisted company (same matcher as the
+    submit path) is marked `skipped_blacklisted`, and a job whose URL no submitter can take (not a hosted
+    ATS or supported board; gh_jid / grnh.se links stay undecided without a network probe) is marked
+    `skipped_unsupported_ats`. Both are marked, never deleted, so no cycle reselects them; ranking order
+    is otherwise unchanged."""
     from hunt.jobs.models import Job
-    from hunt.submit.orchestrator import _attempted_job_ids
+    from hunt.submit.orchestrator import (
+        SUBMITTER_REGISTRY, _attempted_job_ids, preresolve_submit_url_checked, resolve_submit_platform,
+    )
+    from hunt.submit.safety import blacklist
     collection = Job.get_motor_collection()
     settled = await _attempted_job_ids(user_id)   # shortlisted but finished: they must not hold a slot
     room = limit - await collection.count_documents({"user_id": user_id, "status": "shortlisted", "_id": {"$nin": settled}})
     if room <= 0:
         return 0
-    picks = await Job.find({"user_id": user_id, "status": "discovered"}).sort(-Job.rank_score).limit(room).to_list()
-    if not picks:
+    prefixes = await blacklist.blacklist_prefixes(user_id)
+    chosen: list = []
+    seen: list = []
+    for _ in range(_SHORTLIST_MAX_PAGES):
+        condition = {"user_id": user_id, "status": "discovered"}
+        if seen:
+            condition["_id"] = {"$nin": list(seen)}
+        wanted = room - len(chosen)
+        picks = await Job.find(condition).sort(-Job.rank_score).limit(wanted).to_list()
+        if not picks:
+            break
+        blocked: list = []
+        unsupported: list = []
+        for job in picks:
+            seen.append(job.id)
+            if blacklist.matches_blacklist(prefixes, job.company):
+                blocked.append(job.id)
+                continue
+            url, definite = await preresolve_submit_url_checked(job, cached_only=True)
+            if definite and SUBMITTER_REGISTRY.get(resolve_submit_platform(job.source, url)) is None:
+                unsupported.append(job.id)
+                continue
+            chosen.append(job.id)
+        for ids, reason in ((blocked, "skipped_blacklisted"), (unsupported, "skipped_unsupported_ats")):
+            if ids:
+                await collection.update_many(
+                    {"_id": {"$in": ids}, "user_id": user_id, "status": "discovered"}, {"$set": {"status": reason}},
+                )
+        if len(chosen) >= room or len(picks) < wanted:   # full, or the discovered pool is exhausted
+            break
+    if not chosen:
         return 0
     result = await collection.update_many(
-        {"_id": {"$in": [job.id for job in picks]}, "user_id": user_id, "status": "discovered"},
+        {"_id": {"$in": chosen}, "user_id": user_id, "status": "discovered"},
         {"$set": {"status": "shortlisted"}},
     )
     return result.modified_count

@@ -30,7 +30,23 @@ _NON_LEVEL_FLAG_RE = re.compile(
     r"fabricat|invent|unsupported|not (in|supported)|overclaim|claim|false|fake|mislead|unverif|exaggerat"
     r"|made[- ]?up|\blie[sd]?\b|\blying\b|inflat|authori[sz]|clearance|visa|sponsor|citizen|work permit"
     r"|overstat|misrepresent|embellish|\bpad(ded)?\b|contradict|cannot verify|can'?t verify|don'?t match|doesn'?t match"
-    r"|mismatch.*persona|unsupportab",
+    r"|mismatch.*persona|unsupportab"
+    r"|evidence|proof|reloca|on-?site|location|resid|reside|eligib|right to work|security|background check|polygraph"
+    r"|export control|itar|green card|\bh-?1b\b|\bopt\b|\bus person|work status|legally"
+    # resume-side assertions or a persona comparison: the flag may say the RESUME has what the persona lacks
+    # (fabrication), and a gap word cannot tell which side lacks it, so these always block
+    r"|\b(?:lists|includes|included|adds|added|describes|described|says|states|stated|mentions|cites|asserts)\b"
+    # hard-requirement eligibility that is not a skill gap, and resume-quality problems
+    r"|\bbased\b|passport|permanent resident|\bpr\b|fluen|language|degree|\bph\.?d\b|master'?s|bachelor|certif|licen"
+    r"|stuff|duplicat",
+    re.IGNORECASE)
+# Skill/keyword/seniority GAP wording ("Missing observability keywords", "Resume lacks Kafka", "Keyword gap"): the
+# resume merely does not show something the JD wants. That only ranks the job lower (standing mandate 2026-11-06),
+# so with the level gate off it is ignorable, but only when no fabrication/eligibility wording is also present.
+_GAP_FLAG_RE = re.compile(
+    r"\b(missing|misses|lacks?|lacking|absent|absence|gaps?|keywords?|unfamiliar|short of|shortfall"
+    r"|no (?:\w+[- ]){0,2}(?:experience|exposure|background)|limited (?:experience|exposure)"
+    r"|not (?:listed|mentioned|shown|demonstrated|present|covered|highlighted)|without (?:experience|exposure))\b",
     re.IGNORECASE)
 # Pure level wording is an allow-list: once the level vocabulary and neutral filler are removed, no word may remain.
 # Any other word (a skill, employer, degree, claim) means the flag says something else, so it blocks.
@@ -42,7 +58,8 @@ _LEVEL_FILLER = frozenset({
     "above", "below", "beyond", "persona", "the", "a", "an", "of", "and", "for", "with", "to", "at", "least",
     "minimum", "min", "plus", "experience", "exceeds", "exceed", "higher", "lower", "than", "your", "candidate",
     "engineer", "scope", "position", "title", "job", "n", "or", "in", "by", "more", "less", "too", "expects",
-    "this", "that", "expected", "looking", "seeking", "wants", "want", "demands", "stated", "listed", "range", "relevant", "total"})
+    "this", "that", "expected", "looking", "seeking", "wants", "want", "demands", "stated", "listed", "range", "relevant", "total",
+    "vs", "versus", "has", "have", "only", "short", "shy", "fewer", "about", "approximately", "roughly", "against", "s"})
 
 
 def _is_pure_level_flag(flag: str) -> bool:
@@ -59,12 +76,14 @@ def _level_gate_enabled() -> bool:
 
 def blocking_human_flag(flags, gate_on: bool) -> str | None:
     """The first critic flag that must keep a pass out of auto-submit, else None. Gate on: any flag.
-    Gate off: blocking is the default; only a flag that is pure level/seniority/years wording (allow-list) and
-    carries no fabrication/eligibility/contradiction wording is ignorable, and it only ranks lower."""
+    Gate off: blocking is the default; only a flag that is pure level/seniority/years wording (allow-list) or
+    plain skill/keyword/seniority gap wording, and carries no fabrication/eligibility/contradiction wording, is
+    ignorable, and it only ranks lower."""
     cleaned = [str(f).strip() for f in (flags or []) if str(f).strip()]
     if gate_on:
         return cleaned[0] if cleaned else None
-    return next((f for f in cleaned if _NON_LEVEL_FLAG_RE.search(f) or not _is_pure_level_flag(f)), None)
+    return next((f for f in cleaned if _NON_LEVEL_FLAG_RE.search(f)
+                 or not (_is_pure_level_flag(f) or _GAP_FLAG_RE.search(f))), None)
 
 
 def _keyword_coverage(wanted: list[str], artifact: TailorOutput) -> tuple[float, list[str]]:

@@ -23,6 +23,21 @@ def normalize(company_name: str) -> str:
     return _NON_ALNUM.sub("", (company_name or "").lower())
 
 
+async def blacklist_prefixes(user_id: str) -> list[str]:
+    """Normalized blacklist entries (global + this user's). One query, so a caller scanning many jobs
+    loads the set once and applies `matches_blacklist` to each company."""
+    entries = await CompanyBlacklist.find(
+        {"$or": [{"user_id": None}, {"user_id": user_id}]}
+    ).to_list()
+    return [entry.company_name_normalized for entry in entries if entry.company_name_normalized]
+
+
+def matches_blacklist(prefixes, company_name: str) -> bool:
+    """The prefix rule of `is_blacklisted` on an already-loaded set of normalized entries."""
+    norm = normalize(company_name)
+    return bool(norm) and any(norm.startswith(prefix) for prefix in prefixes)
+
+
 async def is_blacklisted(user_id: str, company_name: str) -> bool:
     """True if company is blacklisted globally or for this user.
 
@@ -32,18 +47,10 @@ async def is_blacklisted(user_id: str, company_name: str) -> bool:
     like 'Acme Anthropic' are avoided because the entry must match at the
     START of the normalized string.
     """
-    norm = normalize(company_name)
-    if not norm:
+    if not normalize(company_name):
         return False
-    # Pull candidate entries (global + user). Set is small (~50-100); in-Python
-    # prefix-check is faster than a regex query and easier to reason about.
-    entries = await CompanyBlacklist.find(
-        {"$or": [{"user_id": None}, {"user_id": user_id}]}
-    ).to_list()
-    for entry in entries:
-        if entry.company_name_normalized and norm.startswith(entry.company_name_normalized):
-            return True
-    return False
+    # Set is small (~50-100); in-Python prefix-check is faster than a regex query and easier to reason about.
+    return matches_blacklist(await blacklist_prefixes(user_id), company_name)
 
 
 # Ledger statuses that record a message (or an application never sent): they never block applying.
