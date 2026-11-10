@@ -1850,6 +1850,47 @@ async def test_greenhouse_chip_removed_before_the_click_blocks_the_submit(monkey
     assert confirmed == 0
 
 
+# Real job-boards.greenhouse.io markup (probed 2026-11-10, gitlab/grafanalabs): the whole upload widget is a role=group
+# carrying aria-required="true"; the file input is visually-hidden behind an "Attach" button and DISAPPEARS after a good
+# upload, leaving only the filename chip. The group has no .value and no <input> then, so a generic aria-required value
+# check called a correctly attached resume "Resume/CV [unseen]" and parked every Greenhouse job.
+_GH_UPLOAD_INPUT = ('<div class="button-container"><div class="secondary-button"><div><button type="button" class="btn btn--pill">Attach</button>'
+                    '<label class="visually-hidden" for="{id}">Attach</label><input id="{id}" class="visually-hidden" type="file" '
+                    'accept=".pdf,.doc,.docx,.txt,.rtf"></div></div></div>')
+_GH_REQUIRED_RESUME = ('<div class="field-wrapper"><div id="resume-group" role="group" aria-labelledby="upload-label-resume" aria-required="true" class="file-upload">'
+                       '<div id="upload-label-resume" class="label upload-label">Resume/CV<span class="required">*</span></div>'
+                       '<div class="file-upload__wrapper">' + _GH_UPLOAD_INPUT.format(id='resume') + '</div></div></div>')
+_GH_REQUIRED_COVER = ('<div class="field-wrapper"><div id="cover-group" role="group" aria-labelledby="upload-label-cover_letter" aria-required="true" class="file-upload">'
+                      '<div id="upload-label-cover_letter" class="label upload-label">Cover Letter<span class="required">*</span></div>'
+                      '<div class="file-upload__wrapper">' + _GH_UPLOAD_INPUT.format(id='cover_letter') + '</div></div></div>')
+_GH_WRAPPER_CHIP_SWAP = ("const inp=document.getElementById('resume');inp.addEventListener('change',()=>{const n=inp.files[0].name;"
+                         "setTimeout(()=>{window.resumeAttached=true;document.querySelector('#resume-group .file-upload__wrapper')"
+                         ".innerHTML='<div class=\"file-upload__filename\"><p class=\"body body__secondary\">'+n+'</p>"
+                         "<button type=\"button\" aria-label=\"Remove file\">x</button></div>';},500);});")
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_aria_required_resume_group_with_a_filename_chip_is_filled_not_unseen(monkeypatch, tmp_path):
+    result, confirmed, _ = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, timeout=25,
+        html=_gh_page(hydrate_ms=300, resume=_GH_REQUIRED_RESUME, tail_script=_GH_WRAPPER_CHIP_SWAP),
+        after=lambda page: page.locator('#application_confirmation').count())
+    assert result.status == SubmitStatus.SUBMITTED, (result.error,)
+    assert confirmed == 1
+
+
+@pytest.mark.asyncio
+async def test_greenhouse_aria_required_upload_group_without_a_file_is_never_counted_as_filled(monkeypatch, tmp_path):
+    """The chip is the evidence: a required Cover Letter group that still shows its Attach button parks the application."""
+    result, confirmed, asked = await _run_hosted(
+        monkeypatch, tmp_path, provider='greenhouse', url=_GH_URL, timeout=25,
+        html=_gh_page(hydrate_ms=300, resume=_GH_REQUIRED_RESUME + _GH_REQUIRED_COVER, tail_script=_GH_WRAPPER_CHIP_SWAP),
+        after=lambda page: page.locator('#application_confirmation').count())
+    assert result.status == SubmitStatus.FAILED and result.error == 'ats_required_fields_need_review', (result.error,)
+    assert confirmed == 0                                          # never clicked Submit
+    assert any(e['kind'] == 'submit_manual_review' for e in asked['events'])
+
+
 @pytest.mark.asyncio
 async def test_lever_persistent_resume_input_still_verified_by_name(monkeypatch, tmp_path):
     from hunt.submit import platforms

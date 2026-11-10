@@ -52,13 +52,25 @@ _HEAR_DONE_JS = """const hearDone = f => f.type === 'checkbox' && f.hasAttribute
     .some(b => b.getAttribute('data-hunt-hear') === f.getAttribute('data-hunt-hear') && b.checked);
 """
 
+# An upload widget (Greenhouse job-boards: a role=group with aria-required whose hidden <input type=file> is REMOVED after a good
+# upload, leaving a filename chip) has no .value of its own: null = not an upload widget, else true only when the page shows a
+# non-empty filename chip (or, outside Greenhouse's widget, a file held by its input). A bare Attach button is never "filled".
+_FILE_GROUP_JS = """const fileGroup = f => {
+  const chips = [...f.querySelectorAll('.file-upload__filename')], inputs = [...f.querySelectorAll('input[type="file"]')];
+  if (!chips.length && !inputs.length) return null;
+  if (chips.length || f.classList.contains('file-upload') || f.querySelector('.file-upload__wrapper'))
+    return chips.some(c => (c.textContent || '').trim() !== '');
+  return inputs.some(i => i.files && i.files.length > 0);
+};
+"""
+
 # Every visible required control is valid/filled and no Ashby required question lacks a control.
-_READY_JS = "el => {" + _COMBO_SELECTED_JS + _HEAR_DONE_JS + """
+_READY_JS = "el => {" + _COMBO_SELECTED_JS + _HEAR_DONE_JS + _FILE_GROUP_JS + """
   return [...el.querySelectorAll('input,select,textarea')].filter(field => field.getClientRects().length && !field.disabled)
     .every(field => field.checkValidity() || hearDone(field)) &&
   [...el.querySelectorAll('[aria-required="true"]')]
     .filter(field => field.getClientRects().length && !field.disabled)
-    .every(field => field.type==='checkbox' || field.getAttribute('role')==='checkbox'
+    .every(field => fileGroup(field) !== null ? fileGroup(field) : field.type==='checkbox' || field.getAttribute('role')==='checkbox'
         ? field.checked || field.getAttribute('aria-checked')==='true' || hearDone(field)
         : field.getAttribute('role')==='combobox'
             ? !!selectedText(field)
@@ -75,7 +87,7 @@ _READY_JS = "el => {" + _COMBO_SELECTED_JS + _HEAR_DONE_JS + """
 
 # Labels (at most 10, 120 chars each) of the visible required controls `_READY_JS` still finds empty: the same three checks,
 # used to say WHY a form is not ready when the filler reported no blocker of its own.
-_UNANSWERED_REQUIRED_JS = "el => {" + _COMBO_SELECTED_JS + _HEAR_DONE_JS + r"""
+_UNANSWERED_REQUIRED_JS = "el => {" + _COMBO_SELECTED_JS + _HEAR_DONE_JS + _FILE_GROUP_JS + r"""
   const out = [], seen = new Set();
   const clean = s => String(s || '').replace(/[*✱✲✳∗＊]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
   const labelOf = f => {
@@ -90,7 +102,7 @@ _UNANSWERED_REQUIRED_JS = "el => {" + _COMBO_SELECTED_JS + _HEAR_DONE_JS + r"""
   for (const f of el.querySelectorAll('input,select,textarea')) if (shown(f) && !f.checkValidity() && !hearDone(f)) add(labelOf(f));
   for (const f of el.querySelectorAll('[aria-required="true"]')) {
     if (!shown(f)) continue;
-    const done = f.type === 'checkbox' || f.getAttribute('role') === 'checkbox' ? f.checked || f.getAttribute('aria-checked') === 'true' || hearDone(f)
+    const done = fileGroup(f) !== null ? fileGroup(f) : f.type === 'checkbox' || f.getAttribute('role') === 'checkbox' ? f.checked || f.getAttribute('aria-checked') === 'true' || hearDone(f)
       : f.getAttribute('role') === 'combobox' ? !!selectedText(f)
       : !!String(f.value || (f.querySelector('input') && f.querySelector('input').value) || '').trim();
     if (!done) add(labelOf(f));
