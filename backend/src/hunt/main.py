@@ -9,10 +9,8 @@ from hunt.db import close_db, init_db
 from hunt.logging import configure_logging, log
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    configure_logging()
-    # document models will be added as we build them
+def document_models() -> list:
+    """Every Beanie document model; shared by the API and the one-shot cloud runner."""
     from hunt.apply.models import TailoredArtifact
     from hunt.auth.models import Session, User
     from hunt.coach.models import CoachSession
@@ -21,30 +19,24 @@ async def lifespan(_app: FastAPI):
     from hunt.jobs.models import Job
     from hunt.submit.models import (
         Application,
-        DailyRun,
         CompanyBlacklist,
+        DailyRun,
         KillSwitchFlag,
         RateLimitState,
         ResumePacketReview,
     )
 
-    await init_db([
-        User,
-        Session,
-        Job,
-        TailoredArtifact,
-        EmailAccount,
-        EmailMessage,
-        Interview,
-        CoachSession,
-        AgentEvent,
-        Application,
-        DailyRun,
-        CompanyBlacklist,
-        RateLimitState,
-        KillSwitchFlag,
+    return [
+        User, Session, Job, TailoredArtifact, EmailAccount, EmailMessage, Interview, CoachSession,
+        AgentEvent, Application, DailyRun, CompanyBlacklist, RateLimitState, KillSwitchFlag,
         ResumePacketReview,
-    ])
+    ]
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    configure_logging()
+    await init_db(document_models())
 
     from hunt.submit.safety.blacklist import seed_global_blacklist
 

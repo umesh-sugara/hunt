@@ -80,6 +80,22 @@ SUBMITTER_REGISTRY: dict[str, type["PlatformSubmitter"]] = {
 }
 
 
+def disabled_platforms() -> set[str]:
+    """Platforms switched off by SUBMIT_DISABLED_PLATFORMS."""
+    from hunt.config import get_settings
+    names = {name.strip().lower() for name in get_settings().submit_disabled_platforms.split(",") if name.strip()}
+    if "linkedin" in names or "linkedin_easy_apply" in names:
+        names |= {"linkedin", "linkedin_easy_apply"}
+    return names
+
+
+def get_submitter(platform: str | None) -> type["PlatformSubmitter"] | None:
+    """The submitter for a platform, or None when there is none or it is switched off."""
+    if platform is None or platform in disabled_platforms():
+        return None
+    return SUBMITTER_REGISTRY.get(platform)
+
+
 def _persona_years(user_id: str) -> float | None:
     """Persona total years for the level-gate reason text; never blocks the run if the persona is unavailable."""
     try:
@@ -610,8 +626,8 @@ async def run_daily_submits(
         submit_url = await preresolve_submit_url(job)
         platform = resolve_submit_platform(job.source, submit_url)
 
-        # Submitter must exist
-        submitter_cls = SUBMITTER_REGISTRY.get(platform)
+        # Submitter must exist and its platform must not be switched off
+        submitter_cls = get_submitter(platform)
         if submitter_cls is None:
             summary.skipped_no_submitter += 1
             continue
@@ -1134,6 +1150,10 @@ async def attempt_single(
 
     submit_url, settled = await preresolve_submit_url_checked(job)
     platform = resolve_submit_platform(job.source, submit_url)
+    if platform in disabled_platforms():
+        # Switched off, not unsupported: settle nothing, so turning the platform back on can take the job.
+        log.info("submit_platform_disabled", job_id=str(job.id), platform=platform)
+        return None
     submitter_cls = SUBMITTER_REGISTRY.get(platform)
     if submitter_cls is None and not settled:
         # A network blip is not a verdict: settle nothing, the job stays shortlisted for a later run.
