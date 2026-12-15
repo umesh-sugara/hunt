@@ -43,6 +43,13 @@ async def main() -> int:
     parser.add_argument("--sheet", action="store_true", default=bool(os.environ.get("HUNT_SHEET_ID")),
                         help="load the data from the Google Sheet first and save it back after (default when "
                              "HUNT_SHEET_ID is set); the database is then only a temporary engine")
+    parser.add_argument("--state-file", default=os.environ.get("HUNT_STATE_FILE"),
+                        help="instead of the Sheet API: load and save the tabs in this JSON file ({tab: rows}), "
+                             "compacted; a Claude session copies it to and from the Sheet with its connector")
+    parser.add_argument("--bootstrap", action="store_true",
+                        help="if the data has no such user yet, create it with the persona from the repo resume")
+    parser.add_argument("--daily-target", type=int, default=int(os.environ.get("HUNT_DAILY_TARGET", "0") or 0),
+                        help="stop for the day once today's (IST) submitted + prepared total reaches this; 0 = no target")
     args = parser.parse_args()
     if not args.email:
         print("Give --email or set HUNT_USER_EMAIL", file=sys.stderr)
@@ -61,7 +68,10 @@ async def main() -> int:
         return 2
     sheet = None
     loaded = None
-    if args.sheet:
+    if args.state_file:
+        sheet = sheet_state.FileSheetClient(args.state_file)
+        loaded = await sheet_state.load_into_db(get_client()[settings.mongodb_db_name], sheet)
+    elif args.sheet:
         sheet = sheet_state.GoogleSheetClient.from_env()
         loaded = await sheet_state.load_into_db(get_client()[settings.mongodb_db_name], sheet)
     await init_db(document_models())
@@ -69,9 +79,21 @@ async def main() -> int:
         return await _cycle(args, settings, loaded)
     finally:
         if sheet is not None and loaded is not None:   # never overwrite the Sheet after a failed load
-            saved = await sheet_state.save_from_db(get_client()[settings.mongodb_db_name], sheet)
-            print(json.dumps({"sheet_saved": saved}), flush=True)
+            saved = await sheet_state.save_from_db(get_client()[settings.mongodb_db_name], sheet,
+                                                   compact=bool(args.state_file))
+            changed = sheet.changed_tabs() if isinstance(sheet, sheet_state.FileSheetClient) else list(saved)
+            print(json.dumps({"sheet_saved": saved, "changed_tabs": changed}), flush=True)
         await close_db()
+
+
+async def today_total(user_id: str) -> int:
+    """Applications submitted plus packets prepared today (IST), from today's cycle summaries."""
+    from hunt.submit.models import DailyRun
+    from hunt.submit.safety.scheduler import _IST_TZ
+    today = datetime.now(timezone.utc).astimezone(_IST_TZ).date().isoformat()
+    runs = await DailyRun.find({"user_id": user_id, "date_ist": {"$regex": f"^{today}"}}).to_list()
+    return sum(int(r.summary.get("submitted", 0) or 0) + int(r.summary.get("queued_for_review", 0) or 0)
+               + int(r.summary.get("prepared", 0) or 0) for r in runs)
 
 
 async def _cycle(args, settings, loaded) -> int:
@@ -86,6 +108,9 @@ async def _cycle(args, settings, loaded) -> int:
     )
     await seed_global_blacklist()
     user = await User.find_one(User.email == args.email.lower())
+    if user is None and args.bootstrap:
+        await cloud_state.bootstrap_user(args.email)
+        user = await User.find_one(User.email == args.email.lower())
     if user is None:
         print(f"No HUNT user with email {args.email}", file=sys.stderr)
         return 2
@@ -93,6 +118,11 @@ async def _cycle(args, settings, loaded) -> int:
         print("The daily run is off for this user: turn it on in the app (Submit -> schedule)", file=sys.stderr)
         return 2
     user_id = str(user.id)
+    if args.daily_target:
+        done_today = await today_total(user_id)
+        if done_today >= args.daily_target:
+            print(json.dumps({"skipped": "daily_target_reached", "today": done_today, "target": args.daily_target}))
+            return 0
     restored = await cloud_state.restore(user_id)
     killed, kill_reason = await is_killed(user_id)
 

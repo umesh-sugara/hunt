@@ -12,10 +12,62 @@ The snapshot never goes through git.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 COLLECTION = "cloud_state"
+RESUME = Path(__file__).resolve().parents[3] / "data" / "resume" / "master.yaml"
+_LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_TOP_COMMA = re.compile(r",(?![^()]*\))")   # a comma outside parentheses: "AWS (Bedrock, S3)" stays one skill
+
+
+def _year(value) -> int | None:
+    match = re.match(r"(\d{4})", str(value or ""))
+    return int(match.group(1)) if match else None
+
+
+def persona_from_resume(path: Path):
+    """rendercv master.yaml -> PersonaIn, field by field."""
+    import yaml
+    from hunt.persona.models import EducationIn, ExperienceIn, PersonaIn, ProjectIn, SkillIn
+    cv = yaml.safe_load(path.read_text(encoding="utf-8"))["cv"]
+    sections = cv.get("sections", {})
+    skills = [SkillIn(name=name.strip(), category=group["label"])
+              for group in sections.get("skills", []) for name in _TOP_COMMA.split(group["details"]) if name.strip()]
+    experiences = [ExperienceIn(title=e["position"], company=e["company"], start_date=str(e.get("start_date") or ""),
+                                end_date=str(e.get("end_date") or ""),
+                                description=" ".join(_LINK.sub(r"\1", h) for h in e.get("highlights", [])))
+                   for e in sections.get("experience", [])]
+    projects = []
+    for p in sections.get("projects", []):
+        link = _LINK.search(p["name"])
+        projects.append(ProjectIn(name=_LINK.sub(r"\1", p["name"]), url=link.group(2) if link else None,
+                                  description=" ".join(p.get("highlights", []))))
+    educations = [EducationIn(degree=e["degree"], institution=e["institution"], field=e.get("area"),
+                              start_year=_year(e.get("start_date")), end_year=_year(e.get("end_date")))
+                  for e in sections.get("education", [])]
+    return PersonaIn(full_name=cv.get("name"), headline=cv.get("headline"), location=cv.get("location"),
+                     summary=" ".join(sections.get("summary", [])), skills=skills, experiences=experiences,
+                     projects=projects, educations=educations)
+
+
+
+async def bootstrap_user(email: str, *, prepare_limit: int = 10) -> str:
+    """Create the HUNT user (daily run on, hosted ATS + Remotive sources) with the persona built from the
+    repo resume, for a fresh data set with nothing from the laptop. Returns the new user id."""
+    import secrets
+    from hunt.auth.models import User, UserSettings
+    from hunt.auth.passwords import hash_password
+    user = User(email=email.lower(), password_hash=hash_password(secrets.token_urlsafe(24)),
+                settings=UserSettings(daily_enabled=True, daily_sources=["greenhouse", "lever", "ashby", "remotive"],
+                                      daily_prepare_limit=prepare_limit))
+    await user.insert()
+    persona = persona_from_resume(RESUME)
+    await _collection().replace_one({"_id": str(user.id)}, {
+        "_id": str(user.id), "persona": persona.model_dump(mode="json"), "career": None, "people": None,
+        "ledger_csv": None, "pushed_at": datetime.now(timezone.utc)}, upsert=True)
+    return str(user.id)
 
 
 def _collection():

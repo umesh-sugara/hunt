@@ -30,6 +30,11 @@ READABLE: dict[str, list[str]] = {
 }
 # Web-app login sessions are never written to the Sheet: a cloud run does not need them.
 SKIP = {"sessions"}
+# Compact mode (data carried through a Claude session's context): only what must survive between runs.
+# Discovered jobs are fetched again next run; artifacts and events are rebuilt; the blacklist is re-seeded.
+COMPACT_SKIP = SKIP | {"agent_events", "tailored_artifacts", "company_blacklist", "email_messages",
+                       "coach_sessions", "resume_packet_reviews"}
+COMPACT_DAILY_RUNS = 60   # hourly runs: more than two days, so today's total is always known
 # Tab order: the ones a person reads first.
 FIRST_TABS = ["applications", "jobs", "daily_runs"]
 
@@ -38,6 +43,42 @@ class SheetClient(Protocol):
     def tabs(self) -> list[str]: ...
     def read(self, tab: str) -> list[list[str]]: ...
     def write(self, tab: str, rows: list[list[Any]]) -> None: ...
+
+
+class FileSheetClient:
+    """The same tabs kept in one local JSON file ({tab: rows}).
+
+    Used when a Claude session moves the data to and from the Google Sheet with its own Sheets connector
+    (no service account): Claude writes the tabs it read into this file, Hunt runs, Claude writes the file's
+    tabs back to the Sheet."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        try:
+            with open(path, encoding="utf-8") as handle:
+                self.data: dict[str, list[list[Any]]] = json.load(handle)
+        except FileNotFoundError:
+            self.data = {}
+        self._original = json.loads(json.dumps(self.data))
+
+    def changed_tabs(self) -> list[str]:
+        """Tabs whose rows differ from what was loaded: the only ones Claude needs to write back."""
+        def norm(rows):
+            return [[("" if c is None else str(c)) for c in row] for row in rows or []]
+        def trim(rows):   # the Sheets API drops trailing empty cells; compare as it returns them
+            return [row[:max((i + 1 for i, c in enumerate(row) if c != ""), default=0)] for row in norm(rows)]
+        return [tab for tab in self.data if trim(self.data[tab]) != trim(self._original.get(tab))]
+
+    def tabs(self) -> list[str]:
+        return list(self.data)
+
+    def read(self, tab: str) -> list[list[str]]:
+        return [[("" if cell is None else str(cell)) for cell in row] for row in self.data.get(tab, [])]
+
+    def write(self, tab: str, rows: list[list[Any]]) -> None:
+        self.data[tab] = rows
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump(self.data, handle, ensure_ascii=False)
 
 
 class GoogleSheetClient:
@@ -123,13 +164,32 @@ async def load_into_db(db, client: SheetClient) -> dict[str, int]:
     return counts
 
 
-async def save_from_db(db, client: SheetClient) -> dict[str, int]:
-    """Write every collection to its own tab. An empty collection writes just the header row."""
-    names = sorted(n for n in await db.list_collection_names() if n not in SKIP)
+def _compact(name: str, docs: list[dict]) -> list[dict]:
+    if name == "jobs":
+        kept = []
+        for doc in docs:
+            if doc.get("status") == "discovered":
+                continue
+            if doc.get("status") not in ("shortlisted",):   # finished jobs: the description is not needed again
+                doc = {**doc, "description": ""}
+            kept.append(doc)
+        return kept
+    if name == "daily_runs":
+        return sorted(docs, key=lambda d: str(d.get("date_ist", "")))[-COMPACT_DAILY_RUNS:]
+    return docs
+
+
+async def save_from_db(db, client: SheetClient, *, compact: bool = False) -> dict[str, int]:
+    """Write every collection to its own tab. An empty collection writes just the header row.
+    compact: keep only what must survive between runs (see COMPACT_SKIP and _compact)."""
+    skip = COMPACT_SKIP if compact else SKIP
+    names = sorted(n for n in await db.list_collection_names() if n not in skip)
     ordered = [n for n in FIRST_TABS if n in names] + [n for n in names if n not in FIRST_TABS]
     counts: dict[str, int] = {}
     for name in ordered:
         docs = await db[name].find({}).sort("_id", 1).to_list(None)
+        if compact:
+            docs = _compact(name, docs)
         client.write(name, to_rows(name, docs))
         counts[name] = len(docs)
     return counts

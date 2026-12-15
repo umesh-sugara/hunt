@@ -53,3 +53,21 @@ async def test_save_and_load_through_a_database(app):
     loaded = await sheet_state.load_into_db(db, sheet)
     assert loaded["applications"] == 1 and "Notes" not in loaded
     assert (await db["jobs"].find_one({}))["company"] == "Acme"
+
+
+async def test_compact_file_state_keeps_only_what_must_survive(app, tmp_path):
+    from hunt.config import get_settings
+    from hunt.db import get_client
+    db = get_client()[get_settings().mongodb_db_name]
+    await db["jobs"].insert_many([
+        {"company": "A", "status": "discovered", "description": "long"},
+        {"company": "B", "status": "shortlisted", "description": "needed for tailoring"},
+        {"company": "C", "status": "applied", "description": "done"},
+    ])
+    await db["agent_events"].insert_one({"kind": "x"})
+    await db["sessions"].insert_one({"token": "secret"})
+    path = tmp_path / "state.json"
+    saved = await sheet_state.save_from_db(db, sheet_state.FileSheetClient(str(path)), compact=True)
+    assert saved["jobs"] == 2 and "agent_events" not in saved and "sessions" not in saved
+    jobs = {d["company"]: d for d in sheet_state.from_rows(sheet_state.FileSheetClient(str(path)).read("jobs"))}
+    assert jobs["B"]["description"] == "needed for tailoring" and jobs["C"]["description"] == ""
