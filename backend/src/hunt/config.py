@@ -87,6 +87,9 @@ class Settings(BaseSettings):
     # Hosted ATS (Greenhouse/Lever/Ashby): with SUBMIT_MODE=auto_submit, also press the final
     # Submit and answer required free-text questions. Off = hand the final click to a human.
     ats_auto_submit: bool = Field(False, alias="ATS_AUTO_SUBMIT")
+    # Comma-separated platforms that are never shortlisted, prepared or submitted (e.g. "naukri,foundit").
+    # Names as in submit/safety/rate_limiter.py DAILY_CAPS; "linkedin" also matches linkedin_easy_apply.
+    submit_disabled_platforms: str = Field("", alias="SUBMIT_DISABLED_PLATFORMS")
     # Contact facts the ATS forms may ask for (kept in .env, never in git). Empty = park the form.
     applicant_phone: str = Field("", alias="APPLICANT_PHONE")
     applicant_linkedin_url: str = Field("", alias="APPLICANT_LINKEDIN_URL")

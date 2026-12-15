@@ -59,6 +59,32 @@ In the app, Submit -> schedule: enable the daily run, pick sources (Greenhouse, 
 on by default) and raise the prepare limit. Per-platform daily caps (`submit/safety/rate_limiter.py`)
 still protect the accounts (LinkedIn Easy Apply 25/day).
 
+## Run from Claude Code cloud (scheduled, no server)
+
+A scheduled Claude Code cloud session can run one HUNT cycle and shut down. No laptop, server or hosted
+database is needed: `backend/scripts/cloud_cycle.sh` starts a throwaway MongoDB on the cloud machine, loads the
+previous state from the `hunt-state` branch (`state/hunt.archive.gz`), runs `backend/scripts/run_cycle.py`
+once, then saves the database back to that branch. The branch holds personal data: keep the repo private.
+If `MONGODB_URI` is set (for example MongoDB Atlas), that database is used and the branch is not touched.
+
+Cloud environment settings:
+
+- Environment variables: `HUNT_USER_EMAIL`, `AUTH_SECRET`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`.
+- Network: allow `greenhouse.io`, `lever.co`, `ashbyhq.com`, `remotive.com`, `huggingface.co` (embedding
+  model download) and `api.anthropic.com`, or use full access.
+- Setup: `cd backend && pip install -e .` (Chromium for Playwright is already on the machine).
+
+Behaviour per cycle:
+
+- Default is fill-only: discover jobs and prepare review packets; nothing is submitted.
+- `SUBMIT_MODE=auto_submit` and `ATS_AUTO_SUBMIT=true` submit real applications to Greenhouse, Lever and
+  Ashby, within the daily caps. Forms are filled by headless Chromium; these boards need no login or cookies.
+- `SUBMIT_DISABLED_PLATFORMS` (cloud default `naukri,foundit,linkedin,indeed,wellfound`) keeps sites that
+  need a personal login off: cloud IPs trigger their login checks, and cookies expire.
+- Laptop-only files (persona graph, outreach ledger) reach the cloud through
+  `python backend/scripts/cloud_state.py push --email you@example.com` (backend stopped), which stores them in
+  the database; each cycle restores them.
+
 ## Development
 
 ### Run tests

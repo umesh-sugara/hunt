@@ -137,7 +137,8 @@ async def auto_shortlist(user_id: str, limit: int) -> int:
     is otherwise unchanged."""
     from hunt.jobs.models import Job
     from hunt.submit.orchestrator import (
-        SUBMITTER_REGISTRY, _attempted_job_ids, preresolve_submit_url_checked, resolve_submit_platform,
+        SUBMITTER_REGISTRY, _attempted_job_ids, disabled_platforms, preresolve_submit_url_checked,
+        resolve_submit_platform,
     )
     from hunt.submit.safety import blacklist
     collection = Job.get_motor_collection()
@@ -146,6 +147,7 @@ async def auto_shortlist(user_id: str, limit: int) -> int:
     if room <= 0:
         return 0
     prefixes = await blacklist.blacklist_prefixes(user_id)
+    off = disabled_platforms()
     chosen: list = []
     seen: list = []
     for _ in range(_SHORTLIST_MAX_PAGES):
@@ -164,7 +166,10 @@ async def auto_shortlist(user_id: str, limit: int) -> int:
                 blocked.append(job.id)
                 continue
             url, definite = await preresolve_submit_url_checked(job, cached_only=True)
-            if definite and SUBMITTER_REGISTRY.get(resolve_submit_platform(job.source, url)) is None:
+            platform = resolve_submit_platform(job.source, url)
+            if platform in off:   # switched off: leave it discovered so turning the platform on can take it
+                continue
+            if definite and SUBMITTER_REGISTRY.get(platform) is None:
                 unsupported.append(job.id)
                 continue
             chosen.append(job.id)
