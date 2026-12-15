@@ -59,20 +59,34 @@ In the app, Submit -> schedule: enable the daily run, pick sources (Greenhouse, 
 on by default) and raise the prepare limit. Per-platform daily caps (`submit/safety/rate_limiter.py`)
 still protect the accounts (LinkedIn Easy Apply 25/day).
 
-## Run from Claude Code cloud (scheduled, no server)
+## Run from Claude Code cloud (scheduled, data in a Google Sheet)
 
-A scheduled Claude Code cloud session can run one HUNT cycle and shut down. No laptop, server or hosted
-database is needed: `backend/scripts/cloud_cycle.sh` starts a throwaway MongoDB on the cloud machine, loads the
-previous state from the `hunt-state` branch (`state/hunt.archive.gz`), runs `backend/scripts/run_cycle.py`
-once, then saves the database back to that branch. The branch holds personal data: keep the repo private.
-If `MONGODB_URI` is set (for example MongoDB Atlas), that database is used and the branch is not touched.
+A scheduled Claude Code cloud session runs one HUNT cycle and shuts down. No laptop, server or hosted database
+is needed, and the **Google Sheet is the only saved copy of the data**. `backend/scripts/cloud_cycle.sh` starts a
+temporary MongoDB on the cloud machine as a working engine, and `backend/scripts/run_cycle.py --sheet` loads every
+Sheet tab into it, runs the cycle, and writes every collection back (one tab per collection, readable columns
+first, the full document in `doc`). The temporary database is deleted with the machine. The Sheet holds personal
+data: share it only with the service account.
 
-Cloud environment settings:
+Google access (service account, no weekly re-login):
+
+1. Google Cloud Console: create a project, enable the Google Sheets API, create a service account, download its JSON key.
+2. Create a blank Sheet and share it with the service account email as Editor.
+3. Cloud environment variables: `GOOGLE_SERVICE_ACCOUNT_JSON` (the key file's contents) and `HUNT_SHEET_ID`.
+
+Other cloud environment settings:
 
 - Environment variables: `HUNT_USER_EMAIL`, `AUTH_SECRET`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`.
 - Network: allow `greenhouse.io`, `lever.co`, `ashbyhq.com`, `remotive.com`, `huggingface.co` (embedding
-  model download) and `api.anthropic.com`, or use full access.
+  model download) and `api.anthropic.com`, or use full access. Google APIs and Docker Hub are already allowed.
 - Setup: `cd backend && pip install -e .` (Chromium for Playwright is already on the machine).
+
+One-time move of the laptop's existing data into the Sheet (backend stopped, from `backend/`):
+
+```bash
+python scripts/cloud_state.py push --email you@example.com   # persona graph + ledger into the database
+python scripts/sheet_state.py export                          # every collection into the Sheet
+```
 
 Behaviour per cycle:
 
@@ -81,9 +95,6 @@ Behaviour per cycle:
   Ashby, within the daily caps. Forms are filled by headless Chromium; these boards need no login or cookies.
 - `SUBMIT_DISABLED_PLATFORMS` (cloud default `naukri,foundit,linkedin,indeed,wellfound`) keeps sites that
   need a personal login off: cloud IPs trigger their login checks, and cookies expire.
-- Laptop-only files (persona graph, outreach ledger) reach the cloud through
-  `python backend/scripts/cloud_state.py push --email you@example.com` (backend stopped), which stores them in
-  the database; each cycle restores them.
 
 ## Development
 
